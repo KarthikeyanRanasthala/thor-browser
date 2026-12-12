@@ -16,16 +16,11 @@ mod rust_panic;
 use std::io::Write;
 
 use libipc_rust::EndpointMessage;
-#[cfg(all(unix, not(target_vendor = "apple")))]
-use libipc_rust::transport_socket::TransportSocket as Transport;
 #[cfg(target_vendor = "apple")]
-use libipc_rust::{
-    mach::{MachPort, PortRight},
-    transport::TransportMachPort as Transport,
-};
-
+use libipc_rust::mach::{MachPort, PortRight};
+use libipc_rust::transport::Transport;
 #[cfg(windows)]
-use libipc_rust::transport_windows::{OwnedDescriptor, TransportWindows as Transport};
+use libipc_rust::transport_windows::OwnedDescriptor;
 
 // NB: The generated code names the types RustEchoServer.ipc declares as crate::ipc_types::Namespace_Name.
 mod ipc_types {
@@ -116,19 +111,20 @@ pub extern "C" fn rust_echo_server_serve(socket_fd: std::os::fd::RawFd) {
     use std::os::fd::FromRawFd;
     // NB: The caller gives up its descriptor of a connected socket, which nothing else owns.
     let socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(socket_fd) };
-    let transport = Transport::new(socket).expect("the transport starts");
+    let transport = Transport::new(socket.into()).expect("the transport starts");
     std::thread::spawn(move || serve(transport));
 }
 
-/// Serves the endpoint on a thread of its own, taking ownership of a LibCore pipe descriptor.
+/// Serves the endpoint on a thread of its own, taking ownership of a pipe handle opened for overlapped I/O.
 ///
 /// # Safety
-/// The caller transfers sole ownership of a connected pipe descriptor.
+/// The caller transfers sole ownership of a connected pipe handle.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_echo_server_serve(descriptor: i32) {
+pub unsafe extern "C" fn rust_echo_server_serve(handle: std::os::windows::io::RawHandle) {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
     // SAFETY: The C++ caller transfers the server end of a newly created pipe.
-    let descriptor = unsafe { OwnedDescriptor::from_raw(descriptor) };
+    let descriptor = OwnedDescriptor::from_overlapped_handle(unsafe { OwnedHandle::from_raw_handle(handle) });
     let transport = Transport::new(descriptor).expect("the transport starts");
     std::thread::spawn(move || serve(transport));
 }

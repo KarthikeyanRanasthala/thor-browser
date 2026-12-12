@@ -6,7 +6,6 @@
 
 #pragma once
 
-#include <LibJS/Forward.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ParentNode.h>
 #include <LibWeb/Export.h>
@@ -14,35 +13,42 @@
 
 namespace Web::DOM {
 
+// NB: libweb_rust defines, allocates and destroys every DocumentFragment that is no shadow root, see
+//     Rust/src/dom/node_objects.rs.
 class WEB_API DocumentFragment
     : public ParentNode {
     WEB_WRAPPABLE(DocumentFragment, ParentNode);
-    GC_DECLARE_ALLOCATOR(DocumentFragment);
 
 public:
     [[nodiscard]] static GC::Ref<DocumentFragment> create(Document&);
-    [[nodiscard]] static GC::Ref<DocumentFragment> create_for_constructor(JS::Object&);
-
-    virtual ~DocumentFragment() override = default;
 
     virtual Utf16FlyString node_name() const override { return "#document-fragment"_utf16_fly_string; }
 
-    Element* host() { return m_host.ptr(); }
-    Element const* host() const { return m_host.ptr(); }
+    Element* host() { return m_document_fragment_core.host.ptr(); }
+    Element const* host() const { return m_document_fragment_core.host.ptr(); }
 
     void set_host(Element*);
 
-protected:
-    explicit DocumentFragment(Document& document);
+    // The version counters of the tree the fragment heads, see Node::dom_tree_version().
+    RustFFI::TreeVersions const& tree_versions() const { return m_tree_versions; }
 
-    virtual void visit_edges(Cell::Visitor&) override;
+protected:
+    explicit DocumentFragment(VtableProbe);
+    explicit DocumentFragment(RustMadePrefix);
+    virtual ~DocumentFragment() override = default;
+
+    // NB: In unions, so that DocumentFragment(RustMadePrefix) can leave them as libweb_rust made them.
+    // The counters behind Node::dom_tree_version() and Node::character_data_version(), for the tree rooted here, whose
+    // layout libweb_rust defines (see Rust/src/dom/tree_version.rs), which reads and moves them in place.
+    union {
+        RustFFI::TreeVersions m_tree_versions;
+    };
+    union {
+        RustFFI::DocumentFragmentCore m_document_fragment_core;
+    };
 
 private:
-    // https://dom.spec.whatwg.org/#concept-documentfragment-host
-    GC::Member<Element> m_host;
+    friend struct RustNodeObjectHooks;
 };
-
-template<>
-inline bool Node::fast_is<DocumentFragment>() const { return is_document_fragment(); }
 
 }

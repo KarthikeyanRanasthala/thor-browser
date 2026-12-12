@@ -2,7 +2,7 @@
 <html>
     <head>
         <title>Settings</title>
-        <link rel="icon" type="image/png" href="resource://icons/48x48/app-browser.png" />
+        <link rel="icon" type="image/svg+xml" href="resource://icons/16x16/page-settings.svg" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/ladybird.css" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/webui.css" />
         <style>
@@ -71,6 +71,10 @@
             .inline-container input[type="url"],
             .inline-container textarea {
                 width: 50%;
+            }
+
+            .config-row.dependent {
+                padding-left: 24px;
             }
 
             .config-row > input[type="number"] {
@@ -873,6 +877,16 @@
                 text-align: center;
             }
 
+            .save-failed-note {
+                position: sticky;
+                top: 0;
+                z-index: 1;
+                margin: 0 0 16px;
+                padding: 8px 0;
+                background-color: var(--page);
+                color: var(--error);
+            }
+
             .card-title {
                 margin: 24px 0 2px;
                 font-size: 13px;
@@ -973,6 +987,9 @@
         </nav>
 
         <main class="settings-content">
+            <p id="save-failed-note" class="save-failed-note" role="alert" hidden>
+                Ladybird couldn’t save your settings, so changes last only until you quit.
+            </p>
             <p id="search-empty" class="search-empty" hidden>No settings match this search.</p>
             <div class="tab-panel active" id="tab-appearance" data-title="Appearance">
                 <div class="card">
@@ -1105,9 +1122,34 @@
                                 <option value="right">Right</option>
                             </select>
                         </div>
+                        <div class="card-group inline-container control-row">
+                            <label for="show-all-tabs-button">Show tab search button</label>
+                            <input id="show-all-tabs-button" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container control-row">
+                            <label for="show-home-button">Show home button</label>
+                            <input id="show-home-button" type="checkbox" switch />
+                        </div>
+                        <div id="show-sidebar-button-group" class="card-group inline-container control-row hidden">
+                            <label for="show-sidebar-button">Show sidebar button</label>
+                            <input id="show-sidebar-button" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container control-row">
+                            <label for="always-show-scrollbars">Always show scrollbars</label>
+                            <input id="always-show-scrollbars" type="checkbox" switch />
+                        </div>
                         <div class="card-group inline-container control-row" id="show-menu-bar-group">
                             <label for="show-menu-bar">Show system menu bar</label>
                             <input id="show-menu-bar" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container control-row hidden" id="window-decorations-group">
+                            <label for="use-client-side-window-decorations">
+                                Use client-side window decorations
+                                <p class="description">
+                                    Use custom title bar and window controls instead of the system window frame.
+                                </p>
+                            </label>
+                            <input id="use-client-side-window-decorations" type="checkbox" switch />
                         </div>
                         <div class="card-group inline-container control-row">
                             <label for="show-bookmarks-bar">Show bookmarks bar</label>
@@ -1115,6 +1157,7 @@
                                 <option value="always">Always</option>
                                 <option value="never">Never</option>
                                 <option value="onHover">Only when hovering the navigation toolbar</option>
+                                <option value="onNewTabPage">Only on the new tab page</option>
                             </select>
                         </div>
                         <div class="card-group inline-container control-row">
@@ -1293,6 +1336,23 @@
                     </div>
                 </div>
 
+                <h3 class="card-title">Passkeys</h3>
+                <div class="card">
+                    <div class="card-body">
+                        <div class="card-group inline-container control-row">
+                            <label for="passkeys-show">
+                                Passkeys in Ladybird
+                                <p id="passkeys-description" class="description">
+                                    Ladybird keeps the passkeys that you create with it on this device. Passkeys on a
+                                    security key are not listed here.
+                                </p>
+                            </label>
+                            <button id="passkeys-show" class="secondary-button">Show…</button>
+                        </div>
+                        <div id="passkeys-list"></div>
+                    </div>
+                </div>
+
                 <h3 class="card-title">Automatic connections</h3>
                 <p class="description">
                     Services are automatic connections the browser makes for browser features in the background. These
@@ -1321,7 +1381,8 @@
                         <label for="update-checks">
                             Update checks
                             <p id="update-checks-description" class="description">
-                                Periodically check whether a newer browser version is available.
+                                The browser tells you when a newer version is available. Shares your version and system
+                                type, without an identifier.
                             </p>
                         </label>
                         <input id="update-checks" type="checkbox" switch />
@@ -1350,6 +1411,16 @@
                                     <option value="block-audio-and-video">Block audio and video</option>
                                 </select>
                                 <button id="autoplay-settings" class="secondary-button row-action">Exceptions…</button>
+                            </div>
+                        </div>
+                        <div class="card-group inline-container control-row">
+                            <label for="camera-policy">
+                                Camera
+                                <p class="description">Sites can ask to use your camera.</p>
+                            </label>
+                            <div class="setting-controls">
+                                <input id="camera-policy" type="checkbox" switch />
+                                <button id="camera-settings" class="secondary-button row-action">Exceptions…</button>
                             </div>
                         </div>
                         <div class="card-group inline-container control-row">
@@ -1968,6 +2039,13 @@
 
                 event.preventDefault();
                 field.blur();
+            });
+
+            const saveFailedNote = document.querySelector("#save-failed-note");
+            document.addEventListener("WebUIMessage", event => {
+                if (event.detail.name === "loadSettings" && Object.hasOwn(event.detail.data, "saveFailed")) {
+                    saveFailedNote.hidden = !event.detail.data.saveFailed;
+                }
             });
 
             document.addEventListener("WebUILoaded", () => {

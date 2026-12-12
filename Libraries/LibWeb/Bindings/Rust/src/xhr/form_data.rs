@@ -8,29 +8,23 @@
 //! FormData, https://xhr.spec.whatwg.org/#interface-formdata
 
 use core::cell;
-use core::ffi::c_void;
 
 use ak::Utf16String;
-use libjs_rust::api::{DeferGc, GcRefCell, MarkedVec, RawNativeFunctionResult, Trace, Vm};
+use libjs_rust::api::{DeferGc, GcRefCell, MarkedVec, Trace, Vm};
+use libweb_rust::dom::bindings::{self as dom_bindings, FormDataError};
+use libweb_rust::dom::node_class::NodeClassId;
 
 use crate::bindings::conversions::{CppInterface, UsvString};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_from_abi};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::dom_node::{DomNode, dom_exception};
+use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::file_api::blob::{AnyBlob, BlobPropertyBag, EndingType};
 use crate::file_api::file::{File, FilePropertyBag};
-
-unsafe extern "C" {
-    fn web_form_data_create_from_form(
-        realm: *mut c_void,
-        form: *mut c_void,
-        submitter: *mut c_void,
-        out_form_data: &mut *mut c_void,
-    ) -> RawNativeFunctionResult;
-}
+use crate::html::form_submission::EntryList;
 
 /// https://xhr.spec.whatwg.org/#formdataentryvalue
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum FormDataEntryValue {
     File(Ref<File>),
     USVString(UsvString),
@@ -85,7 +79,7 @@ pub(crate) fn create_an_entry(vm: &Vm, name: &Utf16String, value: StringOrBlob, 
     (name, value)
 }
 
-fn file_property_bag(r#type: Utf16String, last_modified: Option<i64>) -> FilePropertyBag {
+pub(crate) fn file_property_bag(r#type: Utf16String, last_modified: Option<i64>) -> FilePropertyBag {
     FilePropertyBag {
         parent: BlobPropertyBag {
             endings: EndingType::Transparent,
@@ -96,7 +90,6 @@ fn file_property_bag(r#type: Utf16String, last_modified: Option<i64>) -> FilePro
 }
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct FormData {
     // https://xhr.spec.whatwg.org/#concept-formdata-entry-list
     entry_list: GcRefCell<Vec<Entry>>,
@@ -115,35 +108,47 @@ impl FormData {
         self.entry_list.borrow()
     }
 
+    pub(crate) fn push_entry(&self, vm: &Vm, entry: Entry) {
+        self.entry_list.borrow_mut(vm).push(entry);
+    }
+
     // https://xhr.spec.whatwg.org/#dom-formdata
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         form: Option<CppInterface>,
         submitter: Option<CppInterface>,
     ) -> WebIdlResult<Ref<Self>> {
         // 1. If form is given, then:
-        // NB: C++ runs the substeps and creates the object.
         let Some(form) = form else {
             return Ok(allocate(cx.vm(), |defer_gc| Self::new(defer_gc, Vec::new())));
         };
-        let submitter = submitter.map_or(core::ptr::null_mut(), |submitter| submitter.wrapper().as_ptr().cast());
-        let mut form_data = core::ptr::null_mut();
-        // SAFETY: The realm and the wrappers are live.
-        unsafe {
-            web_form_data_create_from_form(
-                cx.realm().as_ptr().cast(),
-                form.wrapper().as_ptr().cast(),
-                submitter,
-                &mut form_data,
-            )
+        let form = DomNode::of_wrapper(&form.wrapper(), NodeClassId::HTMLFormElement)
+            .expect("the bindings pass the wrapper of an HTMLFormElement");
+        let submitter = submitter.map(|submitter| {
+            DomNode::of_wrapper(&submitter.wrapper(), NodeClassId::HTMLElement)
+                .expect("the bindings pass the wrapper of an HTMLElement")
+        });
+        // NB: libweb_rust runs the substeps, see Rust/src/html/form_submission.rs, and constructs the entry list, whose
+        //     clone is the FormData object that no one else references, which becomes this.
+        match dom_bindings::form_data_entry_list(cx, form.cell(), submitter.as_ref().map(DomNode::cell)) {
+            // SAFETY: libweb_rust hands over the entry list.
+            Ok(entry_list) => Ok(unsafe { EntryList::from_raw(entry_list) }.into_form_data()),
+            Err(FormDataError::NotASubmitButton) => {
+                Err(Exception::type_error("Submitter is not a valid submit button."))
+            }
+            Err(FormDataError::NotOwnedByForm) => Err(dom_exception(
+                "NotFoundError",
+                "Submitter does not belong to the provided form.",
+            )),
+            Err(FormDataError::ConstructingEntryList) => Err(dom_exception(
+                "InvalidStateError",
+                "Form element does not contain any entries.",
+            )),
         }
-        .into_completion()?;
-        // SAFETY: C++ creates a FormData when it does not throw.
-        Ok(unsafe { cell_from_abi(form_data) })
     }
 
     // https://xhr.spec.whatwg.org/#dom-formdata-append
-    pub(crate) fn append(&self, cx: &mut CallContext, name: UsvString, value: UsvString) -> WebIdlResult<()> {
+    pub(crate) fn append(&self, cx: &BrandedCallContext<'_>, name: UsvString, value: UsvString) -> WebIdlResult<()> {
         // 1. Let value be value if given; otherwise blobValue.
         // 2. Let entry be the result of creating an entry with name, value, and filename if given.
         let entry = create_an_entry(
@@ -161,7 +166,7 @@ impl FormData {
     // https://xhr.spec.whatwg.org/#dom-formdata-append-blob
     pub(crate) fn append_blob(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         name: UsvString,
         blob_value: AnyBlob,
         filename: Option<UsvString>,
@@ -181,7 +186,7 @@ impl FormData {
     }
 
     // https://xhr.spec.whatwg.org/#dom-formdata-delete
-    pub(crate) fn delete(&self, cx: &mut CallContext, name: UsvString) -> WebIdlResult<()> {
+    pub(crate) fn delete(&self, cx: &BrandedCallContext<'_>, name: UsvString) -> WebIdlResult<()> {
         // The delete(name) method steps are to remove all entries whose name is name from this’s entry list.
         self.entry_list
             .borrow_mut(cx.vm())
@@ -190,7 +195,7 @@ impl FormData {
     }
 
     // https://xhr.spec.whatwg.org/#dom-formdata-get
-    pub(crate) fn get(&self, _: &mut CallContext, name: UsvString) -> WebIdlResult<Option<FormDataEntryValue>> {
+    pub(crate) fn get(&self, _: &BrandedCallContext<'_>, name: UsvString) -> WebIdlResult<Option<FormDataEntryValue>> {
         // 1. If there is no entry whose name is name in this’s entry list, then return null.
         // 2. Return the value of the first entry whose name is name from this’s entry list.
         Ok(self.value_named(&name))
@@ -207,7 +212,7 @@ impl FormData {
     // https://xhr.spec.whatwg.org/#dom-formdata-getall
     pub(crate) fn get_all<'vm>(
         &self,
-        cx: &mut CallContext<'vm>,
+        cx: &BrandedCallContext<'vm>,
         name: UsvString,
     ) -> WebIdlResult<MarkedVec<'vm, FormDataEntryValue>> {
         // 1. If there is no entry whose name is name in this’s entry list, then return the empty list.
@@ -225,13 +230,13 @@ impl FormData {
     }
 
     // https://xhr.spec.whatwg.org/#dom-formdata-has
-    pub(crate) fn has(&self, _: &mut CallContext, name: UsvString) -> WebIdlResult<bool> {
+    pub(crate) fn has(&self, _: &BrandedCallContext<'_>, name: UsvString) -> WebIdlResult<bool> {
         // The has(name) method steps are to return true if there is an entry whose name is name in this’s entry list; otherwise false.
         Ok(self.value_named(&name).is_some())
     }
 
     // https://xhr.spec.whatwg.org/#dom-formdata-set
-    pub(crate) fn set(&self, cx: &mut CallContext, name: UsvString, value: UsvString) -> WebIdlResult<()> {
+    pub(crate) fn set(&self, cx: &BrandedCallContext<'_>, name: UsvString, value: UsvString) -> WebIdlResult<()> {
         // 1. Let value be value if given; otherwise blobValue.
         // 2. Let entry be the result of creating an entry with name, value, and filename if given.
         let entry = create_an_entry(
@@ -247,7 +252,7 @@ impl FormData {
     // https://xhr.spec.whatwg.org/#dom-formdata-set-blob
     pub(crate) fn set_blob(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         name: UsvString,
         blob_value: AnyBlob,
         filename: Option<UsvString>,
@@ -293,7 +298,7 @@ impl crate::bindings::iterable::PairIterable for FormData {
     type Target = Ref<FormData>;
 
     fn iteration_target(
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         wrapper: libjs_rust::api::Gc<libjs_rust::api::Object>,
         _: crate::bindings::iterable::IterationKind,
     ) -> Self::Target {

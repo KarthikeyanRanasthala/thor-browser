@@ -17,14 +17,13 @@ use super::installed_records::{InstalledRecord, InstalledRecordID, InstalledReco
 use super::tree::StyleNodeID;
 use crate::css::computed_longhand_table::DEPENDS_ON_VIEWPORT_METRICS;
 use crate::css::computed_values::computed_group_output_mask;
-use crate::css::computed_values::style_group_payloads_hold_image_values;
 use crate::css::host_shared::HostShared;
 use crate::css::style_value::RetainedStyleValueData;
 use crate::css::style_value::ShadowPayload;
 use crate::css::style_value::retained_value_depends_on_current_color;
 
 /// The record holds an `<image>` in a property whose images a layout node loads and observes.
-/// Derived from the record's payloads; see `style_group_payloads_hold_image_values`.
+/// Derived from the record's payloads; see `StyleGroups::holds_image_values`.
 pub(crate) const HOLDS_IMAGE_VALUES: u8 = 1 << 4;
 /// The record is display:none, or its inheritance parent's record is in a display:none subtree.
 pub(crate) const IN_DISPLAY_NONE_SUBTREE: u8 = 1 << 2;
@@ -37,9 +36,7 @@ pub(super) fn record_dependency_flags(
     facts: &super::pipeline::RecordFacts,
     payloads: &crate::css::computed_values::StyleGroups,
 ) -> u8 {
-    // SAFETY: The caller holds a reference to each of the payloads.
-    let holds_image_values = unsafe { style_group_payloads_hold_image_values(&payloads.pointers()) };
-    view_dependency_flags(facts, holds_image_values)
+    view_dependency_flags(facts, payloads.holds_image_values())
 }
 
 /// What a view of a record with `facts`, whose groups hold images or not, says its values depend on.
@@ -128,7 +125,7 @@ impl SharedLonghands {
 }
 
 impl<'a> ViewLonghands<'a> {
-    pub(super) fn of_record(record: &'a super::pipeline::Record) -> Self {
+    pub(crate) fn of_record(record: &'a super::pipeline::Record) -> Self {
         Self(record)
     }
 
@@ -663,6 +660,12 @@ mod animation_overlay_slots {
             final_style_record
         }
 
+        /// How many slots hold a record: one that a target is assigned, or one that only a pin or a holder elsewhere
+        /// keeps.
+        pub(super) fn occupied_slots(&self) -> usize {
+            self.slots.len() - self.free.len()
+        }
+
         pub(super) fn retired_records(&self) -> usize {
             self.retired.len()
         }
@@ -1044,6 +1047,19 @@ impl ComputedGroupSets {
             && self.retired_animation_overlay_records() == 0
     }
 
+    /// Whether no record that an element or a box holds, and no animation overlay, opens or closes quotes in `content`.
+    pub(super) fn holds_no_records_opening_or_closing_quotes(&self) -> bool {
+        // NB: A box may pin an overlay after its target let the assignment go, so every occupied slot counts.
+        self.installed.holds_no_records_opening_or_closing_quotes()
+            && self.animation_overlay_slots.occupied_slots() == 0
+            && self.retired_animation_overlay_records() == 0
+    }
+
+    /// Whether no node holds any pseudo-element record.
+    pub(super) fn has_no_pseudo_rows_anywhere(&self) -> bool {
+        self.pseudo_rows_by_node.is_empty()
+    }
+
     /// Whether the node holds a record for no pseudo-element.
     pub(super) fn has_no_pseudo_rows(&self, node: StyleNodeID) -> bool {
         self.pseudo_rows(node).is_empty()
@@ -1263,6 +1279,9 @@ impl ComputedGroupSets {
 
     /// The nodes whose element or pseudo-element style depends on viewport metrics.
     pub(super) fn viewport_dependent_nodes(&self) -> Vec<u32> {
+        if self.installed.holds_no_records_depending_on_viewport_metrics() {
+            return Vec::new();
+        }
         let installed_depends_on_viewport = |installed: InstalledRecordID| {
             self.installed
                 .get(installed)
@@ -1400,8 +1419,7 @@ impl ComputedGroupSets {
         let final_style_record = self.next_animation_overlay_record();
         let installed = self.installed.get(base).expect("installed style record is live");
         let mut dependency_flags = installed.dependency_flags();
-        // SAFETY: Published style-group payloads stay live while their records do.
-        if unsafe { style_group_payloads_hold_image_values(&payloads.pointers()) } {
+        if payloads.holds_image_values() {
             dependency_flags |= HOLDS_IMAGE_VALUES;
         }
         if let Some(in_display_none_subtree) = in_display_none_subtree {
@@ -1742,8 +1760,7 @@ impl ComputedGroupSets {
 
     /// The raw custom-property environment identity behind a node's record.
     pub fn custom_property_environment_identity(&self, node: StyleNodeID) -> Option<u64> {
-        let installed = self.installed_column.get(node.element_index()? as usize)?.as_ref()?.id;
-        Some(self.installed.get(installed)?.custom_property_environment())
+        Some(self.held_record(node)?.custom_property_environment())
     }
 
     /// Each element holding an installed record, with the custom-property environment that names.

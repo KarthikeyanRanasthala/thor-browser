@@ -16,18 +16,6 @@ namespace Web::HTML {
 
 SameAgentSerializationSideTable::~SameAgentSerializationSideTable() = default;
 
-SharedStoreLifeline SharedStoreLifeline::adopting_fd(int fd)
-{
-    if (fd < 0)
-        return {};
-    return { IPC::File::adopt_fd(fd) };
-}
-
-int SharedStoreLifeline::fd() const
-{
-    return file.has_value() ? file->fd() : -1;
-}
-
 void append_storage_format_prologue(ByteBuffer& data)
 {
     data.append(storage_format_magic.data(), storage_format_magic.size());
@@ -148,6 +136,13 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::SerializedTransferRecord const
     TRY(encoder.encode(record.serialized));
     TRY(encoder.encode(record.transfer_data_holders));
     TRY(encoder.encode(record.shared_buffers));
+
+    TRY(encoder.encode_size(record.shared_blob_bytes.size()));
+    for (auto const& bytes : record.shared_blob_bytes) {
+        TRY(encoder.encode_size(bytes.size()));
+        TRY(encoder.append(bytes.bytes().data(), bytes.size()));
+    }
+
     TRY(encoder.encode(record.shared_store_lifeline));
     return {};
 }
@@ -158,18 +153,24 @@ ErrorOr<Web::HTML::SerializedTransferRecord> decode(Decoder& decoder)
     auto serialized = TRY(decoder.decode<Web::HTML::IPCSerializationRecord>());
     auto transfer_data_holders = TRY(decoder.decode<Vector<Web::HTML::TransferDataEncoder>>());
     auto shared_buffers = TRY(decoder.decode<Vector<Core::AnonymousBuffer>>());
+
+    auto shared_blob_bytes_count = TRY(decoder.decode_size());
+    Vector<Core::ImmutableBytes> shared_blob_bytes;
+    for (size_t i = 0; i < shared_blob_bytes_count; ++i)
+        TRY(shared_blob_bytes.try_append(Core::ImmutableBytes::adopt(TRY(decoder.decode<ByteBuffer>()))));
+
     auto shared_store_lifeline = TRY(decoder.decode<Web::HTML::SharedStoreLifeline>());
 
-    return Web::HTML::SerializedTransferRecord { move(serialized), move(transfer_data_holders), move(shared_buffers), move(shared_store_lifeline) };
+    return Web::HTML::SerializedTransferRecord { move(serialized), move(transfer_data_holders), move(shared_buffers), move(shared_blob_bytes), move(shared_store_lifeline) };
 }
 
 template<>
 ErrorOr<void> encode(Encoder& encoder, Web::HTML::SharedStoreLifeline const& lifeline)
 {
     // NB: A record may go out more than once, so what goes out is a duplicate.
-    TRY(encoder.encode(lifeline.file.has_value()));
-    if (lifeline.file.has_value())
-        TRY(encoder.encode(TRY(File::clone_fd(lifeline.file->fd()))));
+    TRY(encoder.encode(lifeline.handle.is_valid()));
+    if (lifeline.handle.is_valid())
+        TRY(encoder.encode(File::adopt_handle(TRY(lifeline.handle.duplicate()))));
     return {};
 }
 
@@ -178,7 +179,7 @@ ErrorOr<Web::HTML::SharedStoreLifeline> decode(Decoder& decoder)
 {
     if (!TRY(decoder.decode<bool>()))
         return Web::HTML::SharedStoreLifeline {};
-    return Web::HTML::SharedStoreLifeline { TRY(decoder.decode<File>()) };
+    return Web::HTML::SharedStoreLifeline { TRY(decoder.decode<File>()).take_handle() };
 }
 
 }

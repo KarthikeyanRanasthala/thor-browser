@@ -140,6 +140,23 @@ impl LengthPercentageRef<'_> {
         matches!(self.value, StyleValueData::Calculated(calculated) if calculated.rust_calculation.node().contains_anchor_function())
     }
 
+    /// The value in CSS pixels, without rounding it to the precision of CssPixels, for geometry that is scaled after
+    /// it resolves, as SVG content in objectBoundingBox units is.
+    pub(crate) fn to_px_without_rounding(self, reference: CssPixels) -> f64 {
+        match self.value {
+            StyleValueData::Length { value, unit } => {
+                let ratio = crate::css::style_compute::LENGTH_UNIT_CANONICAL_PX_RATIOS[*unit as usize];
+                assert!(ratio.is_finite(), "computed length is not absolute");
+                *value * ratio
+            }
+            StyleValueData::Percentage { .. } => reference.to_double() * self.as_fraction(),
+            StyleValueData::Calculated { .. } => {
+                resolve_calc_to_px_without_rounding(self.calculated_pointer(), reference)
+            }
+            _ => self.to_px(reference).to_double(),
+        }
+    }
+
     pub(crate) fn to_px(self, reference: CssPixels) -> CssPixels {
         match self.value {
             StyleValueData::Length { .. } => self.absolute_length_to_px(),
@@ -486,7 +503,7 @@ fn counter_definitions(handle: &ComputedStyleValueHandle) -> &[crate::css::style
 }
 
 // https://drafts.csswg.org/css-contain-2/#containment-types
-fn containment_applies_to_principal_box(display: FfiDisplay) -> bool {
+pub(crate) fn containment_applies_to_principal_box(display: FfiDisplay) -> bool {
     if display.is_internal_table() && !display.is_table_cell() {
         return false;
     }
@@ -611,6 +628,7 @@ scalar_accessors! {
         display_before_box_type_transformation: FfiDisplay => display_before_box_type_transformation,
         field_sizing: u8 => field_sizing,
         baseline_source: u8 => baseline_source,
+        text_box_trim: u8 => text_box_trim,
         text_overflow: u8 => text_overflow,
         grid_auto_flow_row: bool => grid_auto_flow_row,
         grid_auto_flow_dense: bool => grid_auto_flow_dense,
@@ -653,6 +671,8 @@ scalar_accessors! {
     inherited_text: {
         orphans: u64 => orphans,
         widows: u64 => widows,
+        text_box_edge_over: u8 => text_box_edge.over,
+        text_box_edge_under: u8 => text_box_edge.under,
     }
     inherited_text_facts: {
         text_justify: u8 => text_justify,
@@ -960,7 +980,7 @@ impl<'a> ComputedValuesView<'a> {
     }
 
     #[inline]
-    fn sizing(self) -> &'a SizingValues {
+    pub(crate) fn sizing(self) -> &'a SizingValues {
         self.native_group(group_index::SIZING)
     }
 
@@ -1154,6 +1174,14 @@ impl<'a> ComputedValuesView<'a> {
         )
     }
 
+    /// Whether `content` computes to `normal`.
+    pub(crate) fn content_keyword_is_normal(self) -> bool {
+        matches!(
+            self.content().content.data(),
+            Some(StyleValueData::Keyword { keyword }) if *keyword == crate::css::css_enums::keyword::NORMAL
+        )
+    }
+
     /// Whether `line-height` computes to `normal`, which sizes an inline box by the metrics of every font its
     /// glyphs are set in rather than by its first available font alone.
     pub(crate) fn line_height_is_normal(self) -> bool {
@@ -1200,6 +1228,7 @@ impl<'a> ComputedValuesView<'a> {
             &self.background().background_image,
             &self.mask().mask_image,
             &self.border().border_image_source,
+            &self.mask().mask_border_source,
             &self.inherited_list().list_style_image,
         ]
         .into_iter()
@@ -1302,12 +1331,27 @@ impl<'a> ComputedValuesView<'a> {
             || misc.scroll_snap_align_inline != crate::css::css_enums::scroll_snap_align::NONE
     }
 
+    pub(crate) fn has_upright_vertical_text(self) -> bool {
+        matches!(
+            self.writing_mode(),
+            writing_mode::VERTICAL_RL | writing_mode::VERTICAL_LR
+        ) && self.text_orientation() == crate::css::css_enums::text_orientation::UPRIGHT
+    }
+
+    pub(crate) fn used_direction(self) -> u8 {
+        if self.has_upright_vertical_text() {
+            direction::LTR
+        } else {
+            self.direction()
+        }
+    }
+
     pub(crate) fn inline_axis_is_reverse(self) -> bool {
         match self.writing_mode() {
             writing_mode::HORIZONTAL_TB
             | writing_mode::VERTICAL_RL
             | writing_mode::VERTICAL_LR
-            | writing_mode::SIDEWAYS_RL => self.direction() == direction::RTL,
+            | writing_mode::SIDEWAYS_RL => self.used_direction() == direction::RTL,
             writing_mode::SIDEWAYS_LR => self.direction() == direction::LTR,
             _ => unreachable!("invalid writing mode"),
         }

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The next key of a for-in loop, built as IR.
+//! Opening and stepping a for-in loop, built as IR.
 
 use super::Flow;
 use super::GraphBuilder;
@@ -18,6 +18,17 @@ use crate::ir::Op;
 use crate::ir::value;
 
 impl GraphBuilder<'_, '_> {
+    /// Reuse a valid snapshot of the receiver's keys. The slow path boxes
+    /// primitives and collects the keys when the shape has no usable snapshot.
+    pub(super) fn build_get_object_property_iterator(&mut self, object: Operand) -> Result<Flow, CompileFailure> {
+        let receiver = self.read(object)?;
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        let keys = self.emit(Op::OpenPropertyIteration, &[receiver], Some(Repr::Tagged));
+        let keys = self.branch_if_empty(&mut slow_paths, keys);
+        let outputs = self.join_paths(slow_paths, &[keys, receiver], |_, _| {});
+        self.write_joined_outputs(outputs)
+    }
+
     /// Builds `ObjectPropertyIteratorNext`, the next key of a for-in loop
     /// over `receiver`: while the property iterator cache `keys` still holds
     /// the receiver's keys and the cursor is an int32, the key at the cursor,
@@ -26,7 +37,6 @@ impl GraphBuilder<'_, '_> {
     pub(super) fn build_object_property_iterator_next(
         &mut self,
         dst_value: Operand,
-        dst_done: Operand,
         receiver: Operand,
         keys: Operand,
         cursor: Operand,
@@ -44,6 +54,7 @@ impl GraphBuilder<'_, '_> {
         //     reads it, which keyed accesses of the key rely on to read the property at its known place.
         self.exit_instead_of_slow_path(&mut slow_paths);
         let receiver = self.branch_to_slow_path(&mut slow_paths, BranchCondition::Object, &[receiver], true);
+        let keys = self.cell_address(keys);
         self.branch_to_slow_path(
             &mut slow_paths,
             BranchCondition::PropertyIteratorCacheValid,
@@ -76,9 +87,6 @@ impl GraphBuilder<'_, '_> {
         let new_cursor = self.add_phi(&[next, cursor_value]);
 
         let outputs = self.join_paths(slow_paths, &[value, is_done, new_cursor], |_, _| {});
-        self.write(dst_value, outputs[0])?;
-        self.write(dst_done, outputs[1])?;
-        self.write(cursor, outputs[2])?;
-        Ok(Flow::Continue)
+        self.write_joined_outputs(outputs)
     }
 }

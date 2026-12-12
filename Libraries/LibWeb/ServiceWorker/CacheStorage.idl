@@ -1,11 +1,11 @@
 // https://w3c.github.io/ServiceWorker/#cachestorage-interface
-[SecureContext, Exposed=(Window,Worker)]
+[SecureContext, Exposed=(Window,Worker), ImplementedIn=Rust]
 interface CacheStorage {
-    [NeedsCallerRealm, NewObject, CreatesPromise] Promise<(Response or undefined)> match(RequestInfo request, optional MultiCacheQueryOptions options = {});
-    [NeedsCallerRealm, NewObject, CreatesPromise] Promise<boolean> has(DOMString cacheName);
-    [NeedsCallerRealm, NewObject, CreatesPromise] Promise<Cache> open(DOMString cacheName);
-    [NeedsCallerRealm, NewObject, CreatesPromise] Promise<boolean> delete(DOMString cacheName);
-    [NeedsCallerRealm, NewObject, CreatesPromise] Promise<sequence<DOMString>> keys();
+    [NewObject, CreatesPromise] Promise<(Response or undefined)> match(RequestInfo request, optional MultiCacheQueryOptions options = {});
+    [NewObject, CreatesPromise] Promise<boolean> has(DOMString cacheName);
+    [NewObject, CreatesPromise] Promise<Cache> open(DOMString cacheName);
+    [NewObject, CreatesPromise] Promise<boolean> delete(DOMString cacheName);
+    [NewObject, CreatesPromise] Promise<sequence<DOMString>> keys();
 };
 
 dictionary MultiCacheQueryOptions : CacheQueryOptions {
@@ -14,5 +14,5 @@ dictionary MultiCacheQueryOptions : CacheQueryOptions {
 
 // https://w3c.github.io/ServiceWorker/#self-caches
 partial interface mixin WindowOrWorkerGlobalScope {
-    [SecureContext, SameObject] readonly attribute CacheStorage caches;
+    [SecureContext, SameObject, ImplementedIn=Rust, ReturnsJSValue] readonly attribute CacheStorage caches;
 };

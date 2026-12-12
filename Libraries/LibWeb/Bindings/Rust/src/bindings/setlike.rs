@@ -18,11 +18,11 @@ use crate::bindings::interface::{
     Interface, SecurityCheckType, define_attribute, define_operation, this_implementation,
 };
 use crate::bindings::realm_data::{WrapperWorld, wrapper_world_of};
+use crate::bindings::world::BrandedCallContext;
 
 /// The JS collection of an object in each wrapper world that asked for it, as the entries of a collection hold the
 /// wrappers of one world. Nothing keeps a collection alive here, so the next use creates it again if it is collected.
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct WorldEntries<T: 'static> {
     #[gc(untraced)]
     entries: RefCell<Vec<(WrapperWorld, GcWeak<T>)>>,
@@ -37,19 +37,23 @@ impl<T> Default for WorldEntries<T> {
 }
 
 impl<T> WorldEntries<T> {
-    /// The collection of the wrapper world of the call, which `create` makes if there is none.
-    pub(crate) fn get_or_create(&self, cx: &CallContext, create: impl FnOnce() -> Gc<T>) -> Gc<T> {
+    /// The collection of the wrapper world of the call, if it has one.
+    pub(crate) fn get(&self, cx: &BrandedCallContext<'_>) -> Option<Gc<T>> {
         let wrapper_world = wrapper_world_of(cx.vm(), cx.realm());
         self.entries.borrow_mut().retain(|(_, entries)| entries.get().is_some());
-        let existing = self
-            .entries
+        self.entries
             .borrow()
             .iter()
             .find(|(world, _)| *world == wrapper_world)
-            .and_then(|(_, entries)| entries.get());
-        if let Some(entries) = existing {
+            .and_then(|(_, entries)| entries.get())
+    }
+
+    /// The collection of the wrapper world of the call, which `create` makes if there is none.
+    pub(crate) fn get_or_create(&self, cx: &BrandedCallContext<'_>, create: impl FnOnce() -> Gc<T>) -> Gc<T> {
+        if let Some(entries) = self.get(cx) {
             return entries;
         }
+        let wrapper_world = wrapper_world_of(cx.vm(), cx.realm());
         let entries = create();
         self.entries
             .borrow_mut()
@@ -80,28 +84,29 @@ impl<T> WorldEntries<T> {
 /// What the implementation of an interface with a setlike declaration implements.
 pub(crate) trait Setlike: Interface {
     // https://webidl.spec.whatwg.org/#dfn-set-entries
-    fn set_entries(&self, cx: &CallContext) -> Gc<Set>;
+    fn set_entries(&self, cx: &BrandedCallContext<'_>) -> Gc<Set>;
 
     /// The size of the set entries, without creating them and the wrappers they hold.
     fn set_entries_size(&self) -> usize;
 
-    /// Whether the set entries contain the value, which the bindings checked against the value type, without creating
-    /// them and the wrappers they hold.
+    /// Whether the set entries contain the value, which the bindings converted to the value type, without creating them
+    /// and the wrappers they hold.
     fn set_entries_contain(&self, value: Value) -> bool;
 }
 
 /// What the implementation of an interface with a read-write setlike declaration implements, for the operations that
 /// the interface does not declare itself. The value is one that the bindings converted to the value type.
 pub(crate) trait WritableSetlike: Setlike {
-    fn set_add(&self, cx: &CallContext, value: Value);
-    fn set_remove(&self, cx: &CallContext, value: Value) -> bool;
-    fn set_clear(&self, cx: &CallContext);
+    fn set_add(&self, cx: &BrandedCallContext<'_>, value: Value);
+    fn set_remove(&self, cx: &BrandedCallContext<'_>, value: Value) -> bool;
+    fn set_clear(&self, cx: &BrandedCallContext<'_>);
 }
 
 /// What the generated bindings of an interface with a setlike declaration define.
 pub(crate) trait SetlikeDeclaration: Setlike {
-    /// Throws unless the JS value converts to the value type of the declaration.
-    fn check_value(vm: &Vm, value: Value) -> ThrowCompletionOr<()>;
+    /// The JS value of the JS value converted to the value type of the declaration: the string that it converts to, for
+    /// a string type, or else the value itself.
+    fn convert_value(vm: &Vm, value: Value) -> ThrowCompletionOr<Value>;
 }
 
 /// Defines the properties that every setlike declaration has, https://webidl.spec.whatwg.org/#es-setlike
@@ -130,9 +135,13 @@ pub(crate) fn define_setlike_properties(
     define_operation(vm, realm, prototype, "has", has, 1);
 }
 
-/// The call context of the realm that a collection of a wrapper world lives in.
-pub(crate) fn context_of_set<'vm>(cx: &CallContext<'vm>, set: Gc<Set>) -> CallContext<'vm> {
-    CallContext::new(cx.vm(), set.upcast::<Object>().shape().realm())
+/// Runs the steps with a context of the realm that a collection of a wrapper world lives in.
+pub(crate) fn with_context_of_set<R>(
+    cx: &BrandedCallContext<'_>,
+    set: Gc<Set>,
+    steps: impl for<'w> FnOnce(&mut BrandedCallContext<'w>) -> R,
+) -> R {
+    CallContext::new(cx.vm(), set.upcast::<Object>().shape().realm()).with_brand(steps)
 }
 
 // https://webidl.spec.whatwg.org/#js-set-size
@@ -148,7 +157,7 @@ pub(crate) fn set_size<T: Setlike>(vm: &Vm) -> ThrowCompletionOr<Value> {
 
 fn create_set_iterator<T: Setlike>(vm: &Vm, identifier: &str, kind: PropertyKind) -> ThrowCompletionOr<Value> {
     let (_, implementation, cx) = this_implementation::<T>(vm, identifier, SecurityCheckType::Method)?;
-    let set = implementation.set_entries(&cx);
+    let set = cx.with_brand(|cx| implementation.set_entries(cx));
     Ok(Value::from_object(
         SetIterator::create(vm, cx.realm(), set, kind).upcast::<Object>(),
     ))
@@ -176,7 +185,7 @@ pub(crate) fn set_for_each<T: Setlike>(vm: &Vm) -> ThrowCompletionOr<Value> {
     let (wrapper, implementation, cx) = this_implementation::<T>(vm, "forEach", SecurityCheckType::Method)?;
 
     // 2. Let set be the set entries of the IDL value that represents a reference to O.
-    let set = implementation.set_entries(&cx);
+    let set = cx.with_brand(|cx| implementation.set_entries(cx));
 
     // 3. Let callbackFn be the first argument passed to the function, or undefined if not supplied.
     // 4. If IsCallable(callbackFn) is false, throw a TypeError.
@@ -212,8 +221,7 @@ pub(crate) fn set_has<T: SetlikeDeclaration>(vm: &Vm) -> ThrowCompletionOr<Value
     // 3. Let valueType be the value type specified in the setlike declaration.
     // 4. Let valueArg be the first argument passed to this function, or undefined if not supplied.
     // 5. Let value be valueArg converted to an IDL value of type valueType.
-    let value = vm.argument(0);
-    T::check_value(vm, value)?;
+    let value = T::convert_value(vm, vm.argument(0))?;
 
     // 7. If set contains value, then return true, otherwise return false.
     // OPTIMIZATION: The implementation looks for the value without creating the set entries.
@@ -228,11 +236,10 @@ pub(crate) fn set_add<T: SetlikeDeclaration + WritableSetlike>(vm: &Vm) -> Throw
     // 3. Let valueType be the value type specified in the setlike declaration.
     // 4. Let valueArg be the first argument passed to this function, or undefined if not supplied.
     // 5. Let value be valueArg converted to an IDL value of type valueType.
-    let value = vm.argument(0);
-    T::check_value(vm, value)?;
+    let value = T::convert_value(vm, vm.argument(0))?;
 
     // 7. If set does not contain value, then append value to set.
-    implementation.set_add(&cx, value);
+    cx.with_brand(|cx| implementation.set_add(cx, value));
 
     // 8. Return O.
     Ok(Value::from_object(wrapper))
@@ -246,13 +253,14 @@ pub(crate) fn set_delete<T: SetlikeDeclaration + WritableSetlike>(vm: &Vm) -> Th
     // 3. Let valueType be the value type specified in the setlike declaration.
     // 4. Let valueArg be the first argument passed to this function, or undefined if not supplied.
     // 5. Let value be valueArg converted to an IDL value of type valueType.
-    let value = vm.argument(0);
-    T::check_value(vm, value)?;
+    let value = T::convert_value(vm, vm.argument(0))?;
 
     // 7. Let retVal be true if set contains value, or else false.
     // 8. Remove value from set.
     // 9. Return retVal.
-    Ok(Value::from_bool(implementation.set_remove(&cx, value)))
+    Ok(Value::from_bool(
+        cx.with_brand(|cx| implementation.set_remove(cx, value)),
+    ))
 }
 
 // https://webidl.spec.whatwg.org/#js-set-clear
@@ -261,7 +269,7 @@ pub(crate) fn set_clear<T: WritableSetlike>(vm: &Vm) -> ThrowCompletionOr<Value>
     let (_, implementation, cx) = this_implementation::<T>(vm, "clear", SecurityCheckType::Method)?;
 
     // 3. Empty set.
-    implementation.set_clear(&cx);
+    cx.with_brand(|cx| implementation.set_clear(cx));
 
     // 4. Return undefined.
     Ok(Value::UNDEFINED)

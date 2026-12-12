@@ -14,16 +14,15 @@
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/CSS/PreferredColorScheme.h>
-#include <LibWebCommon/ContentSecurityPolicy/SerializedPolicy.h>
+#include <LibWebCommon/CSS/SizeWithAspectRatio.h>
 #include <LibWebCommon/Export.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
-#include <LibWebCommon/HTML/EmbedderPolicy.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
+#include <LibWebCommon/HTML/SerializedPolicyContainer.h>
 #include <LibWebCommon/Page/CompositorContextId.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
-#include <LibWebCommon/UpgradeInsecureRequests/InsecureRequestsPolicy.h>
 
 namespace Web::HTML {
 
@@ -39,9 +38,8 @@ struct ReplicatedContainerState {
     // https://html.spec.whatwg.org/multipage/browsers.html#active-sandboxing-flag-set, of the container's node document.
     SandboxingFlagSet document_active_sandboxing_flag_set {};
 
-    // https://html.spec.whatwg.org/multipage/browsers.html#policy-container-embedder-policy, of the container's node
-    // document's policy container.
-    EmbedderPolicy document_embedder_policy {};
+    // https://html.spec.whatwg.org/multipage/dom.html#concept-document-policy-container, of the container's node document.
+    SerializedPolicyContainer document_policy_container {};
 
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-permissions-policy, of the container's node
     // document.
@@ -61,18 +59,6 @@ struct ReplicatedContainerState {
     // The result of processing the container's permissions policy attributes.
     PermissionsPolicy::PolicyDirective container_policy {};
 
-    // https://w3c.github.io/webappsec-upgrade-insecure-requests/#insecure-requests-policy, of the container's node
-    // document's policy container, which a document created in the navigable inherits.
-    UpgradeInsecureRequests::InsecureRequestsPolicy document_insecure_requests_policy { UpgradeInsecureRequests::InsecureRequestsPolicy::DoNotUpgrade };
-
-    // https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-navigations-set, of the container's
-    // node document's policy container.
-    UpgradeInsecureRequests::UpgradeInsecureNavigationsSet document_upgrade_insecure_navigations_set {};
-
-    // https://html.spec.whatwg.org/multipage/browsers.html#policy-container-csp-list, of the container's node
-    // document's policy container, whose frame-src governs where the navigable can be navigated to.
-    Vector<ContentSecurityPolicy::SerializedPolicy> document_csp_list {};
-
     // https://drafts.csswg.org/css-color-adjust-1/#color-scheme-effect
     // The container's used color scheme, which decides whether the canvas of the navigable's document is opaque.
     CSS::PreferredColorScheme used_color_scheme { CSS::PreferredColorScheme::Light };
@@ -90,6 +76,8 @@ struct HostedNavigableState {
     ReplicatedContainerState container;
     bool delays_the_load_event_of_its_container { false };
     Optional<Web::CompositorContextId> compositor_context_id;
+    // The natural size of the active document's <svg> document element, which an <embed> or <object> is sized from.
+    CSS::SizeWithAspectRatio natural_size_of_active_document {};
 };
 
 struct ReplicatedNavigableState {
@@ -97,7 +85,12 @@ struct ReplicatedNavigableState {
     URL::URL active_document_url;
     URL::Origin active_document_origin;
     SandboxingFlagSet active_document_sandboxing_flag_set {};
+    // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-iframe-element-referrer-policy
+    // The iframe referrer policy that the active document's internal ancestor origin objects list was created with. A
+    // process that hosts a descendant but not the active document rebuilds that list from it.
+    ReferrerPolicy::ReferrerPolicy active_document_iframe_referrer_policy { ReferrerPolicy::ReferrerPolicy::EmptyString };
     bool active_document_is_fully_active { false };
+    bool active_window_has_sticky_activation { false };
     URL::URL top_level_creation_url;
     URL::Origin top_level_origin;
     bool top_level_is_created_by_web_content { false };
@@ -116,9 +109,10 @@ struct ReplicatedNavigableState {
     ReplicatedContainerState container;
 
     bool delays_the_load_event_of_its_container { false };
-    bool has_session_history_entry_and_ready_for_navigation { false };
 
     Optional<Web::CompositorContextId> compositor_context_id;
+
+    CSS::SizeWithAspectRatio natural_size_of_active_document {};
 };
 
 struct RemoteNavigableDescriptor {

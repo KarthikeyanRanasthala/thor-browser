@@ -12,7 +12,11 @@
 #ifdef USE_VULKAN_DMABUF_IMAGES
 #    include <LibMediaCodecs/FFmpeg/FFmpegVulkanVideoDecoder.h>
 #endif
+#ifdef USE_VAAPI
+#    include <LibMediaCodecs/FFmpeg/FFmpegVAAPIVideoDecoder.h>
+#endif
 #ifdef AK_OS_WINDOWS
+#    include <LibMediaCodecs/FFmpeg/FFmpegD3D12VAVideoDecoder.h>
 #    include <LibMediaCodecs/WindowsMediaFoundation/WindowsMediaFoundationVideoDecoder.h>
 #endif
 
@@ -32,10 +36,22 @@ static DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> create_vulkan_video_decoder(C
 }
 #endif
 
-#ifdef AK_OS_WINDOWS
-static DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> create_windows_media_foundation_video_decoder(CodecID codec_id, ReadonlyBytes codec_initialization_data)
+#ifdef USE_VAAPI
+static DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> create_vaapi_video_decoder(CodecID codec_id, ReadonlyBytes codec_initialization_data)
 {
-    return NonnullOwnPtr<VideoDecoder> { TRY(WindowsMediaFoundation::WindowsMediaFoundationVideoDecoder::try_create(codec_id, codec_initialization_data)) };
+    return NonnullOwnPtr<VideoDecoder> { TRY(FFmpeg::FFmpegVAAPIVideoDecoder::try_create(codec_id, codec_initialization_data)) };
+}
+#endif
+
+#ifdef AK_OS_WINDOWS
+static Optional<DecoderCapabilities> windows_media_foundation_direct3d12_capabilities(ParsedCodec const& codec)
+{
+    return WindowsMediaFoundation::WindowsMediaFoundationVideoDecoder::capabilities(codec, WindowsMediaFoundation::WindowsMediaFoundationVideoDecoder::Mode::Direct3D12);
+}
+
+static DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> create_windows_media_foundation_direct3d12_video_decoder(CodecID codec_id, ReadonlyBytes codec_initialization_data)
+{
+    return NonnullOwnPtr<VideoDecoder> { TRY(WindowsMediaFoundation::WindowsMediaFoundationVideoDecoder::try_create(codec_id, codec_initialization_data, WindowsMediaFoundation::WindowsMediaFoundationVideoDecoder::Mode::Direct3D12)) };
 }
 #endif
 
@@ -47,14 +63,19 @@ ReadonlySpan<VideoDecoderRegistration> hardware_video_decoders()
     };
     return decoders;
 #elif defined(AK_OS_WINDOWS)
-    // These are the system's software decoders until the transforms are given a D3D11 device to decode on.
+    // Media Foundation decodes H.264 and HEVC on the GPU, and FFmpeg decodes VP9 and AV1 there.
     static constexpr Array decoders {
-        VideoDecoderRegistration { WindowsMediaFoundation::WindowsMediaFoundationVideoDecoder::capabilities, create_windows_media_foundation_video_decoder },
+        VideoDecoderRegistration { windows_media_foundation_direct3d12_capabilities, create_windows_media_foundation_direct3d12_video_decoder },
+        VideoDecoderRegistration { FFmpeg::FFmpegD3D12VAVideoDecoder::capabilities, FFmpeg::FFmpegD3D12VAVideoDecoder::try_create },
     };
     return decoders;
 #elif defined(USE_VULKAN_DMABUF_IMAGES)
-    // Without a Vulkan device in the process, this answers no capabilities and creates nothing.
+    // Without a VA-API display or a Vulkan device in the process, each answers no capabilities and creates nothing.
+    // VA-API is the more mature of the two, so it is tried first.
     static constexpr Array decoders {
+#    ifdef USE_VAAPI
+        VideoDecoderRegistration { FFmpeg::FFmpegVAAPIVideoDecoder::capabilities, create_vaapi_video_decoder },
+#    endif
         VideoDecoderRegistration { FFmpeg::FFmpegVulkanVideoDecoder::capabilities, create_vulkan_video_decoder },
     };
     return decoders;

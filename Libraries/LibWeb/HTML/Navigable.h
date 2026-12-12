@@ -9,15 +9,15 @@
 #include <AK/Badge.h>
 #include <AK/Utf16String.h>
 #include <AK/Vector.h>
+#include <LibGC/Cell.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/Root.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibURL/URL.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/Directive.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/NavigateParams.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Directive.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/ReplicatedNavigableState.h>
@@ -25,8 +25,8 @@
 namespace Web::HTML {
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#navigable
-class WEB_API Navigable : public JS::Cell {
-    GC_CELL(Navigable, JS::Cell);
+class WEB_API Navigable : public GC::Cell {
+    GC_CELL(Navigable, GC::Cell);
 
 public:
     virtual ~Navigable() override;
@@ -73,6 +73,7 @@ public:
     virtual Optional<URL::Origin> active_document_origin() const = 0;
     virtual SandboxingFlagSet active_document_sandboxing_flag_set() const = 0;
     virtual bool active_document_is_fully_active() const = 0;
+    virtual bool active_window_has_sticky_activation() const = 0;
     virtual bool active_document_is_completely_loaded() const = 0;
     virtual bool active_document_is(DOM::Document const&) const = 0;
 
@@ -91,7 +92,6 @@ public:
     bool container_is_in_document_tree() const { return container_state().is_in_document_tree; }
     SandboxingFlagSet container_iframe_sandboxing_flag_set() const { return container_state().iframe_sandboxing_flag_set; }
     SandboxingFlagSet container_document_active_sandboxing_flag_set() const { return container_state().document_active_sandboxing_flag_set; }
-    EmbedderPolicy container_document_embedder_policy() const { return container_state().document_embedder_policy; }
 
     // https://w3c.github.io/webappsec-permissions-policy/#algo-create-from-response
     // NB: Given this navigable's container, whose state another process can report.
@@ -100,7 +100,6 @@ public:
     Optional<Utf16FlyString> container_name() const;
     ReferrerPolicy::ReferrerPolicy container_iframe_referrer_policy() const { return container_state().iframe_referrer_policy; }
 
-    virtual bool has_session_history_entry_and_ready_for_navigation() const = 0;
     virtual bool delays_the_load_event_of_its_container() const = 0;
 
     // https://html.spec.whatwg.org/multipage/interaction.html#currently-focused-area-of-a-top-level-traversable

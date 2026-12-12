@@ -15,6 +15,7 @@
 #include <AK/RefPtr.h>
 #include <AK/Vector.h>
 #include <LibCore/Forward.h>
+#include <LibMedia/ContainerID.h>
 #include <LibMedia/Demuxer.h>
 #include <LibMedia/Export.h>
 #include <LibMedia/TimeRanges.h>
@@ -83,7 +84,7 @@ public:
     static constexpr Media::BufferedRangesPolicy buffered_ranges_policy() { return Media::BufferedRangesPolicy::AllTracks; }
 
     // Every buffered frame is charged its own storage in addition to its data.
-    static constexpr size_t buffered_bytes_per_frame = 128;
+    static constexpr size_t buffered_bytes_per_frame = 136;
     Media::TimeRanges buffered_ranges() const;
     AK::Duration highest_presentation_timestamp(Media::Track const&) const;
 
@@ -106,10 +107,14 @@ public:
     void set_reached_end_of_stream();
     void clear_reached_end_of_stream();
 
+    // The container of the media segments that are appended, which a change of type can change.
+    void set_container_id(Media::ContainerID);
+
     virtual Media::DecoderErrorOr<void> create_context_for_track(Media::Track const&) override;
     virtual Media::DecoderErrorOr<Vector<Media::Track>> get_tracks_for_type(Media::TrackType) override;
     virtual Media::DecoderErrorOr<Optional<Media::Track>> get_preferred_track_for_type(Media::TrackType) override;
     virtual Media::DecoderErrorOr<Media::CodedFrame> get_next_sample_for_track(Media::Track const&) override;
+    virtual String name() const override;
     virtual AK::Duration select_fast_seek_target_for_track(Media::Track const&, AK::Duration target, Media::SeekMode) override;
     virtual Media::DecoderErrorOr<Media::DemuxerSeekResult> seek_to_most_recent_keyframe(Media::Track const&, AK::Duration, Media::DemuxerSeekOptions) override;
     virtual Media::DecoderErrorOr<AK::Duration> duration_of_track(Media::Track const&) override;
@@ -178,9 +183,15 @@ private:
     static void count_frame_duration(TrackData&, AK::Duration);
     static void decrement_frames_with_maximum_duration(TrackData&, size_t count);
     static Optional<ReadonlyBytes> codec_configuration_at_position(TrackData const&, size_t run_index, size_t frame_index);
-    static bool is_frame_evictable(TrackData const&, Media::CodedFrame const&, AK::Duration current_time);
+    // The frames that eviction leaves in place, so that playback and any reader, including one that has yet to
+    // seek or is about to seek, keep the data they read next.
+    struct ProtectedPresentationRange {
+        AK::Duration start;
+        AK::Duration end;
+    };
+    ProtectedPresentationRange protected_presentation_range_while_locked(TrackData const&, AK::Duration current_time) const;
     template<typename Callback>
-    static void for_each_earliest_evictable_group(TrackData const&, AK::Duration current_time, Callback);
+    static void for_each_earliest_evictable_group(TrackData const&, AK::Duration protected_start, Callback);
     static bool run_ends_at_last_appended_frame(TrackData const&, size_t run_index);
     static void note_delivered_frame(TrackData&, Media::CodedFrame const&);
     static void note_cursor_jumped(Cursor&);
@@ -192,7 +203,7 @@ private:
     static bool removed_frames_overlap_group_of_pictures_being_read(FrameRun const& cursor_run, size_t cursor_frame_index, size_t first_removed_frame_index, size_t removed_frame_count);
     size_t erase_frames_and_dependants(TrackData&, size_t run_index, size_t first_frame, size_t minimum_frame_count);
     Optional<size_t> find_run_to_play_from_while_locked(TrackData const&, AK::Duration) const;
-    bool move_cursor_to_presentation_time_while_locked(TrackData const&, Cursor&, AK::Duration);
+    bool move_cursor_to_presentation_time_while_locked(TrackData const&, Cursor&, AK::Duration) const;
     bool continue_into_next_run_while_locked(TrackData const&, Cursor&) const;
     ReadProgress advance_cursor_to_next_readable_frame_while_locked(TrackData const&, Cursor&);
     static void set_read_is_blocked_while_locked(TrackData&, bool);
@@ -213,6 +224,7 @@ private:
     Vector<NonnullOwnPtr<TrackData>> m_tracks;
 
     mutable Mutex m_mutex;
+    Optional<Media::ContainerID> m_container_id;
     ConditionVariable m_data_changed { m_mutex };
     bool m_reached_end_of_stream { false };
 

@@ -8,14 +8,15 @@ use ak::Utf16String;
 use libjs_rust::api::{Gc, GcRefCell, Map, Trace, Value, Vm};
 
 use super::audio_param::AudioParam;
-use crate::bindings::CallContext;
 use crate::bindings::conversions::{ToJs, to_dom_string};
-use crate::bindings::interface::{Ref, SecurityCheckType, Wrappable, allocate, this_implementation, wrap};
+use crate::bindings::interface::{
+    Interface, Ref, SecurityCheckType, Wrappable, allocate, implementation_of, this_object, wrap,
+};
 use crate::bindings::maplike::Maplike;
+use crate::bindings::world::BrandedCallContext;
 
 // https://webaudio.github.io/web-audio-api/#AudioParamMap
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct AudioParamMap {
     entries: GcRefCell<Vec<(Utf16String, Ref<AudioParam>)>>,
 }
@@ -50,7 +51,8 @@ impl Maplike for AudioParamMap {
     // https://webidl.spec.whatwg.org/#js-map-has
     fn has(vm: &Vm) -> libjs_rust::api::ThrowCompletionOr<Value> {
         // 1. Let O be the this value, implementation-checked against A with identifier "has" and type "method".
-        let (_, implementation, _cx) = this_implementation::<Self>(vm, "has", SecurityCheckType::Method)?;
+        let (wrapper, _) = this_object(vm, Self::wrapper_class(), Self::NAME, "has", SecurityCheckType::Method)?;
+        let implementation = implementation_of::<Self>(wrapper);
 
         // 2. Let map be the map entries of the IDL value that represents a reference to O.
         let map = &implementation.entries;
@@ -65,7 +67,7 @@ impl Maplike for AudioParamMap {
         Ok(Value::from_bool(map.borrow().iter().any(|entry| entry.0 == key)))
     }
 
-    fn map_entries(&self, cx: &CallContext) -> Gc<Map> {
+    fn map_entries(&self, cx: &BrandedCallContext<'_>) -> Gc<Map> {
         let map_entries = Map::create(cx.vm(), cx.realm());
         for (key, value) in &*self.entries.borrow() {
             let key = key.clone().to_js(cx).expect("a string converts to a JS value");
@@ -75,7 +77,7 @@ impl Maplike for AudioParamMap {
         map_entries
     }
 
-    fn map_value(&self, cx: &CallContext, key: &Utf16String) -> Option<Value> {
+    fn map_value(&self, cx: &BrandedCallContext<'_>, key: &Utf16String) -> Option<Value> {
         let entries = self.entries.borrow();
         let entry = entries.iter().find(|entry| &entry.0 == key)?;
         Some(Value::from_object(wrap(cx, entry.1)))

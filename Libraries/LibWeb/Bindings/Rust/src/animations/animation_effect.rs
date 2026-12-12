@@ -24,7 +24,8 @@ use super::keyframe_effect::KeyframeEffect;
 use crate::bindings::conversions::ToJs;
 use crate::bindings::interface::Wrappable;
 use crate::bindings::interface::{Inherits, Ref, cell_from_abi, cell_into_abi};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::css::css_numeric_value::{AnyCSSNumericValue, CSSNumberish};
 use core::ops::Deref;
 use libjs_rust::api::{ThrowCompletionOr, Value, Vm};
@@ -94,9 +95,12 @@ pub(crate) struct AnimationEffect {
 // SAFETY: Visits the cells of the host that keep the record's associated animation and target element alive, as the
 //         host visits them.
 unsafe impl Trace for AnimationEffect {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        let Some(raw) = visitor.as_raw() else {
+            return;
+        };
         // SAFETY: The effect holds a reference to the record, and the visitor is one LibGC passed in.
-        unsafe { web_animation_effect_visit_host_cells(self.record.as_host_ptr(), visitor.as_raw().cast()) };
+        unsafe { web_animation_effect_visit_host_cells(self.record.as_host_ptr(), raw.as_ptr().cast()) };
     }
 }
 
@@ -134,7 +138,7 @@ impl AnimationEffect {
     }
 
     // https://www.w3.org/TR/web-animations-1/#dom-animationeffect-gettiming
-    pub(crate) fn get_timing(&self, _cx: &mut CallContext) -> WebIdlResult<EffectTiming> {
+    pub(crate) fn get_timing(&self, _cx: &BrandedCallContext<'_>) -> WebIdlResult<EffectTiming> {
         self.update_style_if_needed();
 
         // Returns the specified timing properties for this animation effect.
@@ -160,7 +164,7 @@ impl AnimationEffect {
 
     // https://www.w3.org/TR/web-animations-1/#dom-animationeffect-getcomputedtiming
     // https://drafts.csswg.org/web-animations-2/#dom-animationeffect-getcomputedtiming
-    pub(crate) fn get_computed_timing(&self, cx: &mut CallContext) -> WebIdlResult<ComputedEffectTiming> {
+    pub(crate) fn get_computed_timing(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<ComputedEffectTiming> {
         let vm = cx.vm();
         self.update_style_if_needed();
 
@@ -227,7 +231,7 @@ impl AnimationEffect {
     }
 
     // https://www.w3.org/TR/web-animations-1/#dom-animationeffect-updatetiming
-    pub(crate) fn update_timing(&self, _cx: &mut CallContext, timing: OptionalEffectTiming) -> WebIdlResult<()> {
+    pub(crate) fn update_timing(&self, _cx: &BrandedCallContext<'_>, timing: OptionalEffectTiming) -> WebIdlResult<()> {
         self.update_the_timing_properties(timing)
     }
 
@@ -365,7 +369,6 @@ pub(crate) fn to_optional_effect_timing(effect_timing: EffectTiming) -> Optional
 
 /// An object script sees of an effect, of the interface that inherits from AnimationEffect it is of.
 #[derive(Clone, Copy, PartialEq, Trace)]
-#[gc(crate = libjs_rust)]
 #[allow(clippy::enum_variant_names, reason = "the variants have the interfaces’ names")]
 pub(crate) enum AnyAnimationEffect {
     AnimationEffect(Ref<AnimationEffect>),
@@ -384,7 +387,7 @@ impl Deref for AnyAnimationEffect {
 }
 
 impl ToJs for AnyAnimationEffect {
-    fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
+    fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
         match self {
             Self::AnimationEffect(effect) => effect.to_js(cx),
             Self::KeyframeEffect(effect) => effect.to_js(cx),

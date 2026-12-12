@@ -22,6 +22,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -74,16 +75,55 @@ struct ArgvList {
     }
 };
 
-static Vector<char const*> environment_for_child(ProcessSpawnOptions const& options)
+static Vector<char const*> environment_for_child(ProcessSpawnOptions const& options, Optional<ByteString> const& inherited_handles_entry)
 {
     Vector<char const*> environment;
-    if (!options.environment.has_value())
+    if (!options.environment.has_value() && !inherited_handles_entry.has_value())
         return environment;
-    environment.ensure_capacity(options.environment->size() + 1);
-    for (auto const& variable : *options.environment)
-        environment.append(variable.characters());
+    auto keep_variable = [&](char const* variable) {
+        if (!is_inherited_handles_environment_entry(StringView { variable, strlen(variable) }))
+            environment.append(variable);
+    };
+    if (options.environment.has_value()) {
+        environment.ensure_capacity(options.environment->size() + 2);
+        for (auto const& variable : *options.environment)
+            keep_variable(variable.characters());
+    } else {
+        for (auto** variable = Environment::raw_environ(); *variable; ++variable)
+            keep_variable(*variable);
+    }
+    if (inherited_handles_entry.has_value())
+        environment.append(inherited_handles_entry->characters());
     environment.append(nullptr);
     return environment;
+}
+
+static Vector<ProcessSpawnOptions::FileActionType> file_actions_for(ProcessSpawnOptions const& options)
+{
+    Vector<ProcessSpawnOptions::FileActionType> file_actions;
+    auto add_standard_stream = [&](StandardStream const& stream, int fd, File::OpenMode null_device_mode) {
+        switch (stream.kind()) {
+        case StandardStream::Kind::Inherited:
+            return;
+        case StandardStream::Kind::NullDevice:
+            file_actions.append(FileAction::OpenFile { .path = "/dev/null", .mode = null_device_mode, .fd = fd });
+            return;
+        case StandardStream::Kind::Handle:
+            file_actions.append(FileAction::DupFd { .write_fd = stream.given_handle().fd(), .fd = fd });
+            return;
+        }
+        VERIFY_NOT_REACHED();
+    };
+    add_standard_stream(options.standard_input, STDIN_FILENO, File::OpenMode::Read);
+    add_standard_stream(options.standard_output, STDOUT_FILENO, File::OpenMode::Write);
+    add_standard_stream(options.standard_error, STDERR_FILENO, File::OpenMode::Write);
+    for (auto const& inherited_handle : options.inherited_handles) {
+        auto fd = inherited_handle.handle().visit([](auto const& handle) { return handle->fd(); });
+        file_actions.append(FileAction::DupFd { .write_fd = fd, .fd = fd });
+    }
+    for (auto const& file_action : options.file_actions)
+        file_actions.append(file_action);
+    return file_actions;
 }
 
 static char** environment_pointer(Vector<char const*>& environment)
@@ -109,7 +149,7 @@ Process::~Process()
 }
 
 #if defined(AK_OS_LINUX)
-static Optional<int> run_file_actions_in_child(Vector<ProcessSpawnOptions::FileActionType> const& file_actions)
+static Optional<int> run_file_actions_in_child(ReadonlySpan<ProcessSpawnOptions::FileActionType> file_actions)
 {
     for (auto const& file_action : file_actions) {
         auto error = file_action.visit(
@@ -162,7 +202,7 @@ static int file_action_target(ProcessSpawnOptions::FileActionType const& file_ac
 }
 
 // The descriptors above stderr that the child gets on purpose, in ascending order.
-static Vector<int> declared_descriptors(Vector<ProcessSpawnOptions::FileActionType> const& file_actions)
+static Vector<int> declared_descriptors(ReadonlySpan<ProcessSpawnOptions::FileActionType> file_actions)
 {
     Vector<int> descriptors;
     for (auto const& file_action : file_actions) {
@@ -266,6 +306,7 @@ static Optional<int> close_undeclared_descriptors(ReadonlySpan<int> declared_des
 
 struct SpawnedChildContext {
     ProcessSpawnOptions const& options;
+    ReadonlySpan<ProcessSpawnOptions::FileActionType> file_actions;
     Span<char const*> arguments;
     char** environment { nullptr };
     ReadonlySpan<int> descriptors_to_keep;
@@ -277,15 +318,17 @@ struct SpawnedChildContext {
     int child_errno { 0 };
 };
 
+[[noreturn]] NO_SANITIZE_ADDRESS static void report_errno_and_exit(SpawnedChildContext& context, int error)
+{
+    context.child_errno = error;
+    _exit(127);
+}
+
 // The child shares our memory but has its own stack until exec(), while the spawning thread waits.
 // Like a vfork() child, it may only make system calls: allocating could corrupt our heap.
 NO_SANITIZE_ADDRESS static int spawned_child_main(void* argument)
 {
     auto& context = *static_cast<SpawnedChildContext*>(argument);
-    auto report_errno_and_exit = [&](int error) {
-        context.child_errno = error;
-        _exit(127);
-    };
 
     // Reset handlers before unblocking signals so they cannot touch our shared state.
     // Use raw syscalls to avoid sanitizer wrappers modifying bookkeeping in our memory.
@@ -298,7 +341,9 @@ NO_SANITIZE_ADDRESS static int spawned_child_main(void* argument)
         KernelSignalAction action {};
         if (syscall(SYS_rt_sigaction, signal_number, nullptr, &action, kernel_signal_set_size) < 0)
             continue;
-        if (action.handler == reinterpret_cast<void*>(SIG_IGN) || action.handler == reinterpret_cast<void*>(SIG_DFL))
+        // NB: Spawned programs get SIGPIPE's default action, even if we ignore it.
+        if (action.handler == reinterpret_cast<void*>(SIG_DFL)
+            || (action.handler == reinterpret_cast<void*>(SIG_IGN) && signal_number != SIGPIPE))
             continue;
         KernelSignalAction default_action {};
         default_action.handler = reinterpret_cast<void*>(SIG_DFL);
@@ -307,42 +352,41 @@ NO_SANITIZE_ADDRESS static int spawned_child_main(void* argument)
 
     if (context.options.die_with_parent) {
         if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0)
-            report_errno_and_exit(errno);
+            report_errno_and_exit(context, errno);
         if (getppid() != context.parent_pid)
             _exit(127);
     }
 
     if (context.options.new_process_group && setpgid(0, 0) < 0)
-        report_errno_and_exit(errno);
+        report_errno_and_exit(context, errno);
 
-    if (auto error = run_file_actions_in_child(context.options.file_actions); error.has_value())
-        report_errno_and_exit(error.value());
+    if (auto error = run_file_actions_in_child(context.file_actions); error.has_value())
+        report_errno_and_exit(context, error.value());
     if (auto error = close_undeclared_descriptors(context.descriptors_to_keep); error.has_value())
-        report_errno_and_exit(error.value());
+        report_errno_and_exit(context, error.value());
 
     if (syscall(SYS_rt_sigprocmask, SIG_SETMASK, &context.child_signal_mask, nullptr, kernel_signal_set_size) < 0)
-        report_errno_and_exit(errno);
+        report_errno_and_exit(context, errno);
 
     if (context.options.search_for_executable_in_path)
         execvpe(context.options.executable.characters(), const_cast<char* const*>(context.arguments.data()), context.environment);
     else
         execve(context.options.executable.characters(), const_cast<char* const*>(context.arguments.data()), context.environment);
 
-    report_errno_and_exit(errno);
-    return 127;
+    report_errno_and_exit(context, errno);
 }
 
 // Share memory until exec(), as posix_spawn() does, to avoid fork()'s page-table copying and copy-on-write setup.
-static ErrorOr<pid_t> fork_and_exec(ProcessSpawnOptions const& options, Span<char const*> arguments)
+static ErrorOr<pid_t> fork_and_exec(ProcessSpawnOptions const& options, ReadonlySpan<ProcessSpawnOptions::FileActionType> file_actions, Span<char const*> arguments, char** environment)
 {
-    auto environment = environment_for_child(options);
-    auto descriptors_to_keep = declared_descriptors(options.file_actions);
+    auto descriptors_to_keep = declared_descriptors(file_actions);
     quick_sort(descriptors_to_keep);
 
     SpawnedChildContext context {
         .options = options,
+        .file_actions = file_actions,
         .arguments = arguments,
-        .environment = environment_pointer(environment),
+        .environment = environment,
         .descriptors_to_keep = descriptors_to_keep,
         .parent_pid = getpid(),
         .parent_signal_mask = {},
@@ -413,9 +457,15 @@ ErrorOr<Process> Process::spawn(ProcessSpawnOptions const& options)
     for (auto const& argument : options.arguments)
         argv_list.append(argument.characters());
 
+    Optional<ByteString> inherited_handles_entry;
+    if (!options.inherited_handles.is_empty())
+        inherited_handles_entry = TRY(inherited_handles_environment_entry(options.inherited_handles));
+    auto environment = environment_for_child(options, inherited_handles_entry);
+    auto file_actions = file_actions_for(options);
+
 #if defined(AK_OS_LINUX)
     // NB: posix_spawn() cannot ask for the parent death signal, and it cannot close the descriptors that nobody declared.
-    return Process { TRY(fork_and_exec(options, argv_list.get())) };
+    return Process { TRY(fork_and_exec(options, file_actions, argv_list.get(), environment_pointer(environment))) };
 #endif
 
 #define CHECK(invocation)                  \
@@ -458,9 +508,16 @@ ErrorOr<Process> Process::spawn(ProcessSpawnOptions const& options)
     }
 #endif
 
+    // Spawned programs get SIGPIPE's default action, even if we ignore it.
+    sigset_t default_signals;
+    sigemptyset(&default_signals);
+    sigaddset(&default_signals, SIGPIPE);
+    CHECK(posix_spawnattr_setsigdefault(&spawn_attributes, &default_signals));
+    spawn_flags |= POSIX_SPAWN_SETSIGDEF;
+
     CHECK(posix_spawnattr_setflags(&spawn_attributes, spawn_flags));
 
-    for (auto const& file_action : options.file_actions) {
+    for (auto const& file_action : file_actions) {
         TRY(file_action.visit(
             [&](FileAction::OpenFile const& action) -> ErrorOr<void> {
                 CHECK(posix_spawn_file_actions_addopen(
@@ -491,7 +548,6 @@ ErrorOr<Process> Process::spawn(ProcessSpawnOptions const& options)
 
 #undef CHECK
 
-    auto environment = environment_for_child(options);
     pid_t pid;
     if (options.search_for_executable_in_path) {
         pid = TRY(System::posix_spawnp(options.executable.view(), &spawn_actions, &spawn_attributes, const_cast<char**>(argv_list.get().data()), environment_pointer(environment)));
@@ -663,6 +719,11 @@ void Process::wait_for_debugger_and_break()
 pid_t Process::pid() const
 {
     return m_pid;
+}
+
+ErrorOr<void> Process::terminate(TerminationMode mode) const
+{
+    return System::kill(m_pid, mode == TerminationMode::Graceful ? SIGTERM : SIGKILL);
 }
 
 ErrorOr<int> Process::wait_for_termination() const

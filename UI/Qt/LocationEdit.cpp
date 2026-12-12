@@ -439,7 +439,8 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, Nonnull
 
     m_location_in_use_chip = new InUseChip(this, ChromeIcon::Location, "Using your location", "This page is using your location");
     m_microphone_in_use_chip = new InUseChip(this, ChromeIcon::Microphone, "Using your microphone", "This page is using your microphone");
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip }) {
+    m_camera_in_use_chip = new InUseChip(this, ChromeIcon::Camera, "Using your camera", "This page is using your camera");
+    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip }) {
         chip->on_size_change = [this] {
             update_text_margins();
             update_trailing_item_positions();
@@ -451,7 +452,7 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, Nonnull
     }
     update_in_use_chip_icons();
 
-    for (auto* button : { m_leading_icon_button, m_trailing_action_button, m_translate_button, m_zoom_indicator_button, static_cast<QToolButton*>(m_location_in_use_chip), static_cast<QToolButton*>(m_microphone_in_use_chip) })
+    for (auto* button : { m_leading_icon_button, m_trailing_action_button, m_translate_button, m_zoom_indicator_button, static_cast<QToolButton*>(m_location_in_use_chip), static_cast<QToolButton*>(m_microphone_in_use_chip), static_cast<QToolButton*>(m_camera_in_use_chip) })
         button->installEventFilter(this);
 
     update_text_margins();
@@ -653,11 +654,6 @@ void LocationEdit::update_completion_title()
     update_trailing_item_positions();
 }
 
-QAction* LocationEdit::trailing_action() const
-{
-    return m_trailing_action_button->defaultAction();
-}
-
 void LocationEdit::set_translate_action(QAction* action)
 {
     if (m_translate_action == action)
@@ -823,7 +819,12 @@ void LocationEdit::set_field_hovered(bool hovered)
 
 void LocationEdit::contextMenuEvent(QContextMenuEvent* event)
 {
-    QMenu* menu = createStandardContextMenu();
+    // NB: A menu is kept until another is shown in its place, as Cocoa delivers a native menu's choice through queued
+    //     events after the menu closes.
+    if (m_context_menu)
+        delete_menu_later(*m_context_menu);
+    auto* menu = createStandardContextMenu();
+    m_context_menu = menu;
 
     auto* paste_action = menu->findChild<QAction*>(QStringLiteral("edit-paste"), Qt::FindDirectChildrenOnly);
 
@@ -832,15 +833,13 @@ void LocationEdit::contextMenuEvent(QContextMenuEvent* event)
 
     bool has_search_engine = m_settings.search_engine_settings().engine.has_value();
     auto paste_and_go_text = WebView::Omnibox::text_for_paste_and_go_action(clipboard_text, has_search_engine);
-    // Escape any &s so Qt doesn't treat them as mnemonics.
-    paste_and_go_text = MUST(paste_and_go_text.replace("&"sv, "&&"sv, ReplaceMode::All));
 
     bool clipboard_holds_url = !has_search_engine || (!clipboard_text.is_empty() && WebView::location_looks_like_url(clipboard_text));
     auto paste_and_go_icon = clipboard_holds_url
         ? create_chrome_icon(ChromeIcon::Forward, Theme::chrome_palette(*this))
         : QIcon::fromTheme(QIcon::ThemeIcon::SystemSearch);
 
-    auto* paste_and_go_action = new QAction(paste_and_go_icon, qstring_from_ak_string(paste_and_go_text), menu);
+    auto* paste_and_go_action = new QAction(paste_and_go_icon, escape_ampersands(qstring_from_ak_string(paste_and_go_text)), menu);
     paste_and_go_action->setEnabled(!isReadOnly() && !qt_clipboard_text.isEmpty());
     connect(paste_and_go_action, &QAction::triggered, this, [this, clipboard_text, qt_clipboard_text] {
         setText(qt_clipboard_text);
@@ -862,7 +861,6 @@ void LocationEdit::contextMenuEvent(QContextMenuEvent* event)
         menu->addAction(paste_and_go_action);
 
     execute_context_menu(*menu, event->globalPos());
-    delete menu;
 }
 
 // Leaving a tab parks its omnibox's editing session: the suggestion popup closes, but everything else is kept,
@@ -1142,7 +1140,7 @@ QSize LocationEdit::minimumSizeHint() const
 int LocationEdit::in_use_chips_width_beyond_icons() const
 {
     auto width = 0;
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip }) {
+    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip }) {
         if (chip)
             width += chip->width_beyond_icon();
     }
@@ -1155,10 +1153,10 @@ void LocationEdit::fit_in_use_chips()
 {
     auto margins = textMargins();
     auto width_for_words = NativeTextEditingLineEdit::minimumSizeHint().width() - margins.left() - margins.right() + m_text_leading_margin + trailing_text_margin();
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip })
+    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip })
         width_for_words += chip->width_missing_for_words();
 
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip })
+    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip })
         chip->set_words_fit(width() >= width_for_words);
 }
 
@@ -1203,7 +1201,7 @@ void LocationEdit::update_trailing_item_positions()
     auto chip_x = items_x;
     if (!m_zoom_indicator_button->isHidden())
         chip_x -= LOCATION_ZOOM_CHIP_GAP + zoom_button_size.width();
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip }) {
+    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip }) {
         auto chip_size = chip->size();
         chip->move(chip_x - LOCATION_ZOOM_CHIP_GAP - chip_size.width(), (height() - chip_size.height()) / 2);
         chip->raise();
@@ -1220,7 +1218,7 @@ void LocationEdit::search_engine_settings_changed()
 
 void LocationEdit::update_text_margins()
 {
-    if (m_location_in_use_chip && m_microphone_in_use_chip)
+    if (m_location_in_use_chip && m_microphone_in_use_chip && m_camera_in_use_chip)
         fit_in_use_chips();
     setTextMargins(m_text_leading_margin, 0, trailing_text_margin(), 0);
 }
@@ -1235,7 +1233,7 @@ int LocationEdit::trailing_text_margin() const
         margin += m_translate_button->width();
     if (m_zoom_indicator_button && !m_zoom_indicator_button->isHidden())
         margin += m_zoom_indicator_button->width() + LOCATION_ZOOM_CHIP_GAP;
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip }) {
+    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip }) {
         if (chip && !chip->isHidden())
             margin += chip->width() + LOCATION_ZOOM_CHIP_GAP;
     }
@@ -1385,7 +1383,9 @@ void LocationEdit::update_location_icon()
     auto is_showing_insecure_url_for_display = !hasFocus()
         && m_url.has_value()
         && text() == display_url()
-        && m_url->scheme() == "http"sv;
+        && m_url->scheme() == "http"sv
+        // NB: Loopback hosts are potentially trustworthy even over plain HTTP, so local servers get no warning.
+        && !(m_url->host().has_value() && m_url->host()->is_loopback_or_localhost());
 
     // NB: Pages without a site of their own, such as about:blank, show the icon too, so there is always one in its
     //     place.
@@ -1459,9 +1459,14 @@ void LocationEdit::set_microphone_in_use(bool in_use)
     m_microphone_in_use_chip->set_in_use(in_use);
 }
 
+void LocationEdit::set_camera_in_use(bool in_use)
+{
+    m_camera_in_use_chip->set_in_use(in_use);
+}
+
 void LocationEdit::update_in_use_chip_icons()
 {
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip }) {
+    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip }) {
         if (chip)
             chip->update_icon(Theme::chrome_palette(*this));
     }
@@ -1672,25 +1677,12 @@ int LocationEdit::serialized_url_position_for_display_position(int display_posit
     return last_serialized_position;
 }
 
-// NB: The field never shows the address of the new tab page, so that it is empty there, ready to be typed in. A website
-//     chosen as the new tab page is shown, as on any other tab.
-static bool is_new_tab_page(URL::URL const& url, WebView::Settings const& settings)
-{
-    if (url.scheme() != "about"sv)
-        return false;
-    if (url == URL::about_newtab())
-        return true;
-    // NB: Web content can write into about:blank and about:srcdoc, so an empty field there would let a page pass itself
-    //     off as a new tab, even when one of them is chosen as the new tab page.
-    if (url.serialize_path().is_one_of("blank"sv, "srcdoc"sv))
-        return false;
-    return url == settings.new_tab_page_url();
-}
-
+// The field never shows the address of the new tab page, so that it is empty there, ready to be typed in. A website
+// chosen as the new tab page is shown, as on any other tab.
 QString LocationEdit::serialized_url() const
 {
     VERIFY(m_url.has_value());
-    if (is_new_tab_page(*m_url, m_settings))
+    if (m_settings.is_builtin_new_tab_page(*m_url))
         return {};
     return qstring_from_ak_string(m_url->serialize());
 }
@@ -1698,7 +1690,7 @@ QString LocationEdit::serialized_url() const
 QString LocationEdit::display_url() const
 {
     VERIFY(m_url.has_value());
-    if (is_new_tab_page(*m_url, m_settings))
+    if (m_settings.is_builtin_new_tab_page(*m_url))
         return {};
     if (m_shows_host_only && m_url->scheme().is_one_of("http"sv, "https"sv))
         return qstring_from_ak_string(WebView::authority_for_display(*m_url));

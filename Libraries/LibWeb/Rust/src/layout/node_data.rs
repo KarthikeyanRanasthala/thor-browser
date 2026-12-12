@@ -66,8 +66,8 @@ impl LayoutStyleRef {
         std::ptr::NonNull::new(pointer.cast_mut()).map(|pointer| Self(pointer.cast()))
     }
 
-    pub(crate) fn as_ptr(self) -> *const c_void {
-        self.0.as_ptr().cast_const().cast()
+    pub(crate) fn as_ptr(self) -> *const crate::css::computed_value_views::StyleRecordGroups {
+        self.0.as_ptr().cast_const()
     }
 
     /// A style no read reaches, for a row a test lays out without reading its style.
@@ -129,6 +129,41 @@ impl FfiNodeIdentity {
         self.style_node == 0 && !self.is_document
     }
 }
+
+/// The kinds of nodes that are not boxes, one bit per kind, which C++ reads: Unset, BreakNode, GeneratedTextNode,
+/// InlineNode, Node, TextNode and WordBreakOpportunityNode.
+pub const NON_BOX_NODE_KINDS: u64 =
+    (1u64 << 0) | (1u64 << 4) | (1u64 << 8) | (1u64 << 10) | (1u64 << 15) | (1u64 << 35) | (1u64 << 40);
+
+const _: () = {
+    let kinds = [
+        NodeKind::Unset,
+        NodeKind::BreakNode,
+        NodeKind::GeneratedTextNode,
+        NodeKind::InlineNode,
+        NodeKind::Node,
+        NodeKind::TextNode,
+        NodeKind::WordBreakOpportunityNode,
+    ];
+    let mut mask = 0u64;
+    let mut index = 0;
+    while index < kinds.len() {
+        mask |= 1 << kinds[index] as u8;
+        index += 1;
+    }
+    assert!(mask == NON_BOX_NODE_KINDS);
+};
+
+/// The values of ‘overflow’ that make a box other than the viewport a scroll container, one bit per keyword, which C++
+/// reads: auto, hidden and scroll.
+pub const SCROLL_CONTAINER_OVERFLOW_KEYWORDS: u8 = (1 << 0) | (1 << 2) | (1 << 3);
+
+const _: () = {
+    use crate::css::css_enums::overflow;
+    assert!(
+        SCROLL_CONTAINER_OVERFLOW_KEYWORDS == (1 << overflow::AUTO) | (1 << overflow::HIDDEN) | (1 << overflow::SCROLL)
+    );
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -229,7 +264,15 @@ impl NodeFlag {
         | Self::UsesButtonLayout as u32
         | Self::IsEditingHost as u32
         | Self::IsBody as u32
-        | Self::ReplacedBoxCanHaveChildren as u32;
+        | Self::ReplacedBoxCanHaveChildren as u32
+        | Self::ProducesLineBoxFragmentWhenEmpty as u32;
+}
+
+/// Facts about what element a row is the principal box of, which the [`NodeFlag`] word has no bits left for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum ElementFact {
+    IsHtmlSelectElement = 1 << 0,
 }
 
 /// Facts a node takes from its ancestors. They are derived when the node is attached or its
@@ -309,6 +352,9 @@ pub(crate) struct NodeData {
     pub next_sibling: ShapeCell<NodeSlotId>,
     pub kind: ShapeCell<NodeKind>,
     pub generated_for: ShapeCell<u8>,
+    /// The [`ElementFact`]s of the element the row is the principal box of, which no style change changes. It sits in
+    /// what would otherwise be padding before `flags`.
+    pub element_facts: ShapeCell<u8>,
     pub flags: ShapeCell<u32>,
     /// Advanced on every layout invalidation that reaches this node or its
     /// subtree, with no propagation boundary: unlike intrinsic size resets,
@@ -336,6 +382,7 @@ impl Default for NodeData {
             next_sibling: ShapeCell::new(NodeSlotId::INVALID),
             kind: ShapeCell::new(NodeKind::Unset),
             generated_for: ShapeCell::new(0),
+            element_facts: ShapeCell::new(0),
             flags: ShapeCell::new(0),
             slot_generation: ShapeCell::new(0),
             compositor_animation_frame_kinds: ShapeCell::new(0),
@@ -462,6 +509,7 @@ mod tests {
     #[test]
     fn node_data_keeps_its_size_and_field_offsets() {
         assert_eq!(std::mem::size_of::<NodeData>(), 48);
+        assert_eq!(std::mem::offset_of!(NodeData, element_facts), 22);
         assert_eq!(std::mem::offset_of!(NodeData, flags), 24);
         assert_eq!(std::mem::offset_of!(NodeData, fragment_cache_epoch), 28);
         assert_eq!(std::mem::offset_of!(NodeData, slot_generation), 32);

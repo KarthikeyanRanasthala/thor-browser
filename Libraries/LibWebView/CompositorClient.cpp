@@ -24,10 +24,16 @@ void CompositorClient::die()
     }
 }
 
-void CompositorClient::gpu_device_identity_reported(Optional<Gfx::GpuDeviceIdentity> identity)
+void CompositorClient::gpu_device_reported(Optional<Gfx::GpuDeviceIdentity> identity, Optional<Gfx::DrmRenderNode> render_node)
 {
-    if (on_gpu_device_identity_reported)
-        on_gpu_device_identity_reported(move(identity));
+    if (on_gpu_device_reported)
+        on_gpu_device_reported(move(identity), render_node);
+}
+
+void CompositorClient::did_take_screenshot(Compositing::ScreenshotRequestId request_id, Optional<Gfx::ShareableBitmap> screenshot)
+{
+    if (on_screenshot_taken)
+        on_screenshot_taken(request_id, move(screenshot));
 }
 
 }

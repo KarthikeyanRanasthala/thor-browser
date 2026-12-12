@@ -20,12 +20,14 @@
 //! as it does for any descriptor in flight, so it does not matter whether the message is delivered to one receiver, to
 //! many, to a process that has no use for it, or to nobody.
 
-use core::ffi::c_int;
+use core::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
-use crate::gc::capi::GCPrimitiveStorageHandle;
+use libgc_api::capi::GCPrimitiveStorageHandle;
+
 use crate::gc::primitive_storage::{OutOfMemory, OwnedPrimitiveStorage, ZeroFillNewBytes};
+use crate::gc::shared_memory::RawDescriptor;
 use crate::random::get_random_u64;
 
 /// DataBlock::SharedBackingStore: the bytes of a fixed-length Shared Data Block, which every agent of the process that
@@ -102,15 +104,14 @@ pub type SharedStoreLifeline = std::os::fd::OwnedFd;
 pub type SharedStoreLifeline = std::os::windows::io::OwnedHandle;
 
 /// The lifeline as the descriptor that LibIPC and C++ pass around, which the caller then owns.
-pub fn lifeline_into_raw_descriptor(lifeline: SharedStoreLifeline) -> c_int {
+pub fn lifeline_into_raw_descriptor(lifeline: SharedStoreLifeline) -> RawDescriptor {
     #[cfg(unix)]
     {
         std::os::fd::IntoRawFd::into_raw_fd(lifeline)
     }
     #[cfg(windows)]
     {
-        // AK's to_fd() keeps the low 32 bits, which hold every value a kernel handle can have.
-        std::os::windows::io::IntoRawHandle::into_raw_handle(lifeline) as isize as c_int
+        std::os::windows::io::IntoRawHandle::into_raw_handle(lifeline)
     }
 }
 
@@ -119,7 +120,7 @@ pub fn lifeline_into_raw_descriptor(lifeline: SharedStoreLifeline) -> c_int {
 /// # Safety
 ///
 /// `descriptor` must be open, and owned by nothing else.
-pub unsafe fn lifeline_from_raw_descriptor(descriptor: c_int) -> SharedStoreLifeline {
+pub unsafe fn lifeline_from_raw_descriptor(descriptor: RawDescriptor) -> SharedStoreLifeline {
     // SAFETY: As the caller guarantees.
     unsafe { crate::gc::shared_memory::owned_from_raw_descriptor(descriptor) }
 }
@@ -129,7 +130,9 @@ pub unsafe fn lifeline_from_raw_descriptor(descriptor: c_int) -> SharedStoreLife
 /// # Safety
 ///
 /// `descriptor` must stay open for the call.
-pub unsafe fn duplicate_lifeline_from_raw_descriptor(descriptor: c_int) -> std::io::Result<SharedStoreLifeline> {
+pub unsafe fn duplicate_lifeline_from_raw_descriptor(
+    descriptor: RawDescriptor,
+) -> std::io::Result<SharedStoreLifeline> {
     #[cfg(unix)]
     {
         // SAFETY: As the caller guarantees.
@@ -137,18 +140,18 @@ pub unsafe fn duplicate_lifeline_from_raw_descriptor(descriptor: c_int) -> std::
     }
     #[cfg(windows)]
     {
-        // SAFETY: As the caller guarantees. AK's to_handle() sign-extends the int.
-        unsafe {
-            std::os::windows::io::BorrowedHandle::borrow_raw(descriptor as isize as std::os::windows::io::RawHandle)
-        }
-        .try_clone_to_owned()
+        // SAFETY: As the caller guarantees.
+        unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(descriptor) }.try_clone_to_owned()
     }
 }
+
+/// Something that a message names, which the agents of the process share: a store, or the shared memory of an embedder.
+pub type SharedByMessage = Arc<dyn Any + Send + Sync>;
 
 /// What keeps the stores that a message names.
 pub enum SharedStorePin {
     /// For a message in memory of this process.
-    Counted(Vec<Arc<SharedBackingStore>>),
+    Counted(Vec<SharedByMessage>),
     /// For a message that has been through a socket, or is about to go through one.
     Lifeline(SharedStoreLifeline),
 }
@@ -183,11 +186,10 @@ impl SharedStorePin {
 /// Stores that a message keeps alive, until the last duplicate of its lifeline is closed.
 struct PinnedStores {
     /// The write end of the pipe, which only ever reports that the read end is gone.
-    // NB: Windows does not poll it yet, see take_pins_nothing_holds().
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg(unix)]
     write_end: std::io::PipeWriter,
     /// NB: Only dropped for what it keeps alive.
-    _stores: Vec<Arc<SharedBackingStore>>,
+    _stores: Vec<SharedByMessage>,
 }
 
 fn pinned_stores() -> std::sync::MutexGuard<'static, Vec<PinnedStores>> {
@@ -221,8 +223,8 @@ fn take_pins_nothing_holds(pins: &mut Vec<PinnedStores>) -> Vec<PinnedStores> {
     .collect()
 }
 
-// FIXME: Find out on Windows when a pipe has lost its reader. Until then, the stores of a message stay for as long as
-//        the process does.
+// FIXME: Find out on Windows when the last duplicate of a lifeline is closed. Until then, the stores of a message stay
+//        for as long as the process does.
 #[cfg(windows)]
 fn take_pins_nothing_holds(_: &mut Vec<PinnedStores>) -> Vec<PinnedStores> {
     Vec::new()
@@ -237,7 +239,8 @@ pub fn release_stores_of_lost_messages() {
 }
 
 /// A new lifeline that keeps `stores` for as long as it, or a duplicate of it, is open anywhere.
-fn pin_stores_for_a_message(stores: Vec<Arc<SharedBackingStore>>) -> std::io::Result<SharedStoreLifeline> {
+#[cfg(unix)]
+fn pin_stores_for_a_message(stores: Vec<SharedByMessage>) -> std::io::Result<SharedStoreLifeline> {
     release_stores_of_lost_messages();
     let (read_end, write_end) = std::io::pipe()?;
     pinned_stores().push(PinnedStores {
@@ -245,4 +248,33 @@ fn pin_stores_for_a_message(stores: Vec<Arc<SharedBackingStore>>) -> std::io::Re
         _stores: stores,
     });
     Ok(read_end.into())
+}
+
+/// A new lifeline that keeps `stores` for as long as it, or a duplicate of it, is open anywhere.
+///
+/// On Windows, nothing asks a lifeline whether its duplicates are gone yet, so all it has to be is a handle that can be
+/// duplicated and sent. It is an event without a name. A pipe has a name while it is made there, and a renderer runs in
+/// a sandbox that keeps it from making anything that has one.
+#[cfg(windows)]
+fn pin_stores_for_a_message(stores: Vec<SharedByMessage>) -> std::io::Result<SharedStoreLifeline> {
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+
+    unsafe extern "system" {
+        fn CreateEventW(
+            attributes: *const core::ffi::c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> RawHandle;
+    }
+
+    release_stores_of_lost_messages();
+    // SAFETY: Every argument may be null or zero, which asks for an event that has no name and is not set.
+    let event = unsafe { CreateEventW(core::ptr::null(), 1, 0, core::ptr::null()) };
+    if event.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    pinned_stores().push(PinnedStores { _stores: stores });
+    // SAFETY: The event was just made, and nothing else owns it.
+    Ok(unsafe { SharedStoreLifeline::from_raw_handle(event) })
 }

@@ -25,7 +25,6 @@ pub struct PendingInlineClip {
     path_winding_rule: WindingRule,
     serialized_path_bytes: Option<Rc<Vec<u8>>>,
     narrows_clip_rect_to_the_command_bounding_rect: bool,
-    space: Option<SpatialNodeIndex>,
 }
 
 impl PendingInlineClip {
@@ -45,7 +44,6 @@ impl PendingInlineClip {
             path_winding_rule: WindingRule::Nonzero,
             serialized_path_bytes: None,
             narrows_clip_rect_to_the_command_bounding_rect: false,
-            space: None,
         }
     }
 
@@ -64,13 +62,6 @@ impl PendingInlineClip {
         }
     }
 
-    pub fn subtracting_rounded_rect(rect: FloatRect, corner_radii: CornerRadii) -> Self {
-        Self {
-            mode: ClipMode::Difference,
-            ..Self::intersecting_rounded_rect(rect, corner_radii)
-        }
-    }
-
     pub fn intersecting_path(path: &Path, path_winding_rule: WindingRule) -> Self {
         Self {
             kind: InlineClipKind::Path,
@@ -85,27 +76,6 @@ impl PendingInlineClip {
             mode: ClipMode::Difference,
             ..Self::intersecting_path(path, path_winding_rule)
         }
-    }
-
-    /// Whether this clip alone keeps what it clips within `rect`, in the space of the command it is recorded on.
-    pub fn lies_within(&self, rect: FloatRect) -> bool {
-        self.space.is_none()
-            && self.mode == ClipMode::Intersect
-            && rect.contains_rect(self.clip_rect_or_path_device_bounds)
-    }
-
-    /// The same clip, applied in `space` rather than in the space of the command it ends up on, unless it already has
-    /// a space of its own. A clip in a space of its own does not bound the command, as the two spaces can move apart.
-    pub fn in_space(&self, space: SpatialNodeIndex) -> Self {
-        Self {
-            narrows_clip_rect_to_the_command_bounding_rect: false,
-            space: Some(self.space.unwrap_or(space)),
-            ..self.clone()
-        }
-    }
-
-    fn confines_the_command(&self) -> bool {
-        self.space.is_none() && self.mode == ClipMode::Intersect
     }
 
     fn recorded_clip_rect(&self, clip_rect_narrowed_to_the_command_bounding_rect: FloatRect) -> FloatRect {
@@ -128,7 +98,7 @@ fn record_bounds<C: DisplayListCommand>(
     inline_transform: Option<AffineTransform>,
 ) -> RecordBounds {
     let command_bounding_rect = command.bounding_rect();
-    let confining_clips = || inline_clips.iter().filter(|clip| clip.confines_the_command());
+    let confining_clips = || inline_clips.iter().filter(|clip| clip.mode == ClipMode::Intersect);
     let clip_rect_narrowed_to_the_command_bounding_rect = record_bounding_rect(
         command_bounding_rect,
         inline_transform,
@@ -147,7 +117,7 @@ fn record_bounds<C: DisplayListCommand>(
 }
 
 fn rect_of_inline_clip_confining_its_command(clip: &DisplayListInlineClip) -> Option<FloatRect> {
-    (!clip.has_own_space && clip.mode == ClipMode::Intersect).then_some(clip.clip_rect_or_path_device_bounds)
+    (clip.mode == ClipMode::Intersect).then_some(clip.clip_rect_or_path_device_bounds)
 }
 
 fn record_bounding_rect(
@@ -177,27 +147,6 @@ pub fn bounding_rect_computed_from_payload(header: &DisplayListCommandHeader, pa
         inline_transform_of(header, payload),
         inline_clips_of(header, payload).filter_map(|clip| rect_of_inline_clip_confining_its_command(&clip)),
     )
-}
-
-/// Whether a record whose bounds meet `rect` can paint within it. A ring paints nothing where `rect` lies inside its
-/// inner edge, as the focus ring of a field does nowhere over the field's caret.
-pub fn record_can_paint_within(header: &DisplayListCommandHeader, payload: &[u8], rect: IntRect) -> bool {
-    if header.command_type != DisplayListCommandType::FillRoundedRectRing || header.has_inline_transform {
-        return true;
-    }
-    let Some(inner) = read_command::<FillRoundedRectRing>(payload).unfilled_inner_rect() else {
-        return true;
-    };
-    // The rounded corners of the inner edge reach into it no farther than the largest radius, so a rect clear of
-    // those corners lies inside the inner rect made that much narrower or that much shorter.
-    let radii = read_command::<FillRoundedRectRing>(payload).corner_radii;
-    let corner = [radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left]
-        .iter()
-        .map(|radius| radius.horizontal_radius.max(radius.vertical_radius).max(0))
-        .max()
-        .unwrap_or(0);
-    !inner.shrunken(0, corner, 0, corner).contains_rect(rect)
-        && !inner.shrunken(corner, 0, corner, 0).contains_rect(rect)
 }
 
 // A finished tape together with the run table summarizing it and the chunks it is cut into.
@@ -502,6 +451,16 @@ impl DisplayListBuilder {
     }
 
     pub fn finish_group<C: DisplayListCommand>(&mut self, group: OpenGroup, command: &C, context: ContextRef) {
+        self.finish_group_with_inline_transform(group, command, context, None);
+    }
+
+    pub fn finish_group_with_inline_transform<C: DisplayListCommand>(
+        &mut self,
+        group: OpenGroup,
+        command: &C,
+        context: ContextRef,
+        inline_transform: Option<AffineTransform>,
+    ) {
         debug_assert!(self.open_group_depth > 0);
         debug_assert_eq!(self.bytes.len() % COMMAND_ALIGNMENT, 0);
         assert!(
@@ -515,19 +474,19 @@ impl DisplayListBuilder {
         let inline_clips = group.suspended_inline_clips;
         let (path_spans, unpadded_payload_size) =
             Self::place_inline_clip_paths(&inline_clips, payload_end - payload_start);
-        let entries_size = Self::tail_entries_size(&inline_clips, None);
+        let entries_size = Self::tail_entries_size(&inline_clips, inline_transform);
         let padded_record_size =
             (HEADER_SIZE + unpadded_payload_size + entries_size).next_multiple_of(COMMAND_ALIGNMENT);
         let payload_size = padded_record_size - HEADER_SIZE;
         let entries_offset = payload_size - entries_size;
-        let header = Self::header_for::<C>(&inline_clips, None, payload_size);
-        let bounds = record_bounds(command, &inline_clips, None);
+        let header = Self::header_for::<C>(&inline_clips, inline_transform, payload_size);
+        let bounds = record_bounds(command, &inline_clips, inline_transform);
         self.bytes.resize(group.record_start + padded_record_size, 0);
         header.write_ffi_bytes(&mut self.bytes[group.record_start..group.record_start + HEADER_SIZE]);
         command.write_ffi_bytes(&mut self.bytes[payload_start..payload_start + std::mem::size_of::<C>()]);
         self.write_tail_entries(
             &inline_clips,
-            None,
+            inline_transform,
             &path_spans,
             payload_start,
             entries_offset,
@@ -627,9 +586,6 @@ impl DisplayListBuilder {
                 path_winding_rule: clip.path_winding_rule,
                 kind: clip.kind,
                 mode: clip.mode,
-                has_own_space: clip.space.is_some(),
-                space: clip.space.unwrap_or_default(),
-                padding: 0,
             };
             let entry_start = payload_start + entries_offset + index * INLINE_CLIP_ENTRY_SIZE;
             entry.write_ffi_bytes(&mut self.bytes[entry_start..entry_start + INLINE_CLIP_ENTRY_SIZE]);
@@ -653,6 +609,27 @@ pub fn append_record<C: DisplayListCommand>(bytes: &mut Vec<u8>, command: &C, in
     bytes[inline_start..inline_start + inline_data.len()].copy_from_slice(inline_data);
 }
 
+/// Appends a record as `append_record()` does, with its inline data written in place rather than copied. `write` gets
+/// the bytes, with room for the command after the header, and where the payload starts. It appends the inline data
+/// and returns the command, whose spans are offsets from the start of the payload.
+pub fn append_record_with_inline_data<C: DisplayListCommand>(
+    bytes: &mut Vec<u8>,
+    write: impl FnOnce(&mut Vec<u8>, usize) -> C,
+) {
+    debug_assert_eq!(bytes.len() % COMMAND_ALIGNMENT, 0);
+    let start = bytes.len();
+    let payload_start = start + HEADER_SIZE;
+    let inline_start = payload_start + std::mem::size_of::<C>();
+    bytes.resize(inline_start, 0);
+    let command = write(bytes, payload_start);
+    debug_assert!(bytes.len() >= inline_start);
+    let padded_record_size = (bytes.len() - start).next_multiple_of(COMMAND_ALIGNMENT);
+    bytes.resize(start + padded_record_size, 0);
+    let header = DisplayListBuilder::header_for::<C>(&[], None, padded_record_size - HEADER_SIZE);
+    header.write_ffi_bytes(&mut bytes[start..payload_start]);
+    command.write_ffi_bytes(&mut bytes[payload_start..inline_start]);
+}
+
 pub(crate) fn note_command(
     runs: &mut Vec<DisplayListCommandRun>,
     command_type: DisplayListCommandType,
@@ -663,7 +640,18 @@ pub(crate) fn note_command(
 ) {
     let offset = u32::try_from(offset).expect("display list exceeds u32");
     let record_size = u32::try_from(record_size).expect("display list record exceeds u32");
-    if runs.last().is_none_or(|run| run.context != context) {
+    // Keep compact draws together, but don't bind distant ink to one run just because its context matches.
+    const MAX_DISJOINT_RUN_EXTENT: i32 = 256;
+    if runs.last().is_none_or(|run| {
+        run.context != context
+            || bounding_rect.is_some_and(|rect| {
+                if run.ink_bounds.is_empty() || rect.is_empty() || !run.ink_bounds.intersected(rect).is_empty() {
+                    return false;
+                }
+                let bounds = run.ink_bounds.united(rect);
+                bounds.width.max(bounds.height) > MAX_DISJOINT_RUN_EXTENT
+            })
+    }) {
         runs.push(DisplayListCommandRun {
             offset,
             context,
@@ -730,17 +718,6 @@ pub fn inline_clips_of<'a>(
         .0
         .iter()
         .map(|entry| read_command::<DisplayListInlineClip>(entry))
-}
-
-/// Whether one of the inline clips of a record applies in a space of its own, read without decoding the clips.
-pub fn has_inline_clip_in_its_own_space(header: &DisplayListCommandHeader, payload: &[u8]) -> bool {
-    let count = usize::from(header.inline_clip_count);
-    let entries = &payload[payload.len() - count * INLINE_CLIP_ENTRY_SIZE..];
-    entries
-        .as_chunks::<INLINE_CLIP_ENTRY_SIZE>()
-        .0
-        .iter()
-        .any(|entry| entry[std::mem::offset_of!(DisplayListInlineClip, has_own_space)] != 0)
 }
 
 pub fn read_header(bytes: &[u8]) -> DisplayListCommandHeader {
@@ -869,43 +846,12 @@ mod tests {
 
     fn inline_clip_entries(builder: &DisplayListBuilder, record_offset: usize) -> Vec<DisplayListInlineClip> {
         let header = read_header(&builder.bytes()[record_offset..]);
-        let payload =
-            &builder.bytes()[record_offset + HEADER_SIZE..record_offset + HEADER_SIZE + header.payload_size as usize];
-        let count = header.inline_clip_count as usize;
-        let entries_offset = payload.len() - count * INLINE_CLIP_ENTRY_SIZE;
-        (0..count)
-            .map(|index| {
-                let entry_bytes = &payload[entries_offset + index * INLINE_CLIP_ENTRY_SIZE..];
-                let reader = HeaderReader { bytes: entry_bytes };
-                DisplayListInlineClip {
-                    clip_rect_or_path_device_bounds: FloatRect {
-                        x: f32::from_ne_bytes(entry_bytes[0..4].try_into().unwrap()),
-                        y: f32::from_ne_bytes(entry_bytes[4..8].try_into().unwrap()),
-                        width: f32::from_ne_bytes(entry_bytes[8..12].try_into().unwrap()),
-                        height: f32::from_ne_bytes(entry_bytes[12..16].try_into().unwrap()),
-                    },
-                    corner_radii: CornerRadii::default(),
-                    path_data: DisplayListDataSpan {
-                        offset: reader.u32_at(std::mem::offset_of!(DisplayListInlineClip, path_data)),
-                        size: reader.u32_at(std::mem::offset_of!(DisplayListInlineClip, path_data) + 4),
-                    },
-                    path_winding_rule: WindingRule::Nonzero,
-                    kind: match reader.u8_at(std::mem::offset_of!(DisplayListInlineClip, kind)) {
-                        0 => InlineClipKind::Rect,
-                        1 => InlineClipKind::RoundedRect,
-                        _ => InlineClipKind::Path,
-                    },
-                    mode: if reader.u8_at(std::mem::offset_of!(DisplayListInlineClip, mode)) == 0 {
-                        ClipMode::Intersect
-                    } else {
-                        ClipMode::Difference
-                    },
-                    has_own_space: reader.u8_at(std::mem::offset_of!(DisplayListInlineClip, has_own_space)) != 0,
-                    space: SpatialNodeIndex(reader.u32_at(std::mem::offset_of!(DisplayListInlineClip, space))),
-                    padding: 0,
-                }
-            })
-            .collect()
+        let payload_start = record_offset + HEADER_SIZE;
+        inline_clips_of(
+            &header,
+            &builder.bytes()[payload_start..payload_start + header.payload_size as usize],
+        )
+        .collect()
     }
 
     fn bounding_rect_of_record_at(builder: &DisplayListBuilder, record_offset: usize) -> Option<IntRect> {

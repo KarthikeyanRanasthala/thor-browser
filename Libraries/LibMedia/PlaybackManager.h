@@ -19,6 +19,7 @@
 #include <AK/Vector.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Promise.h>
+#include <LibCore/Timer.h>
 #include <LibMedia/DemuxerScanState.h>
 #include <LibMedia/Export.h>
 #include <LibMedia/Forward.h>
@@ -26,6 +27,8 @@
 #include <LibMedia/MediaTime.h>
 #include <LibMedia/MediaTimeline.h>
 #include <LibMedia/PipelineStatus.h>
+#include <LibMedia/PlaybackDebugInfo.h>
+#include <LibMedia/PlaybackMode.h>
 #include <LibMedia/PlaybackStates/Forward.h>
 #include <LibMedia/PlaybackStates/PlaybackState.h>
 #include <LibMedia/Sinks/AudioOutputFactory.h>
@@ -39,6 +42,7 @@
 
 namespace Media {
 
+class LiveDemuxer;
 class WeakPlaybackManagerLink;
 class WeakPlaybackManager;
 
@@ -66,7 +70,7 @@ public:
     static Optional<TimeRanges::Range> seekable_time_range(TimeRanges const& buffered, MediaTimeline const&);
     static BufferedRanges buffered_time_ranges_of_sources(ReadonlySpan<CombinedScanState> enabled_sources, MediaTimeline const&);
 
-    static NonnullOwnPtr<PlaybackManager> create(NonnullRefPtr<AudioOutputFactory>);
+    static NonnullOwnPtr<PlaybackManager> create(NonnullRefPtr<AudioOutputFactory>, PlaybackMode = PlaybackMode::Default);
     ~PlaybackManager();
 
     AK::Duration duration() const { return m_timeline.duration; }
@@ -118,6 +122,11 @@ public:
     void set_volume(double);
     void set_playback_rate(float);
 
+    // While a reporter is set, the playback is described to it at an interval, for people diagnosing it. Its tracks
+    // only do the work of describing themselves while one is set.
+    using DebugInfoReporter = Function<void(PlaybackDebugInfo)>;
+    void set_debug_info_reporter(DebugInfoReporter);
+
     Function<void()> on_playback_state_change;
     Function<void()> on_playback_state_settled_change;
     Function<void(AK::Duration)> on_duration_change;
@@ -135,6 +144,13 @@ public:
     using AddMediaSourcePromise = Core::Promise<AddedTracks, DecoderError>;
     NonnullRefPtr<AddMediaSourcePromise> add_media_source(NonnullRefPtr<MediaStream> const&);
     NonnullRefPtr<AddMediaSourcePromise> add_media_source(NonnullRefPtr<Demuxer> const&);
+    // A source removed while it is still being added is abandoned, and its promise never settles.
+    void remove_media_source(Demuxer const&);
+
+    // A live source supplies one track, which plays on this playback's clock.
+    // Only for a playback in the live mode.
+    NonnullRefPtr<AddMediaSourcePromise> add_live_source(NonnullRefPtr<LiveDemuxer> const&);
+    PlaybackMode mode() const { return m_mode; }
 
     struct RemoteVideoEdge {
         NonnullRefPtr<RemoteVideoSink> sink;
@@ -182,18 +198,28 @@ private:
     };
     using AudioTrackDatas = Vector<AudioTrackData, EXPECTED_AUDIO_TRACK_COUNT>;
 
-    explicit PlaybackManager(NonnullRefPtr<AudioOutputFactory>);
+    PlaybackManager(NonnullRefPtr<AudioOutputFactory>, PlaybackMode);
 
     WeakPlaybackManager weak();
 
     void apply_track_change_to_ended_state(ResumeEndedPlayback);
+    void reseek_audio_sink_input();
+    void recover_live_track_from_error(Track const&, DecoderError const&);
     void seek_clock_and_video_sinks(AK::Duration);
     void seek_tracks_with_invalidated_data(Demuxer const&, TimeRanges const& invalidated_ranges);
     void resume_clock_and_notify_video_sinks();
+    void pause_clock();
+    // Live media resumes with what is being captured now, not with what was captured before the pause.
+    void catch_up_with_live_media();
+    // Whether the live sources have given all the media they will, so that playback can't go on past it.
+    bool all_live_sources_have_ended() const;
+    bool has_audio_sink() const { return m_audio_sink != nullptr; }
     void notify_video_sinks_of_clock_resumption();
 
     void set_clock(NonnullRefPtr<MediaClock> const&);
+    void create_audio_sink();
     void disable_audio();
+    PlaybackDebugInfo debug_info() const;
 
     void set_up_producers();
     void attach_video_sink(VideoTrackData&, NonnullRefPtr<VideoSink>);
@@ -216,6 +242,7 @@ private:
     void check_for_demuxed_duration_change(AK::Duration);
     void dispatch_error(DecoderError&&);
     static void reject_media_source(WeakPlaybackManager, NonnullRefPtr<AddMediaSourcePromise>&&, Core::EventLoop& main_thread_event_loop, DecoderError);
+    bool finish_media_source_addition(AddMediaSourcePromise const&);
     void dispatch_buffered_ranges_change();
 
     template<typename Self>
@@ -274,21 +301,33 @@ private:
     NonnullRefPtr<WeakPlaybackManagerLink> m_weak_link;
 
     NonnullRefPtr<AudioOutputFactory> m_audio_output_factory;
+    // Why audio is not played, once its output failed to open.
+    Optional<String> m_audio_disabled_reason;
+    DebugInfoReporter m_debug_info_reporter;
+    RefPtr<Core::Timer> m_debug_info_timer;
     NonnullRefPtr<MediaClock> m_clock;
     MediaTimeReader m_time_reader;
     HostHooks m_host_hooks;
     float m_playback_rate { 1.0f };
+    double m_volume { 1.0 };
 
+    PlaybackMode m_mode { PlaybackMode::Default };
     bool m_started { false };
 
     Vector<NonnullRefPtr<Demuxer>> m_demuxers;
+
+    struct MediaSourceBeingAdded {
+        AddMediaSourcePromise const* promise;
+        RefPtr<Demuxer> demuxer;
+    };
+    Vector<MediaSourceBeingAdded> m_media_sources_being_added;
 
     VideoTracks m_video_tracks;
     VideoTrackDatas m_video_track_datas;
 
     RefPtr<AudioMixer> m_audio_mixer;
     RefPtr<AudioTimeStretchProcessor> m_audio_time_stretch_processor;
-    RefPtr<AudioPlaybackSink> m_audio_sink;
+    RefPtr<AudioOutputSink> m_audio_sink;
     AudioTracks m_audio_tracks;
     AudioTrackDatas m_audio_track_datas;
 

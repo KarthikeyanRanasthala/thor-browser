@@ -8,25 +8,42 @@
 
 use super::*;
 
+fn wheel_delta_in_css_pixels(event: &MouseEvent) -> FloatPoint {
+    FloatPoint {
+        x: event.wheel_delta_x as f32,
+        y: event.wheel_delta_y as f32,
+    }
+}
+
+fn result_of_step_that_finds_nothing_to_scroll(
+    admission: WheelStepAdmission,
+    decision: InputRoutingDecision,
+) -> ContextUpdateResult {
+    let there_is_nothing_to_scroll = matches!(
+        decision,
+        InputRoutingDecision::NoScrollTarget
+            | InputRoutingDecision::NoScrollNode
+            | InputRoutingDecision::GestureEndWithNothingToSnap
+    );
+    if admission == WheelStepAdmission::LetThroughByThePage && there_is_nothing_to_scroll {
+        return ContextUpdateResult {
+            accepted: true,
+            routing_decision: Some(decision),
+            ..Default::default()
+        };
+    }
+    ContextUpdateResult::declined(decision)
+}
+
 impl WheelStep {
     pub fn for_wheel_event(
         event: &MouseEvent,
         gesture_id: Option<u64>,
         operation_tracking: AsyncScrollOperationTracking,
     ) -> Self {
-        let mut delta_in_css_pixels = FloatPoint {
-            x: event.wheel_delta_x as f32,
-            y: event.wheel_delta_y as f32,
-        };
-        if !(event.modifiers & KeyModifier::Mod_Shift).is_empty() {
-            delta_in_css_pixels = FloatPoint {
-                x: delta_in_css_pixels.y,
-                y: delta_in_css_pixels.x,
-            };
-        }
         Self {
             position: ContextState::wheel_event_position(event),
-            delta_in_css_pixels,
+            delta_in_css_pixels: wheel_delta_in_css_pixels(event),
             wheel_delta_precision: event.wheel_delta_precision,
             scroll_gesture_phase: event.scroll_gesture_phase,
             gesture_id,
@@ -47,6 +64,9 @@ impl ContextState {
         assert_eq!(event.r#type, MouseEventType::MouseWheel);
         if !self.presents_to_client() {
             return ContextUpdateResult::declined(InputRoutingDecision::ContextNotPresenting);
+        }
+        if crate::input_event::wheel_step_zooms_the_browser(event.modifiers, event.wheel_delta_precision) {
+            return ContextUpdateResult::declined(InputRoutingDecision::WheelStepZoomsTheBrowser);
         }
         self.scroll_fling_controller.note_wheel_event(event, now);
         self.scroll_for_wheel_event(
@@ -84,19 +104,6 @@ impl ContextState {
         }
     }
 
-    fn wheel_event_delta_in_device_pixels(&self, event: &MouseEvent) -> FloatPoint {
-        let mut wheel_delta_x = event.wheel_delta_x;
-        let mut wheel_delta_y = event.wheel_delta_y;
-        if !(event.modifiers & KeyModifier::Mod_Shift).is_empty() {
-            std::mem::swap(&mut wheel_delta_x, &mut wheel_delta_y);
-        }
-        FloatPoint {
-            x: wheel_delta_x as f32,
-            y: wheel_delta_y as f32,
-        }
-        .scaled(self.async_scroll_tree.device_pixels_per_css_pixel() as f32)
-    }
-
     pub fn wheel_event_listener_gate(&self, gesture_id: Option<u64>) -> WheelEventListenerGate {
         WheelEventListenerGate {
             page_let_the_gesture_through: self.wheel_gesture_routing.page_let_gesture_through(gesture_id),
@@ -107,9 +114,45 @@ impl ContextState {
     /// A wheel event of the UI that this context did not scroll by is left to its page, which then answers whether it
     /// let the event through.
     pub fn note_wheel_event_left_to_the_page(&mut self, event: &MouseEvent) {
-        self.wheel_gesture_routing.note_delta_left_to_the_page(
-            WheelStep::for_wheel_event(event, None, AsyncScrollOperationTracking::No).delta_in_css_pixels,
+        self.wheel_gesture_routing
+            .note_delta_left_to_the_page(wheel_delta_in_css_pixels(event));
+    }
+
+    /// Fingers rarely move along one axis exactly, so only the main axis of a step that goes sideways says whether a
+    /// scroller wants the gesture. A vertical scroller would otherwise claim every swipe with any vertical movement in it.
+    /// Shift turns vertical movement sideways, which does not make it a swipe.
+    fn no_scroller_can_take_wheel_step(&mut self, event: &MouseEvent) -> bool {
+        if !self.has_async_scrolling_state
+            || event.wheel_delta_precision != WheelDeltaPrecision::Precise
+            || event.scroll_gesture_phase != ScrollGesturePhase::Ongoing
+            || !(event.modifiers & KeyModifier::Mod_Shift).is_empty()
+        {
+            return false;
+        }
+        if self.scene.visual_viewport_scale().unwrap_or(1.0) > 1.0 {
+            return false;
+        }
+        let delta =
+            wheel_delta_in_css_pixels(event).scaled(self.async_scroll_tree.device_pixels_per_css_pixel() as f32);
+        if delta.x.abs() <= delta.y.abs() {
+            return false;
+        }
+        let sideways_delta = FloatPoint { x: delta.x, y: 0.0 };
+        let scroll_target = self.route_first_wheel_step(
+            ContextState::wheel_event_position(event),
+            sideways_delta,
+            event.wheel_delta_precision,
+            WheelStepDispatch::DispatchedAndNotCanceled,
+            NestedContextRegions::LeaveToMainThread,
+            &[],
         );
+        // https://drafts.csswg.org/css-overscroll-1/#scroll-chaining-and-boundary-default-actions
+        // A page that keeps its scrolls opts out of boundary default actions such as navigating its history.
+        scroll_target.outcome == WheelHitTestOutcome::NoScrollTarget
+            && scroll_target.scroll_node_index_keeping_the_scroll.is_none()
+            && !self
+                .async_scroll_tree
+                .viewport_keeps_scrolls_along_main_axis_of(sideways_delta)
     }
 
     fn note_wheel_event(&mut self, event: &MouseEvent, now: MonotonicTime) -> NotedWheelEvent {
@@ -129,6 +172,7 @@ impl ContextState {
                 gesture_id: self.wheel_gesture_routing.gesture_id().unwrap(),
                 lasts_until_fingers_lift: self.wheel_gesture_routing.gesture_lasts_until_fingers_lift(),
                 step_number: noted.step_number,
+                left_to_ui: false,
             },
             is_first_wheel_event_with_delta: noted.is_first_wheel_event_with_delta,
         }
@@ -138,7 +182,10 @@ impl ContextState {
     /// the page.
     pub fn note_wheel_event_from_ui(&mut self, event: &MouseEvent, now: MonotonicTime) -> NotedWheelEvent {
         let phase = event.scroll_gesture_phase;
-        let noted = self.note_wheel_event(event, now);
+        let mut noted = self.note_wheel_event(event, now);
+        if noted.is_first_wheel_event_with_delta && self.no_scroller_can_take_wheel_step(event) {
+            noted.wheel_gesture_mark.left_to_ui = true;
+        }
         if phase == ScrollGesturePhase::Momentum {
             self.last_reported_scroll_momentum_step = Some(event.clone());
             self.last_reported_scroll_momentum_step
@@ -151,8 +198,8 @@ impl ContextState {
         // A stretch is released with the velocity of the steps as they arrived from the UI, not as they were scrolled.
         // Fling steps are not timed here, which leaves them out of the velocity; no platform both flings and stretches.
         if self.wheel_step_can_stretch_elastically(event.wheel_delta_precision, phase) {
-            let delta = self
-                .wheel_event_delta_in_device_pixels(event)
+            let delta = wheel_delta_in_css_pixels(event)
+                .scaled(self.async_scroll_tree.device_pixels_per_css_pixel() as f32)
                 .scaled(1.0 / self.scene.visual_viewport_magnification());
             self.elastic_overscroll_controller.note_step_from_ui(delta, now);
         }
@@ -212,6 +259,7 @@ impl ContextState {
         // reach: one that moves the pointer in the page alone would have frames of its animations report content under
         // a pointer that is not there.
         self.note_pointer_position(None);
+        self.forget_scrollers_in_use();
         self.animated_content_was_under_pointer = false;
         self.last_reported_scroll_momentum_step = None;
         self.reported_scroll_momentum_was_interrupted = false;
@@ -420,14 +468,13 @@ impl ContextState {
             step.wheel_delta_precision,
             step.scroll_gesture_phase,
             step.operation_tracking,
-            self.async_scrolling_viewport_rect,
             ScrollChaining::ToScrollableAncestors,
             now,
         );
         let outcome = node_scroll.outcome;
         ContextUpdateResult {
             accepted: true,
-            frame_to_present: outcome.viewport_rect_to_present.map(PendingFrame::repainting_changes),
+            frame_to_present: outcome.viewport_rect_to_present.map(PendingFrame::within),
             should_request_rendering_update: outcome.viewport_rect_to_present.is_some(),
             routing_decision: Some(InputRoutingDecision::StepOvertaken),
             tracked_scroll_operation: self.tracked_scroll_operation(step.operation_tracking, outcome.operation_id),
@@ -464,38 +511,23 @@ impl ContextState {
             .delta_in_css_pixels
             .scaled(self.async_scroll_tree.device_pixels_per_css_pixel() as f32);
         let is_first_step_of_gesture = latched_scroll_node_index.is_none();
-        let found_nothing_to_scroll = |decision| {
-            let there_is_nothing_to_scroll = matches!(
-                decision,
-                InputRoutingDecision::NoScrollTarget
-                    | InputRoutingDecision::NoScrollNode
-                    | InputRoutingDecision::GestureEndWithNothingToSnap
-            );
-            if admission == WheelStepAdmission::LetThroughByThePage && there_is_nothing_to_scroll {
-                return ContextUpdateResult {
-                    accepted: true,
-                    routing_decision: Some(decision),
-                    ..Default::default()
-                };
-            }
-            ContextUpdateResult::declined(decision)
-        };
+        let found_nothing_to_scroll = |decision| result_of_step_that_finds_nothing_to_scroll(admission, decision);
         if is_first_step_of_gesture {
-            let routing_admission = self.wheel_gesture_routing.admission();
+            let routing_refusal = self.wheel_gesture_routing.routing_refusal();
             // A page without scroll nodes still has a visual viewport to pan once it is zoomed in.
-            let can_pan_zoomed_visual_viewport = routing_admission == WheelRoutingAdmission::NoScrollNode
+            let can_pan_zoomed_visual_viewport = routing_refusal == Some(InputRoutingDecision::NoScrollNode)
                 && self.scene.visual_viewport_scale().unwrap_or(1.0) > 1.0;
             // Only the listeners of the page that sees the step may hold it back.
-            let is_admitted = routing_admission == WheelRoutingAdmission::Accepted
-                || (admission != WheelStepAdmission::ByThisPage
+            if let Some(decision) = routing_refusal
+                && !(admission != WheelStepAdmission::ByThisPage
                     && matches!(
-                        routing_admission,
-                        WheelRoutingAdmission::BlockingWheelEventListeners
-                            | WheelRoutingAdmission::StaleWheelEventListeners
-                    ));
-            if !is_admitted && !can_pan_zoomed_visual_viewport {
-                let decision = input_routing_decision_for_wheel_step_not_admitted_by(routing_admission);
-                if routing_admission == WheelRoutingAdmission::NoScrollNode {
+                        decision,
+                        InputRoutingDecision::BlockingWheelEventListeners
+                            | InputRoutingDecision::StaleWheelEventListeners
+                    ))
+                && !can_pan_zoomed_visual_viewport
+            {
+                if decision == InputRoutingDecision::NoScrollNode {
                     return found_nothing_to_scroll(decision);
                 }
                 return ContextUpdateResult::declined(decision);
@@ -510,7 +542,7 @@ impl ContextState {
             }
             return ContextUpdateResult {
                 accepted: true,
-                frame_to_present: Some(PendingFrame::repainting_changes(self.async_scrolling_viewport_rect)),
+                frame_to_present: Some(PendingFrame::within(self.async_scrolling_viewport_rect)),
                 should_request_rendering_update: true,
                 routing_decision: Some(InputRoutingDecision::SnappedAtGestureEnd),
                 tracked_scroll_operation: self.tracked_scroll_operation(step.operation_tracking, operation_id),
@@ -525,8 +557,10 @@ impl ContextState {
             WheelStepDispatch::DispatchedAndNotCanceled
         };
         if is_first_step_of_gesture && wheel_step_dispatch == WheelStepDispatch::NotYetDispatched {
+            self.prepare_wheel_hit_test_targets();
             let initial_scroll_target = self.async_scroll_tree.hit_test_scroll_node_for_wheel(
                 self.scene.visual_context_tree_for_compositing(),
+                &self.scroll_state_snapshot,
                 step.position,
                 delta,
                 &|_| None,
@@ -571,7 +605,7 @@ impl ContextState {
             }
             return ContextUpdateResult {
                 accepted: true,
-                frame_to_present: Some(PendingFrame::repainting_changes(self.async_scrolling_viewport_rect)),
+                frame_to_present: Some(PendingFrame::within(self.async_scrolling_viewport_rect)),
                 should_request_rendering_update: true,
                 routing_decision: Some(InputRoutingDecision::PannedVisualViewport),
                 ..Default::default()
@@ -588,14 +622,13 @@ impl ContextState {
             step.wheel_delta_precision,
             step.scroll_gesture_phase,
             step.operation_tracking,
-            self.async_scrolling_viewport_rect,
             scroll_chaining,
             VisualViewportPanning::BeforeScrolling,
             now,
         );
         ContextUpdateResult {
             accepted: true,
-            frame_to_present: outcome.viewport_rect_to_present.map(PendingFrame::repainting_changes),
+            frame_to_present: outcome.viewport_rect_to_present.map(PendingFrame::within),
             should_request_rendering_update: outcome.viewport_rect_to_present.is_some()
                 && !outcome.only_elastic_overscroll_changed,
             routing_decision: Some(routing_decision),
@@ -613,23 +646,31 @@ impl ContextState {
 
     /// Whether this context's page may cancel the ctrl+wheel event of a pinch at the position, or has yet to tell.
     pub fn page_may_cancel_pinch_at(&mut self, position: FloatPoint) -> bool {
+        self.prepare_wheel_hit_test_targets();
         if !self.has_async_scrolling_state || !self.wheel_gesture_routing.admits_async_pinch() {
             return true;
         }
         let tree = self.scene.visual_context_tree_for_compositing();
         // NB: The main thread takes the wheel events of a nested document the compositor cannot reach.
-        self.async_scroll_tree.blocks_wheel_event_at_position(tree, position)
-            || self
-                .async_scroll_tree
-                .main_thread_wheel_event_region_contains(tree, position)
+        self.async_scroll_tree
+            .blocks_wheel_event_at_position(tree, &self.scroll_state_snapshot, position)
+            || self.async_scroll_tree.main_thread_wheel_event_region_contains(
+                tree,
+                &self.scroll_state_snapshot,
+                position,
+            )
     }
 
     pub fn nested_context_for_wheel_at(&mut self, position: FloatPoint) -> Option<NestedContextHit> {
+        self.prepare_wheel_hit_test_targets();
         if !self.has_async_scrolling_state {
             return None;
         }
-        self.async_scroll_tree
-            .nested_context_for_wheel_at(self.scene.visual_context_tree_for_compositing(), position)
+        self.async_scroll_tree.nested_context_for_wheel_at(
+            self.scene.visual_context_tree_for_compositing(),
+            &self.scroll_state_snapshot,
+            position,
+        )
     }
 
     pub fn latch_wheel_gesture_to_nested_context(
@@ -664,6 +705,7 @@ impl ContextState {
                 height: nested_context_viewport_size.height as f32,
             },
             self.scene.visual_context_tree_for_compositing(),
+            &self.scroll_state_snapshot,
         )
     }
 
@@ -678,6 +720,7 @@ impl ContextState {
         admission: WheelStepAdmission,
         scroll_chain: &[AsyncScrollNodeStableID],
     ) -> FirstWheelStepRoute {
+        self.prepare_wheel_hit_test_targets();
         use FirstWheelStepRouteKind as Kind;
         let route = |kind, decision, scroll_node_index, scroller, nested_context_hit| FirstWheelStepRoute {
             kind,
@@ -686,20 +729,17 @@ impl ContextState {
             scroller,
             nested_context_hit,
         };
-        let routing_admission = self.wheel_gesture_routing.admission();
-        if !self.has_async_scrolling_state || routing_admission == WheelRoutingAdmission::NoAsyncScrollingState {
-            return route(
-                Kind::Declined,
-                InputRoutingDecision::NoAsyncScrollingState,
-                None,
-                None,
-                None,
-            );
+        let route_to_nothing = |kind, decision| route(kind, decision, None, None, None);
+        let routing_refusal = self.wheel_gesture_routing.routing_refusal();
+        if !self.has_async_scrolling_state || routing_refusal == Some(InputRoutingDecision::NoAsyncScrollingState) {
+            return route_to_nothing(Kind::Declined, InputRoutingDecision::NoAsyncScrollingState);
         }
         // A document's wheel event listeners never see the wheel events over a document nested in it.
         let tree = self.scene.visual_context_tree_for_compositing();
         if nested_context_regions == NestedContextRegions::HandToNestedContext
-            && let Some(hit) = self.async_scroll_tree.nested_context_for_wheel_at(tree, position)
+            && let Some(hit) =
+                self.async_scroll_tree
+                    .nested_context_for_wheel_at(tree, &self.scroll_state_snapshot, position)
         {
             return route(
                 Kind::NestedContext,
@@ -711,18 +751,12 @@ impl ContextState {
         }
         let listeners_of_this_page_see_the_step = admission == WheelStepAdmission::ByThisPage;
         if listeners_of_this_page_see_the_step
-            && matches!(
-                routing_admission,
-                WheelRoutingAdmission::BlockingWheelEventListeners | WheelRoutingAdmission::StaleWheelEventListeners
-            )
+            && let Some(
+                decision @ (InputRoutingDecision::BlockingWheelEventListeners
+                | InputRoutingDecision::StaleWheelEventListeners),
+            ) = routing_refusal
         {
-            return route(
-                Kind::Declined,
-                input_routing_decision_for_wheel_step_not_admitted_by(routing_admission),
-                None,
-                None,
-                None,
-            );
+            return route_to_nothing(Kind::Declined, decision);
         }
         let delta = delta_in_css_pixels.scaled(self.async_scroll_tree.device_pixels_per_css_pixel() as f32);
         let wheel_step_dispatch = if listeners_of_this_page_see_the_step {
@@ -753,12 +787,9 @@ impl ContextState {
             );
         }
         if scroll_target.outcome != WheelHitTestOutcome::NoScrollTarget {
-            return route(
+            return route_to_nothing(
                 Kind::Declined,
                 input_routing_decision_for_first_wheel_step(scroll_target.outcome),
-                None,
-                None,
-                None,
             );
         }
         // https://drafts.csswg.org/css-overscroll-1/#scroll-chaining-and-boundary-default-actions
@@ -766,13 +797,7 @@ impl ContextState {
         // keeps it, the viewport included.
         let viewport_keeps_the_scroll = self.async_scroll_tree.viewport_keeps_scrolls_along_main_axis_of(delta);
         if scroll_target.scroll_node_index_keeping_the_scroll.is_none() && !viewport_keeps_the_scroll {
-            return route(
-                Kind::PassedOn,
-                InputRoutingDecision::NestedContextPassedStepOn,
-                None,
-                None,
-                None,
-            );
+            return route_to_nothing(Kind::PassedOn, InputRoutingDecision::NestedContextPassedStepOn);
         }
         let scroll_node_index_keeping_the_scroll = scroll_target
             .scroll_node_index_keeping_the_scroll
@@ -856,18 +881,14 @@ impl ContextState {
                 .note_gesture_phase(step.scroll_gesture_phase);
             let operation_id = self.snap_at_gesture_end(now);
             if operation_id.is_none() {
-                if admission == WheelStepAdmission::LetThroughByThePage {
-                    return ContextUpdateResult {
-                        accepted: true,
-                        routing_decision: Some(InputRoutingDecision::GestureEndWithNothingToSnap),
-                        ..Default::default()
-                    };
-                }
-                return ContextUpdateResult::declined(InputRoutingDecision::GestureEndWithNothingToSnap);
+                return result_of_step_that_finds_nothing_to_scroll(
+                    admission,
+                    InputRoutingDecision::GestureEndWithNothingToSnap,
+                );
             }
             return ContextUpdateResult {
                 accepted: true,
-                frame_to_present: Some(PendingFrame::repainting_changes(self.async_scrolling_viewport_rect)),
+                frame_to_present: Some(PendingFrame::within(self.async_scrolling_viewport_rect)),
                 should_request_rendering_update: true,
                 routing_decision: Some(InputRoutingDecision::SnappedAtGestureEnd),
                 routed_scroller: self.wheel_gesture_routing.latched_scroller(),
@@ -903,14 +924,13 @@ impl ContextState {
             step.wheel_delta_precision,
             step.scroll_gesture_phase,
             step.operation_tracking,
-            self.async_scrolling_viewport_rect,
             scroll_chaining,
             VisualViewportPanning::No,
             now,
         );
         ContextUpdateResult {
             accepted: true,
-            frame_to_present: outcome.viewport_rect_to_present.map(PendingFrame::repainting_changes),
+            frame_to_present: outcome.viewport_rect_to_present.map(PendingFrame::within),
             should_request_rendering_update: outcome.viewport_rect_to_present.is_some()
                 && !outcome.only_elastic_overscroll_changed,
             routing_decision: Some(decision),

@@ -21,7 +21,8 @@ private:                                                                        
         return take_lazy_load_resumption_steps_internal();                                               \
     }                                                                                                    \
                                                                                                          \
-    virtual bool is_lazy_loading() const override { return true; }
+    static_assert(IsOneOf<ElementClass, HTMLImageElement, HTMLIFrameElement>,                            \
+        "DOM::Node::is_lazy_loading() must answer true for every lazy-loading element class")
 
 enum class LazyLoading {
     Lazy,
@@ -70,7 +71,7 @@ public:
         m_lazy_load_resumption_steps = steps;
     }
 
-    void visit_lazy_loading_element(JS::Cell::Visitor& visitor)
+    void visit_lazy_loading_element(GC::Cell::Visitor& visitor)
     {
         visitor.visit(m_lazy_load_resumption_steps);
     }

@@ -56,8 +56,10 @@ enum Web::InputRoutingDecision : u8 {
     PageCanceledWheelEvent,
     ScrollKeptByOverscrollBehavior,
     ScrollbarDragDrivenByCompositor,
+    WheelStepZoomsTheBrowser,
     FinishedAccepted,
     FinishedHandled,
     FinishedCancelled,
     FinishedDropped,
+    FinishedNothingToScroll,
 }

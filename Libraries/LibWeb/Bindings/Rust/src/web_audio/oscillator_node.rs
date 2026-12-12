@@ -26,13 +26,13 @@ use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use super::periodic_wave::PeriodicWave;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 
 pub(crate) use libweb_rust::web_audio::rendering::node_message::OscillatorType;
 
 // https://webaudio.github.io/web-audio-api/#OscillatorNode
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct OscillatorNode {
     node: AudioScheduledSourceNode,
 
@@ -96,7 +96,7 @@ impl OscillatorNode {
     }
 
     pub(crate) fn create(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         context: AnyBaseAudioContext,
         options: &OscillatorOptions,
     ) -> WebIdlResult<Ref<Self>> {
@@ -169,7 +169,7 @@ impl OscillatorNode {
 
     // https://webaudio.github.io/web-audio-api/#dom-oscillatornode-oscillatornode
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         context: AnyBaseAudioContext,
         options: OscillatorOptions,
     ) -> WebIdlResult<Ref<Self>> {
@@ -178,12 +178,12 @@ impl OscillatorNode {
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-oscillatornode-type
-    pub(crate) fn r#type(&self, _: &mut CallContext) -> WebIdlResult<OscillatorType> {
+    pub(crate) fn r#type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<OscillatorType> {
         Ok(self.r#type.get())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-oscillatornode-type
-    pub(crate) fn set_type(&self, _: &mut CallContext, r#type: OscillatorType) -> WebIdlResult<()> {
+    pub(crate) fn set_type(&self, _: &BrandedCallContext<'_>, r#type: OscillatorType) -> WebIdlResult<()> {
         if r#type == OscillatorType::Custom && self.r#type.get() != OscillatorType::Custom {
             return Err(Exception::Dom(
                 "InvalidStateError",
@@ -199,7 +199,7 @@ impl OscillatorNode {
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-oscillatornode-setperiodicwave
-    pub(crate) fn set_periodic_wave(&self, _: &mut CallContext, wave: Ref<PeriodicWave>) -> WebIdlResult<()> {
+    pub(crate) fn set_periodic_wave(&self, _: &BrandedCallContext<'_>, wave: Ref<PeriodicWave>) -> WebIdlResult<()> {
         self.set_periodic_wave_value(Some(wave));
         Ok(())
     }
@@ -210,11 +210,11 @@ impl OscillatorNode {
         self.queue_waveform_update();
     }
 
-    pub(crate) fn frequency(&self, _: &mut CallContext) -> WebIdlResult<Ref<AudioParam>> {
+    pub(crate) fn frequency(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioParam>> {
         Ok(self.frequency)
     }
 
-    pub(crate) fn detune(&self, _: &mut CallContext) -> WebIdlResult<Ref<AudioParam>> {
+    pub(crate) fn detune(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioParam>> {
         Ok(self.detune)
     }
 }

@@ -26,7 +26,8 @@ use crate::bindings::conversions::{
     to_unsigned_short_enforcing_range,
 };
 use crate::bindings::interface::Ref;
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::crypto::crypto_bindings::{JsonWebKey, crypto_key_from_value};
 use crate::crypto::crypto_key::{CryptoKey, InternalAlgorithmData, KEY_USAGES, KeyType, KeyUsage};
 use crate::crypto::subtle_crypto::{
@@ -35,7 +36,6 @@ use crate::crypto::subtle_crypto::{
 
 // https://w3c.github.io/webcrypto/#algorithm-overview
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct AlgorithmParams {
     pub(crate) name: Utf16String,
 }
@@ -54,7 +54,7 @@ fn hash_algorithm_identifier_from_value(
     let algorithm = if let Some(hash_string) = hash_string {
         AlgorithmIdentifier::DOMString(hash_string)
     } else if hash_value.is_object() {
-        AlgorithmIdentifier::Object(hash_value.to_object(vm)?)
+        AlgorithmIdentifier::Object(Value::from_object(hash_value.to_object(vm)?).into())
     } else if hash_value.is_undefined() {
         return vm
             .throw_completion(ErrorKind::TypeError, ErrorType::MissingRequiredProperty, &[&"hash"])
@@ -163,7 +163,6 @@ fn parse_a_private_key_info(data: &[u8]) -> WebIdlResult<KeyInfo> {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Bytes(#[gc(untraced)] Rc<Vec<u8>>);
 
 impl Bytes {
@@ -182,21 +181,18 @@ pub(crate) enum ExportKeyResult {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum ImportKeyData {
     Bytes(Bytes),
     JsonWebKey(JsonWebKey),
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct EncapsulatedBitsData {
     pub(crate) shared_key: Bytes,
     pub(crate) ciphertext: Bytes,
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct EncapsulatedKeyData {
     pub(crate) shared_key: Ref<CryptoKey>,
     pub(crate) ciphertext: Bytes,
@@ -215,14 +211,14 @@ pub(crate) trait AlgorithmMethods: Trace {
         None
     }
 
-    fn encrypt(&self, _cx: &CallContext, _key: Ref<CryptoKey>, _data: &Bytes) -> WebIdlResult<Bytes> {
+    fn encrypt(&self, _cx: &BrandedCallContext<'_>, _key: Ref<CryptoKey>, _data: &Bytes) -> WebIdlResult<Bytes> {
         Err(Exception::Dom(
             "NotSupportedError",
             Utf16String::from_utf8("encrypt is not supported"),
         ))
     }
 
-    fn decrypt(&self, _cx: &CallContext, _key: Ref<CryptoKey>, _data: &Bytes) -> WebIdlResult<Bytes> {
+    fn decrypt(&self, _cx: &BrandedCallContext<'_>, _key: Ref<CryptoKey>, _data: &Bytes) -> WebIdlResult<Bytes> {
         Err(Exception::Dom(
             "NotSupportedError",
             Utf16String::from_utf8("decrypt is not supported"),
@@ -231,7 +227,7 @@ pub(crate) trait AlgorithmMethods: Trace {
 
     fn sign(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _algorithm: &AlgorithmParams,
         _key: Ref<CryptoKey>,
         _data: &Bytes,
@@ -244,7 +240,7 @@ pub(crate) trait AlgorithmMethods: Trace {
 
     fn verify(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _algorithm: &AlgorithmParams,
         _key: Ref<CryptoKey>,
         _signature: &Bytes,
@@ -265,7 +261,7 @@ pub(crate) trait AlgorithmMethods: Trace {
 
     fn derive_bits(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _algorithm: &AlgorithmParams,
         _key: Ref<CryptoKey>,
         _length: Option<u32>,
@@ -278,7 +274,7 @@ pub(crate) trait AlgorithmMethods: Trace {
 
     fn import_key(
         &self,
-        _cx: &CallContext,
+        _cx: &BrandedCallContext<'_>,
         _algorithm: &AlgorithmParams,
         _format: KeyFormat,
         _key_data: ImportKeyData,
@@ -293,7 +289,7 @@ pub(crate) trait AlgorithmMethods: Trace {
 
     fn generate_key(
         &self,
-        _cx: &CallContext,
+        _cx: &BrandedCallContext<'_>,
         _algorithm: &AlgorithmParams,
         _extractable: bool,
         _usages: &[KeyUsage],
@@ -304,7 +300,12 @@ pub(crate) trait AlgorithmMethods: Trace {
         ))
     }
 
-    fn export_key(&self, _cx: &CallContext, _format: KeyFormat, _key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+        _format: KeyFormat,
+        _key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         Err(Exception::Dom(
             "NotSupportedError",
             Utf16String::from_utf8("exportKey is not supported"),
@@ -418,7 +419,6 @@ fn get_optional_buffer_source(vm: &Vm, object: Gc<Object>, name: &PropertyKey) -
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct CShakeParams {
     output_length: u32,
     function_name: Option<Bytes>,
@@ -455,7 +455,6 @@ impl CShakeParams {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Sha;
 
 impl AlgorithmMethods for Sha {
@@ -723,7 +722,7 @@ fn generate_random_key(vm: &Vm, size_in_bits: u32) -> WebIdlResult<Vec<u8>> {
     }
     key_buffer.resize(length_in_bytes, 0);
 
-    libcrypto_rust::fill_with_random(&mut key_buffer);
+    libcrypto_rust::fill_with_random(&mut key_buffer).expect("OpenSSL produces random bytes");
     keep_first_bits(&mut key_buffer, size_in_bits);
     Ok(key_buffer)
 }
@@ -824,7 +823,6 @@ fn kmac_calculate_mac(
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct HmacImportParams {
     #[gc(untraced)]
     hash: HashAlgorithmIdentifier,
@@ -848,7 +846,6 @@ impl HmacImportParams {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct HmacKeyGenParams {
     #[gc(untraced)]
     hash: HashAlgorithmIdentifier,
@@ -872,12 +869,17 @@ impl HmacKeyGenParams {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Hmac;
 
 impl AlgorithmMethods for Hmac {
     // https://w3c.github.io/webcrypto/#hmac-operations-sign
-    fn sign(&self, _: &CallContext, _: &AlgorithmParams, key: Ref<CryptoKey>, message: &Bytes) -> WebIdlResult<Bytes> {
+    fn sign(
+        &self,
+        _: &BrandedCallContext<'_>,
+        _: &AlgorithmParams,
+        key: Ref<CryptoKey>,
+        message: &Bytes,
+    ) -> WebIdlResult<Bytes> {
         // 1. Let mac be the result of performing the HMAC function described in Section 2 of [NIST-SP800-224] using the
         //    key represented by the [[handle]] internal slot of key, the hash function identified by the hash attribute
         //    of the [[algorithm]] internal slot of key and message as the message M.
@@ -895,7 +897,7 @@ impl AlgorithmMethods for Hmac {
     // https://w3c.github.io/webcrypto/#hmac-operations-verify
     fn verify(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key: Ref<CryptoKey>,
         signature: &Bytes,
@@ -923,7 +925,12 @@ impl AlgorithmMethods for Hmac {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. If the underlying cryptographic key material represented by the [[handle]] internal slot
         //    of key cannot be accessed, then throw an OperationError.
         // NB: The key handle is always accessible.
@@ -1033,7 +1040,7 @@ impl AlgorithmMethods for HmacKeyGenParams {
     // https://w3c.github.io/webcrypto/#hmac-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         usages: &[KeyUsage],
@@ -1125,7 +1132,7 @@ impl AlgorithmMethods for HmacImportParams {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key_format: KeyFormat,
         key_data: ImportKeyData,
@@ -1345,7 +1352,6 @@ impl AlgorithmMethods for HmacImportParams {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct KmacParams {
     output_length: u32,
     customization: Option<Bytes>,
@@ -1380,7 +1386,6 @@ impl KmacParams {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct KmacKeyGenParams {
     length: Option<u32>,
 }
@@ -1401,7 +1406,6 @@ impl KmacKeyGenParams {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct KmacImportParams {
     length: Option<u32>,
 }
@@ -1441,7 +1445,7 @@ impl AlgorithmMethods for KmacParams {
     // https://wicg.github.io/webcrypto-modern-algos/#kmac-operations-sign
     fn sign(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         key: Ref<CryptoKey>,
         message: &Bytes,
@@ -1497,7 +1501,7 @@ impl AlgorithmMethods for KmacParams {
     // https://wicg.github.io/webcrypto-modern-algos/#kmac-operations-verify
     fn verify(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         key: Ref<CryptoKey>,
         signature: &Bytes,
@@ -1555,7 +1559,7 @@ impl AlgorithmMethods for KmacKeyGenParams {
     // https://wicg.github.io/webcrypto-modern-algos/#kmac-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         extractable: bool,
         usages: &[KeyUsage],
@@ -1644,7 +1648,7 @@ impl AlgorithmMethods for KmacImportParams {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -1821,7 +1825,6 @@ impl AlgorithmMethods for KmacImportParams {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Kmac;
 
 impl AlgorithmMethods for Kmac {
@@ -1830,7 +1833,12 @@ impl AlgorithmMethods for Kmac {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _cx: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
         // NB: The key handle is always accessible.
 
@@ -1894,7 +1902,6 @@ impl AlgorithmMethods for Kmac {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct HkdfParams {
     #[gc(untraced)]
     hash: HashAlgorithmIdentifier,
@@ -1928,7 +1935,6 @@ impl HkdfParams {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Pbkdf2Params {
     salt: Bytes,
     iterations: u32,
@@ -1959,7 +1965,6 @@ impl Pbkdf2Params {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Argon2Params {
     nonce: Bytes,
     parallelism: u32,
@@ -2043,14 +2048,13 @@ fn sha_hash_kind(hash_algorithm: &Utf16String) -> Result<ShaHashKind, Utf16Strin
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Hkdf;
 
 impl AlgorithmMethods for Hkdf {
     // https://w3c.github.io/webcrypto/#hkdf-operations-import-key
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -2149,7 +2153,7 @@ impl AlgorithmMethods for HkdfParams {
     // https://w3c.github.io/webcrypto/#hkdf-operations-derive-bits
     fn derive_bits(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         key: Ref<CryptoKey>,
         length_optional: Option<u32>,
@@ -2203,7 +2207,6 @@ impl AlgorithmMethods for HkdfParams {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Pbkdf2;
 
 impl AlgorithmMethods for Pbkdf2Params {
@@ -2239,7 +2242,7 @@ impl AlgorithmMethods for Pbkdf2Params {
     // https://w3c.github.io/webcrypto/#pbkdf2-operations-derive-bits
     fn derive_bits(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         key: Ref<CryptoKey>,
         length_optional: Option<u32>,
@@ -2297,7 +2300,7 @@ impl AlgorithmMethods for Pbkdf2 {
     // https://w3c.github.io/webcrypto/#pbkdf2-operations-import-key
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -2348,14 +2351,13 @@ impl AlgorithmMethods for Pbkdf2 {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Argon2;
 
 impl AlgorithmMethods for Argon2 {
     // https://wicg.github.io/webcrypto-modern-algos/#argon2-operations-import-key
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -2460,7 +2462,7 @@ impl AlgorithmMethods for Argon2Params {
     // https://wicg.github.io/webcrypto-modern-algos/#argon2-operations-derive-bits
     fn derive_bits(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         key: Ref<CryptoKey>,
         length: Option<u32>,
@@ -2527,7 +2529,6 @@ impl AlgorithmMethods for Argon2Params {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct AesCbcParams {
     iv: Bytes,
 }
@@ -2547,7 +2548,6 @@ impl AesCbcParams {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct AesCtrParams {
     counter: Bytes,
     length: u8,
@@ -2571,7 +2571,6 @@ impl AesCtrParams {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct AesKeyGenParams {
     length: u16,
 }
@@ -2586,7 +2585,6 @@ impl AesKeyGenParams {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct AesDerivedKeyParams {
     length: u16,
 }
@@ -2601,7 +2599,6 @@ impl AesDerivedKeyParams {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct AeadParams {
     iv: Bytes,
     additional_data: Option<Bytes>,
@@ -2657,7 +2654,6 @@ pub(crate) enum AesParameterType {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 enum AesParameters {
     Base,
     Cbc(AesCbcParams),
@@ -2683,7 +2679,6 @@ impl AesParameters {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct AesCbc {
     parameters: AesParameters,
 }
@@ -2712,7 +2707,7 @@ impl AlgorithmMethods for AesCbc {
     }
 
     // https://w3c.github.io/webcrypto/#aes-cbc-operations-encrypt
-    fn encrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
+    fn encrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
         let AesParameters::Cbc(normalized_algorithm) = &self.parameters else {
             unreachable!("the operation uses Cbc parameters")
         };
@@ -2755,7 +2750,7 @@ impl AlgorithmMethods for AesCbc {
     }
 
     // https://w3c.github.io/webcrypto/#aes-cbc-operations-decrypt
-    fn decrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
+    fn decrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
         let AesParameters::Cbc(normalized_algorithm) = &self.parameters else {
             unreachable!("the operation uses Cbc parameters")
         };
@@ -2797,7 +2792,7 @@ impl AlgorithmMethods for AesCbc {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -2976,7 +2971,7 @@ impl AlgorithmMethods for AesCbc {
     // https://w3c.github.io/webcrypto/#aes-cbc-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -3039,7 +3034,12 @@ impl AlgorithmMethods for AesCbc {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _cx: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
         // NB: The key handle is always accessible.
 
@@ -3125,7 +3125,6 @@ impl AlgorithmMethods for AesCbc {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct AesCtr {
     parameters: AesParameters,
 }
@@ -3146,7 +3145,7 @@ impl AlgorithmMethods for AesCtr {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -3317,7 +3316,12 @@ impl AlgorithmMethods for AesCtr {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _cx: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
         // NB: The key handle is always accessible.
 
@@ -3419,7 +3423,7 @@ impl AlgorithmMethods for AesCtr {
     // https://w3c.github.io/webcrypto/#aes-ctr-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -3495,7 +3499,7 @@ impl AlgorithmMethods for AesCtr {
     }
 
     // https://w3c.github.io/webcrypto/#aes-ctr-operations-encrypt
-    fn encrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
+    fn encrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
         // NB: Steps 1 and 2 are performed by validate_encrypt_parameters().
         self.validate_encrypt_parameters(cx.realm())?;
         let AesParameters::Ctr(normalized_algorithm) = &self.parameters else {
@@ -3545,7 +3549,7 @@ impl AlgorithmMethods for AesCtr {
     }
 
     // https://w3c.github.io/webcrypto/#aes-ctr-operations-decrypt
-    fn decrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
+    fn decrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
         // NB: Steps 1 and 2 are performed by validate_decrypt_parameters().
         self.validate_decrypt_parameters(cx.realm())?;
         let AesParameters::Ctr(normalized_algorithm) = &self.parameters else {
@@ -3576,7 +3580,6 @@ impl AlgorithmMethods for AesCtr {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct AesGcm {
     parameters: AesParameters,
 }
@@ -3613,7 +3616,7 @@ impl AlgorithmMethods for AesGcm {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -3784,7 +3787,12 @@ impl AlgorithmMethods for AesGcm {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _cx: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
         // NB: The key handle is always accessible.
 
@@ -3883,7 +3891,7 @@ impl AlgorithmMethods for AesGcm {
     }
 
     // https://w3c.github.io/webcrypto/#aes-gcm-operations-encrypt
-    fn encrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
+    fn encrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
         let AesParameters::Gcm(normalized_algorithm) = &self.parameters else {
             unreachable!("the operation uses Gcm parameters")
         };
@@ -3959,7 +3967,7 @@ impl AlgorithmMethods for AesGcm {
     }
 
     // https://w3c.github.io/webcrypto/#aes-gcm-operations-decrypt
-    fn decrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
+    fn decrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
         let AesParameters::Gcm(normalized_algorithm) = &self.parameters else {
             unreachable!("the operation uses Gcm parameters")
         };
@@ -4028,7 +4036,7 @@ impl AlgorithmMethods for AesGcm {
     // https://w3c.github.io/webcrypto/#aes-gcm-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -4085,7 +4093,6 @@ impl AlgorithmMethods for AesGcm {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct AesKw {
     parameters: AesParameters,
 }
@@ -4106,7 +4113,7 @@ impl AlgorithmMethods for AesKw {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -4270,7 +4277,12 @@ impl AlgorithmMethods for AesKw {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _cx: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
         // NB: The key handle is always accessible.
 
@@ -4372,7 +4384,7 @@ impl AlgorithmMethods for AesKw {
     // https://w3c.github.io/webcrypto/#aes-kw-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -4465,7 +4477,6 @@ impl AlgorithmMethods for AesKw {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct AesOcb {
     parameters: AesParameters,
 }
@@ -4510,7 +4521,7 @@ impl AlgorithmMethods for AesOcb {
     }
 
     // https://wicg.github.io/webcrypto-modern-algos/#aes-ocb-operations-encrypt
-    fn encrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
+    fn encrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
         let AesParameters::Aead(normalized_algorithm) = &self.parameters else {
             unreachable!("the operation uses Aead parameters")
         };
@@ -4585,7 +4596,7 @@ impl AlgorithmMethods for AesOcb {
     }
 
     // https://wicg.github.io/webcrypto-modern-algos/#aes-ocb-operations-decrypt
-    fn decrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
+    fn decrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
         let AesParameters::Aead(normalized_algorithm) = &self.parameters else {
             unreachable!("the operation uses Aead parameters")
         };
@@ -4662,7 +4673,7 @@ impl AlgorithmMethods for AesOcb {
     // https://wicg.github.io/webcrypto-modern-algos/#aes-ocb-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -4724,7 +4735,7 @@ impl AlgorithmMethods for AesOcb {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -4891,7 +4902,12 @@ impl AlgorithmMethods for AesOcb {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _cx: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
         // NB: The key handle is always accessible.
 
@@ -4977,7 +4993,6 @@ impl AlgorithmMethods for AesOcb {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct ChaCha20Poly1305 {
     parameters: Option<AeadParams>,
 }
@@ -5012,7 +5027,7 @@ impl AlgorithmMethods for ChaCha20Poly1305 {
     }
 
     // https://wicg.github.io/webcrypto-modern-algos/#chacha20-poly1305-operations-encrypt
-    fn encrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
+    fn encrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
         let normalized_algorithm = self.parameters.as_ref().expect("the operation uses AEAD parameters");
 
         // NB: Steps 1 and 2 are performed by validate_encrypt_parameters().
@@ -5066,7 +5081,7 @@ impl AlgorithmMethods for ChaCha20Poly1305 {
     }
 
     // https://wicg.github.io/webcrypto-modern-algos/#chacha20-poly1305-operations-decrypt
-    fn decrypt(&self, cx: &CallContext, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
+    fn decrypt(&self, cx: &BrandedCallContext<'_>, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
         let normalized_algorithm = self.parameters.as_ref().expect("the operation uses AEAD parameters");
 
         // NB: Steps 1 and 2 are performed by validate_decrypt_parameters().
@@ -5114,7 +5129,7 @@ impl AlgorithmMethods for ChaCha20Poly1305 {
     // https://wicg.github.io/webcrypto-modern-algos/#chacha20-poly1305-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -5169,7 +5184,7 @@ impl AlgorithmMethods for ChaCha20Poly1305 {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -5295,7 +5310,12 @@ impl AlgorithmMethods for ChaCha20Poly1305 {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _cx: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
         // NB: The key handle is always accessible.
 
@@ -5356,14 +5376,12 @@ impl AlgorithmMethods for ChaCha20Poly1305 {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct RsaKeyGenParams {
     modulus_length: u32,
     public_exponent: Bytes,
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct RsaHashedKeyGenParams {
     key_gen: RsaKeyGenParams,
     #[gc(untraced)]
@@ -5411,7 +5429,6 @@ fn big_integer_from_api_big_integer(vm: &Vm, big_integer: Gc<TypedArrayBase>) ->
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct RsaHashedImportParams {
     #[gc(untraced)]
     hash: HashAlgorithmIdentifier,
@@ -5426,7 +5443,6 @@ impl RsaHashedImportParams {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct RsaOaepParams {
     label: Bytes,
 }
@@ -5450,7 +5466,6 @@ impl RsaOaepParams {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct RsaPssParams {
     salt_length: u32,
 }
@@ -5474,7 +5489,6 @@ pub(crate) enum RsaParameterType {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 enum RsaParameters {
     Base,
     KeyGen(RsaHashedKeyGenParams),
@@ -5578,7 +5592,6 @@ fn key_format_to_string(format: KeyFormat) -> &'static str {
     }
 }
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct RsaOaep {
     parameters: RsaParameters,
 }
@@ -5598,7 +5611,7 @@ impl RsaOaep {
 
 impl AlgorithmMethods for RsaOaep {
     // https://w3c.github.io/webcrypto/#rsa-oaep-operations-encrypt
-    fn encrypt(&self, _: &CallContext, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
+    fn encrypt(&self, _: &BrandedCallContext<'_>, key: Ref<CryptoKey>, plaintext: &Bytes) -> WebIdlResult<Bytes> {
         let RsaParameters::Oaep(normalized_algorithm) = &self.parameters else {
             unreachable!("the operation uses RSA-OAEP parameters")
         };
@@ -5639,7 +5652,7 @@ impl AlgorithmMethods for RsaOaep {
     }
 
     // https://w3c.github.io/webcrypto/#rsa-oaep-operations-decrypt
-    fn decrypt(&self, _: &CallContext, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
+    fn decrypt(&self, _: &BrandedCallContext<'_>, key: Ref<CryptoKey>, ciphertext: &Bytes) -> WebIdlResult<Bytes> {
         let RsaParameters::Oaep(normalized_algorithm) = &self.parameters else {
             unreachable!("the operation uses RSA-OAEP parameters")
         };
@@ -5691,7 +5704,7 @@ impl AlgorithmMethods for RsaOaep {
     // https://w3c.github.io/webcrypto/#rsa-oaep-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -5803,7 +5816,7 @@ impl AlgorithmMethods for RsaOaep {
     // https://w3c.github.io/webcrypto/#rsa-oaep-operations-import-key
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key_format: KeyFormat,
         key_data: ImportKeyData,
@@ -6119,7 +6132,12 @@ impl AlgorithmMethods for RsaOaep {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. Let key be the key to be exported.
 
         // 2. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
@@ -6267,7 +6285,6 @@ impl AlgorithmMethods for RsaOaep {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct RsaPss {
     parameters: RsaParameters,
 }
@@ -6298,7 +6315,7 @@ impl AlgorithmMethods for RsaPss {
     // https://w3c.github.io/webcrypto/#rsa-pss-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -6401,7 +6418,13 @@ impl AlgorithmMethods for RsaPss {
     }
 
     // https://w3c.github.io/webcrypto/#rsa-pss-operations-sign
-    fn sign(&self, _: &CallContext, _: &AlgorithmParams, key: Ref<CryptoKey>, message: &Bytes) -> WebIdlResult<Bytes> {
+    fn sign(
+        &self,
+        _: &BrandedCallContext<'_>,
+        _: &AlgorithmParams,
+        key: Ref<CryptoKey>,
+        message: &Bytes,
+    ) -> WebIdlResult<Bytes> {
         // 1. If the [[type]] internal slot of key is not "private", then throw an InvalidAccessError.
         if key.key_type() != KeyType::Private {
             return Err(dom_error("InvalidAccessError", b"Key is not a private key"));
@@ -6446,7 +6469,7 @@ impl AlgorithmMethods for RsaPss {
     // https://w3c.github.io/webcrypto/#rsa-pss-operations-verify
     fn verify(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key: Ref<CryptoKey>,
         signature: &Bytes,
@@ -6494,7 +6517,7 @@ impl AlgorithmMethods for RsaPss {
     // https://w3c.github.io/webcrypto/#rsa-pss-operations-import-key
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key_format: KeyFormat,
         key_data: ImportKeyData,
@@ -6809,7 +6832,12 @@ impl AlgorithmMethods for RsaPss {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. Let key be the key to be exported.
 
         // 2. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
@@ -6956,7 +6984,6 @@ impl AlgorithmMethods for RsaPss {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct RsassaPkcs1 {
     parameters: RsaParameters,
 }
@@ -6987,7 +7014,7 @@ impl AlgorithmMethods for RsassaPkcs1 {
     // https://w3c.github.io/webcrypto/#rsassa-pkcs1-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -7092,7 +7119,13 @@ impl AlgorithmMethods for RsassaPkcs1 {
     }
 
     // https://w3c.github.io/webcrypto/#rsassa-pkcs1-operations-sign
-    fn sign(&self, _: &CallContext, _: &AlgorithmParams, key: Ref<CryptoKey>, message: &Bytes) -> WebIdlResult<Bytes> {
+    fn sign(
+        &self,
+        _: &BrandedCallContext<'_>,
+        _: &AlgorithmParams,
+        key: Ref<CryptoKey>,
+        message: &Bytes,
+    ) -> WebIdlResult<Bytes> {
         // 1. If the [[type]] internal slot of key is not "private", then throw an InvalidAccessError.
         if key.key_type() != KeyType::Private {
             return Err(dom_error("InvalidAccessError", b"Key is not a private key"));
@@ -7127,7 +7160,7 @@ impl AlgorithmMethods for RsassaPkcs1 {
     // https://w3c.github.io/webcrypto/#rsassa-pkcs1-operations-verify
     fn verify(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key: Ref<CryptoKey>,
         signature: &Bytes,
@@ -7171,7 +7204,7 @@ impl AlgorithmMethods for RsassaPkcs1 {
     // https://w3c.github.io/webcrypto/#rsassa-pkcs1-operations-import-key
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key_format: KeyFormat,
         key_data: ImportKeyData,
@@ -7488,7 +7521,12 @@ impl AlgorithmMethods for RsassaPkcs1 {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. Let key be the key to be exported.
 
         // 2. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
@@ -7636,7 +7674,6 @@ impl AlgorithmMethods for RsassaPkcs1 {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct EcdsaParams {
     #[gc(untraced)]
     hash: HashAlgorithmIdentifier,
@@ -7651,7 +7688,6 @@ impl EcdsaParams {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct EcKeyGenParams {
     named_curve: Utf16String,
 }
@@ -7665,7 +7701,6 @@ impl EcKeyGenParams {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct EcdhKeyDeriveParams {
     public_key: Ref<CryptoKey>,
 }
@@ -7678,7 +7713,6 @@ impl EcdhKeyDeriveParams {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct EcKeyImportParams {
     named_curve: Utf16String,
 }
@@ -7701,7 +7735,6 @@ pub(crate) enum EcParameterType {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 enum EcParameters {
     Base,
     SignOrVerify(EcdsaParams),
@@ -7762,6 +7795,247 @@ fn ec_export_public_coordinates(key: Ref<CryptoKey>) -> Result<(Bytes, Bytes), C
     Ok((Bytes::new(x), Bytes::new(y)))
 }
 
+// https://w3c.github.io/webcrypto/#ecdsa-operations-export-key
+// https://w3c.github.io/webcrypto/#ecdh-operations-export-key
+#[allow(
+    clippy::field_reassign_with_default,
+    reason = "the algorithm sets JWK members in separate steps"
+)]
+fn export_ec_key(format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    // NB: This is a parameter to the function.
+    // 1. Let key be the CryptoKey to be exported.
+
+    // 2. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
+    // NB: The key handle is always accessible.
+
+    // 3. If format is "spki":
+    let result = if format == KeyFormat::Spki {
+        // 1. If the [[type]] internal slot of key is not "public", then throw an InvalidAccessError.
+        if key.key_type() != KeyType::Public {
+            return Err(dom_error("InvalidAccessError", b"Key is not a public key"));
+        }
+
+        // 2. Let data be an instance of the SubjectPublicKeyInfo ASN.1 structure defined in [RFC5280] with the
+        //    following properties:
+        //    * Set the algorithm field to an AlgorithmIdentifier ASN.1 type with the following properties:
+        //       * Set the algorithm field to the OID id-ecPublicKey defined in [RFC5480].
+        //       * Set the parameters field to an instance of the ECParameters ASN.1 type defined in [RFC5480] as
+        //         follows:
+        //          If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256", "P-384" or
+        //          "P-521":
+        let algorithm = key.internal_algorithm();
+        let InternalAlgorithmData::Ec { named_curve, .. } = &*algorithm else {
+            unreachable!("the key has an EC algorithm")
+        };
+        let data = if ec_curve_from_name(named_curve).is_some() {
+            //    Let keyData be the byte sequence that represents the Elliptic Curve public key represented by the
+            //    [[handle]] internal slot of key according to the encoding rules specified in Section 2.2 of
+            //    [RFC5480] and using the uncompressed form.
+            // NB: ECDH references the uncompressed encoding in Section 2.3.3 of [SEC1] directly here.
+            //    If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256":
+            //       Set parameters to the namedCurve choice with value equal to the object identifier secp256r1
+            //       defined in [RFC5480]
+            //    If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-384":
+            //       Set parameters to the namedCurve choice with value equal to the object identifier secp384r1
+            //       defined in [RFC5480]
+            //    If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-521":
+            //       Set parameters to the namedCurve choice with value equal to the object identifier secp521r1
+            //       defined in [RFC5480]
+            let maybe_data = libcrypto_rust::ec_export_der(key.handle()).map(Bytes::new);
+
+            let Ok(maybe_data) = maybe_data else {
+                return Err(dom_error("DataError", b"Failed to encode public key"));
+            };
+
+            maybe_data
+        } else {
+            // Otherwise:
+            // FIXME: 1. Perform any key export steps defined by other applicable specifications, passing format and
+            //           the namedCurve attribute of the [[algorithm]] internal slot of key and obtaining
+            //           namedCurveOid and keyData.
+            // FIXME: 2. Set parameters to the namedCurve choice with value equal to the object identifier
+            //           namedCurveOid.
+            return Err(dom_error("DataError", b"Invalid algorithm"));
+        };
+
+        //    * Set the subjectPublicKey field to keyData.
+        // 3. Let result be the result of DER-encoding data.
+        // AD-HOC: The ECDH draft omits the result assignment for this DER format.
+        ExportKeyResult::Bytes(data)
+    }
+    // 3. If format is "pkcs8":
+    else if format == KeyFormat::Pkcs8 {
+        // 1. If the [[type]] internal slot of key is not "private", then throw an InvalidAccessError.
+        if key.key_type() != KeyType::Private {
+            return Err(dom_error("InvalidAccessError", b"Key is not a private key"));
+        }
+
+        // 2. Let data be an instance of the PrivateKeyInfo ASN.1 structure defined in [RFC5208] with the following
+        //    properties:
+        //    * Set the version field to 0.
+        //    * Set the privateKeyAlgorithm field to a PrivateKeyAlgorithmIdentifier ASN.1 type with the following
+        //      properties:
+        //       * Set the algorithm field to the OID id-ecPublicKey defined in [RFC5480].
+        //       * Set the parameters field to an instance of the ECParameters ASN.1 type defined in [RFC5480] as
+        //         follows:
+        //          If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256", "P-384" or
+        //          "P-521":
+        let algorithm = key.internal_algorithm();
+        let InternalAlgorithmData::Ec { named_curve, .. } = &*algorithm else {
+            unreachable!("the key has an EC algorithm")
+        };
+        let data = if ec_curve_from_name(named_curve).is_some() {
+            //    Let keyData be the result of DER-encoding an instance of the ECPrivateKey structure defined in
+            //    Section 3 of [RFC5915] for the Elliptic Curve private key represented by the [[handle]] internal
+            //    slot of key and that conforms to the following:
+            //    * The parameters field is present, and is equivalent to the parameters field of the
+            //      privateKeyAlgorithm field of this PrivateKeyInfo ASN.1 structure.
+            //    * The publicKey field is present and represents the Elliptic Curve public key associated with the
+            //      Elliptic Curve private key represented by the [[handle]] internal slot of key.
+            //    If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256":
+            //       Set parameters to the namedCurve choice with value equal to the object identifier secp256r1
+            //       defined in [RFC5480]
+            //    If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-384":
+            //       Set parameters to the namedCurve choice with value equal to the object identifier secp384r1
+            //       defined in [RFC5480]
+            //    If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-521":
+            //       Set parameters to the namedCurve choice with value equal to the object identifier secp521r1
+            //       defined in [RFC5480]
+            let maybe_data = libcrypto_rust::ec_export_der(key.handle()).map(Bytes::new);
+
+            let Ok(maybe_data) = maybe_data else {
+                return Err(dom_error("DataError", b"Failed to encode private key"));
+            };
+
+            maybe_data
+        } else {
+            // Otherwise:
+            // FIXME: 1. Perform any key export steps defined by other applicable specifications, passing format and
+            //           the namedCurve attribute of the [[algorithm]] internal slot of key and obtaining
+            //           namedCurveOid and keyData.
+            // FIXME: 2. Set parameters to the namedCurve choice with value equal to the object identifier
+            //           namedCurveOid.
+            return Err(dom_error("DataError", b"Invalid algorithm"));
+        };
+
+        // * Set the privateKey field to keyData.
+        // 3. Let result be the result of DER-encoding data.
+        // AD-HOC: The ECDH draft omits the result assignment for this DER format.
+        ExportKeyResult::Bytes(data)
+    }
+    // 3. If format is "jwk":
+    else if format == KeyFormat::Jwk {
+        // 1. Let jwk be a new JsonWebKey dictionary.
+        let mut jwk = JsonWebKey::default();
+
+        // 2. Set the kty attribute of jwk to "EC".
+        jwk.kty = Some(Utf16String::from_ascii(b"EC"));
+
+        // 3. If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256", "P-384" or "P-521":
+        let algorithm = key.internal_algorithm();
+        let InternalAlgorithmData::Ec { named_curve, .. } = &*algorithm else {
+            unreachable!("the key has an EC algorithm")
+        };
+        if ec_curve_from_name(named_curve).is_some() {
+            // 1. If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256":
+            if *named_curve == Utf16String::from_ascii(b"P-256") {
+                // Set the crv attribute of jwk to "P-256"
+                jwk.crv = Some(Utf16String::from_ascii(b"P-256"));
+            }
+            // If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-384":
+            else if *named_curve == Utf16String::from_ascii(b"P-384") {
+                // Set the crv attribute of jwk to "P-384"
+                jwk.crv = Some(Utf16String::from_ascii(b"P-384"));
+            }
+            // If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-521":
+            else if *named_curve == Utf16String::from_ascii(b"P-521") {
+                // Set the crv attribute of jwk to "P-521"
+                jwk.crv = Some(Utf16String::from_ascii(b"P-521"));
+            }
+
+            // 2. Set the x attribute of jwk according to the definition in Section 6.2.1.2 of JSON Web Algorithms [JWA].
+            // 3. Set the y attribute of jwk according to the definition in Section 6.2.1.3 of JSON Web Algorithms [JWA].
+            let (x_bytes, y_bytes) = ec_export_public_coordinates(key)
+                .map_err(|_| dom_error("DataError", b"Failed to encode public key"))?;
+            jwk.x = Some(base64_url_bytes_encode(x_bytes.as_slice()));
+            jwk.y = Some(base64_url_bytes_encode(y_bytes.as_slice()));
+
+            // 4. If the [[type]] internal slot of key is "private"
+            if key.key_type() == KeyType::Private {
+                // Set the d attribute of jwk according to the definition in Section 6.2.2.1 of JSON Web Algorithms [JWA].
+                let d_bytes = libcrypto_rust::ec_export_private_scalar(key.handle())
+                    .map(Bytes::new)
+                    .map_err(|_| dom_error("DataError", b"Failed to encode private key"))?;
+                jwk.d = Some(base64_url_bytes_encode(d_bytes.as_slice()));
+            }
+        } else {
+            // 1. Perform any key export steps defined by other applicable specifications,
+            //    passing format and the namedCurve attribute of the [[algorithm]] internal slot
+            //    of key and obtaining namedCurve and a new value of jwk.
+            // 2. Set the crv attribute of jwk to namedCurve.
+            return Err(dom_error("DataError", b"Invalid algorithm"));
+        }
+
+        // 4. Set the key_ops attribute of jwk to the usages attribute of key.
+        jwk.key_ops = Some(
+            key.internal_usages()
+                .iter()
+                .map(|usage| Utf16String::from_ascii(KEY_USAGES[*usage as usize]))
+                .collect(),
+        );
+
+        // 5. Set the ext attribute of jwk to the [[extractable]] internal slot of key.
+        jwk.ext = Some(key.is_extractable());
+
+        // 6. Let result be jwk.
+        ExportKeyResult::JsonWebKey(jwk)
+    }
+    // 3. If format is "raw":
+    // https://wicg.github.io/webcrypto-modern-algos/#subtlecrypto-interface-keyformat
+    // For all existing asymmetric algorithms in WebCrypto, "raw-public" acts as an alias of "raw".
+    else if format == KeyFormat::Raw || format == KeyFormat::RawPublic {
+        // 1. If the [[type]] internal slot of key is not "public", then throw an InvalidAccessError.
+        if key.key_type() != KeyType::Public {
+            return Err(dom_error("InvalidAccessError", b"Key is not a public key"));
+        }
+
+        // 2. If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256", "P-384" or "P-521":
+        let algorithm = key.internal_algorithm();
+        let InternalAlgorithmData::Ec { named_curve, .. } = &*algorithm else {
+            unreachable!("the key has an EC algorithm")
+        };
+        let data = if ec_curve_from_name(named_curve).is_some() {
+            // 2. If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256", "P-384" or
+            //    "P-521":
+            //    Let data be a byte sequence representing the Elliptic Curve point Q represented by the [[handle]]
+            //    internal slot of key according to [SEC1] 2.3.3 using the uncompressed format.
+            let maybe_data = libcrypto_rust::ec_export_uncompressed(key.handle()).map(Bytes::new);
+
+            let Ok(maybe_data) = maybe_data else {
+                return Err(dom_error("DataError", b"Failed to encode public key"));
+            };
+
+            maybe_data
+        } else {
+            // Perform any key export steps defined by other applicable specifications, passing format and
+            // the namedCurve attribute of the [[algorithm]] internal slot of key and obtaining namedCurve and data.
+            return Err(dom_error("DataError", b"Invalid algorithm"));
+        };
+
+        // 3. Let result be data.
+        ExportKeyResult::Bytes(data)
+    }
+    // Otherwise:
+    else {
+        // throw a NotSupportedError.
+        // AD-HOC: The ECDH draft leaves result unset for unsupported formats.
+        return Err(dom_error("NotSupportedError", b"Invalid key format"));
+    };
+
+    // 4. Return result.
+    Ok(result)
+}
+
 fn copy_bytes(vm: &Vm, bytes: &[u8]) -> WebIdlResult<Vec<u8>> {
     let mut copy = Vec::new();
     if copy.try_reserve_exact(bytes.len()).is_err() {
@@ -7773,7 +8047,6 @@ fn copy_bytes(vm: &Vm, bytes: &[u8]) -> WebIdlResult<Vec<u8>> {
     Ok(copy)
 }
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Ecdsa {
     parameters: EcParameters,
 }
@@ -7812,7 +8085,7 @@ impl AlgorithmMethods for Ecdsa {
     // https://w3c.github.io/webcrypto/#ecdsa-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -7911,7 +8184,13 @@ impl AlgorithmMethods for Ecdsa {
     }
 
     // https://w3c.github.io/webcrypto/#ecdsa-operations-sign
-    fn sign(&self, _: &CallContext, _: &AlgorithmParams, key: Ref<CryptoKey>, message: &Bytes) -> WebIdlResult<Bytes> {
+    fn sign(
+        &self,
+        _: &BrandedCallContext<'_>,
+        _: &AlgorithmParams,
+        key: Ref<CryptoKey>,
+        message: &Bytes,
+    ) -> WebIdlResult<Bytes> {
         let EcParameters::SignOrVerify(normalized_algorithm) = &self.parameters else {
             unreachable!("the operation uses EC SignOrVerify parameters")
         };
@@ -7981,7 +8260,7 @@ impl AlgorithmMethods for Ecdsa {
     // https://w3c.github.io/webcrypto/#ecdsa-operations-verify
     fn verify(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key: Ref<CryptoKey>,
         signature: &Bytes,
@@ -8066,7 +8345,7 @@ impl AlgorithmMethods for Ecdsa {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key_format: KeyFormat,
         key_data: ImportKeyData,
@@ -8528,241 +8807,13 @@ impl AlgorithmMethods for Ecdsa {
     }
 
     // https://w3c.github.io/webcrypto/#ecdsa-operations-export-key
-    #[allow(
-        clippy::field_reassign_with_default,
-        reason = "the algorithm sets JWK members in separate steps"
-    )]
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
-        // NB: This is a parameter to the function.
-        // 1. Let key be the CryptoKey to be exported.
-
-        // 2. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
-        // NB: The key handle is always accessible.
-
-        // 3. If format is "spki":
-        let result = if format == KeyFormat::Spki {
-            // 1. If the [[type]] internal slot of key is not "public", then throw an InvalidAccessError.
-            if key.key_type() != KeyType::Public {
-                return Err(dom_error("InvalidAccessError", b"Key is not a public key"));
-            }
-
-            // 2. Let data be an instance of the SubjectPublicKeyInfo ASN.1 structure defined in [RFC5280] with the
-            //    following properties:
-            //    * Set the algorithm field to an AlgorithmIdentifier ASN.1 type with the following properties:
-            //       * Set the algorithm field to the OID id-ecPublicKey defined in [RFC5480].
-            //       * Set the parameters field to an instance of the ECParameters ASN.1 type defined in [RFC5480] as
-            //         follows:
-            //          If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256", "P-384" or
-            //          "P-521":
-            let algorithm = key.internal_algorithm();
-            let InternalAlgorithmData::Ec { named_curve, .. } = &*algorithm else {
-                unreachable!("the key has an EC algorithm")
-            };
-            let data = if ec_curve_from_name(named_curve).is_some() {
-                //    Let keyData be the byte sequence that represents the Elliptic Curve public key represented by the
-                //    [[handle]] internal slot of key according to the encoding rules specified in Section 2.2 of
-                //    [RFC5480] and using the uncompressed form. and keyData.
-                //    If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256":
-                //       Set parameters to the namedCurve choice with value equal to the object identifier secp256r1
-                //       defined in [RFC5480]
-                //    If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-384":
-                //       Set parameters to the namedCurve choice with value equal to the object identifier secp384r1
-                //       defined in [RFC5480]
-                //    If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-521":
-                //       Set parameters to the namedCurve choice with value equal to the object identifier secp521r1
-                //       defined in [RFC5480]
-                let maybe_data = libcrypto_rust::ec_export_der(key.handle()).map(Bytes::new);
-
-                let Ok(maybe_data) = maybe_data else {
-                    return Err(dom_error("DataError", b"Failed to encode public key"));
-                };
-
-                maybe_data
-            } else {
-                // Otherwise:
-                // FIXME: 1. Perform any key export steps defined by other applicable specifications, passing format and
-                //           the namedCurve attribute of the [[algorithm]] internal slot of key and obtaining
-                //           namedCurveOid and keyData.
-                // FIXME: 2. Set parameters to the namedCurve choice with value equal to the object identifier
-                //           namedCurveOid.
-                return Err(dom_error("DataError", b"Invalid algorithm"));
-            };
-
-            //    * Set the subjectPublicKey field to keyData.
-            // 3. Let result be the result of DER-encoding data.
-            ExportKeyResult::Bytes(data)
-        }
-        // 3. If format is "pkcs8":
-        else if format == KeyFormat::Pkcs8 {
-            // 1. If the [[type]] internal slot of key is not "private", then throw an InvalidAccessError.
-            if key.key_type() != KeyType::Private {
-                return Err(dom_error("InvalidAccessError", b"Key is not a private key"));
-            }
-
-            // 2. Let data be an instance of the PrivateKeyInfo ASN.1 structure defined in [RFC5208] with the following
-            //    properties:
-            //    * Set the version field to 0.
-            //    * Set the privateKeyAlgorithm field to a PrivateKeyAlgorithmIdentifier ASN.1 type with the following
-            //      properties:
-            //       * Set the algorithm field to the OID id-ecPublicKey defined in [RFC5480].
-            //       * Set the parameters field to an instance of the ECParameters ASN.1 type defined in [RFC5480] as
-            //         follows:
-            //          If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256", "P-384" or
-            //          "P-521":
-            let algorithm = key.internal_algorithm();
-            let InternalAlgorithmData::Ec { named_curve, .. } = &*algorithm else {
-                unreachable!("the key has an EC algorithm")
-            };
-            let data = if ec_curve_from_name(named_curve).is_some() {
-                //    Let keyData be the result of DER-encoding an instance of the ECPrivateKey structure defined in
-                //    Section 3 of [RFC5915] for the Elliptic Curve private key represented by the [[handle]] internal
-                //    slot of key and that conforms to the following:
-                //    * The parameters field is present, and is equivalent to the parameters field of the
-                //      privateKeyAlgorithm field of this PrivateKeyInfo ASN.1 structure.
-                //    * The publicKey field is present and represents the Elliptic Curve public key associated with the
-                //      Elliptic Curve private key represented by the [[handle]] internal slot of key.
-                //    If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256":
-                //       Set parameters to the namedCurve choice with value equal to the object identifier secp256r1
-                //       defined in [RFC5480]
-                //    If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-384":
-                //       Set parameters to the namedCurve choice with value equal to the object identifier secp384r1
-                //       defined in [RFC5480]
-                //    If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-521":
-                //       Set parameters to the namedCurve choice with value equal to the object identifier secp521r1
-                //       defined in [RFC5480]
-                let maybe_data = libcrypto_rust::ec_export_der(key.handle()).map(Bytes::new);
-
-                let Ok(maybe_data) = maybe_data else {
-                    return Err(dom_error("DataError", b"Failed to encode private key"));
-                };
-
-                maybe_data
-            } else {
-                // Otherwise:
-                // FIXME: 1. Perform any key export steps defined by other applicable specifications, passing format and
-                //           the namedCurve attribute of the [[algorithm]] internal slot of key and obtaining
-                //           namedCurveOid and keyData.
-                // FIXME: 2. Set parameters to the namedCurve choice with value equal to the object identifier
-                //           namedCurveOid.
-                return Err(dom_error("DataError", b"Invalid algorithm"));
-            };
-
-            // * Set the privateKey field to keyData.
-            // 3. Let result be the result of DER-encoding data.
-            ExportKeyResult::Bytes(data)
-        }
-        // 3. If format is "jwk":
-        else if format == KeyFormat::Jwk {
-            // 1. Let jwk be a new JsonWebKey dictionary.
-            let mut jwk = JsonWebKey::default();
-
-            // 2. Set the kty attribute of jwk to "EC".
-            jwk.kty = Some(Utf16String::from_ascii(b"EC"));
-
-            // 3. If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256", "P-384" or "P-521":
-            let algorithm = key.internal_algorithm();
-            let InternalAlgorithmData::Ec { named_curve, .. } = &*algorithm else {
-                unreachable!("the key has an EC algorithm")
-            };
-            if ec_curve_from_name(named_curve).is_some() {
-                // 1. If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256":
-                if *named_curve == Utf16String::from_ascii(b"P-256") {
-                    // Set the crv attribute of jwk to "P-256"
-                    jwk.crv = Some(Utf16String::from_ascii(b"P-256"));
-                }
-                // If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-384":
-                else if *named_curve == Utf16String::from_ascii(b"P-384") {
-                    // Set the crv attribute of jwk to "P-384"
-                    jwk.crv = Some(Utf16String::from_ascii(b"P-384"));
-                }
-                // If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-521":
-                else if *named_curve == Utf16String::from_ascii(b"P-521") {
-                    // Set the crv attribute of jwk to "P-521"
-                    jwk.crv = Some(Utf16String::from_ascii(b"P-521"));
-                }
-
-                // 2. Set the x attribute of jwk according to the definition in Section 6.2.1.2 of JSON Web Algorithms [JWA].
-                // 3. Set the y attribute of jwk according to the definition in Section 6.2.1.3 of JSON Web Algorithms [JWA].
-                // 2. Set the x attribute of jwk according to the definition in Section 6.2.1.2 of JSON Web Algorithms [JWA].
-                // 3. Set the y attribute of jwk according to the definition in Section 6.2.1.3 of JSON Web Algorithms [JWA].
-                let (x_bytes, y_bytes) = ec_export_public_coordinates(key)
-                    .map_err(|_| dom_error("DataError", b"Failed to encode public key"))?;
-                jwk.x = Some(base64_url_bytes_encode(x_bytes.as_slice()));
-                jwk.y = Some(base64_url_bytes_encode(y_bytes.as_slice()));
-
-                // 4. If the [[type]] internal slot of key is "private"
-                if key.key_type() == KeyType::Private {
-                    // Set the d attribute of jwk according to the definition in Section 6.2.2.1 of JSON Web Algorithms [JWA].
-                    let d_bytes = libcrypto_rust::ec_export_private_scalar(key.handle())
-                        .map(Bytes::new)
-                        .map_err(|_| dom_error("DataError", b"Failed to encode private key"))?;
-                    jwk.d = Some(base64_url_bytes_encode(d_bytes.as_slice()));
-                }
-            } else {
-                // 1. Perform any key export steps defined by other applicable specifications,
-                //    passing format and the namedCurve attribute of the [[algorithm]] internal slot
-                //    of key and obtaining namedCurve and a new value of jwk.
-                // 2. Set the crv attribute of jwk to namedCurve.
-                return Err(dom_error("DataError", b"Invalid algorithm"));
-            }
-
-            // 4. Set the key_ops attribute of jwk to the usages attribute of key.
-            jwk.key_ops = Some(
-                key.internal_usages()
-                    .iter()
-                    .map(|usage| Utf16String::from_ascii(KEY_USAGES[*usage as usize]))
-                    .collect(),
-            );
-
-            // 5. Set the ext attribute of jwk to the [[extractable]] internal slot of key.
-            jwk.ext = Some(key.is_extractable());
-
-            // 6. Let result be jwk.
-            ExportKeyResult::JsonWebKey(jwk)
-        }
-        // 3. If format is "raw":
-        // https://wicg.github.io/webcrypto-modern-algos/#subtlecrypto-interface-keyformat
-        // For all existing asymmetric algorithms in WebCrypto, "raw-public" acts as an alias of "raw".
-        else if format == KeyFormat::Raw || format == KeyFormat::RawPublic {
-            // 1. If the [[type]] internal slot of key is not "public", then throw an InvalidAccessError.
-            if key.key_type() != KeyType::Public {
-                return Err(dom_error("InvalidAccessError", b"Key is not a public key"));
-            }
-
-            // 2. If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256", "P-384" or "P-521":
-            let algorithm = key.internal_algorithm();
-            let InternalAlgorithmData::Ec { named_curve, .. } = &*algorithm else {
-                unreachable!("the key has an EC algorithm")
-            };
-            let data = if ec_curve_from_name(named_curve).is_some() {
-                // 2. If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256", "P-384" or
-                //    "P-521":
-                //    Let data be a byte sequence representing the Elliptic Curve point Q represented by the [[handle]]
-                //    internal slot of key according to [SEC1] 2.3.3 using the uncompressed format.
-                let maybe_data = libcrypto_rust::ec_export_uncompressed(key.handle()).map(Bytes::new);
-
-                let Ok(maybe_data) = maybe_data else {
-                    return Err(dom_error("DataError", b"Failed to encode public key"));
-                };
-
-                maybe_data
-            } else {
-                // Perform any key export steps defined by other applicable specifications, passing format and
-                // the namedCurve attribute of the [[algorithm]] internal slot of key and obtaining namedCurve and data.
-                return Err(dom_error("DataError", b"Invalid algorithm"));
-            };
-
-            // 3. Let result be data.
-            ExportKeyResult::Bytes(data)
-        }
-        // Otherwise:
-        else {
-            // throw a NotSupportedError.
-            return Err(dom_error("NotSupportedError", b"Invalid key format"));
-        };
-
-        // 4. Return result.
-        Ok(result)
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
+        export_ec_key(format, key)
     }
 
     fn public_key_usages(&self) -> Option<Vec<KeyUsage>> {
@@ -8771,7 +8822,6 @@ impl AlgorithmMethods for Ecdsa {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Ecdh {
     parameters: EcParameters,
 }
@@ -8810,7 +8860,7 @@ impl AlgorithmMethods for Ecdh {
     // https://w3c.github.io/webcrypto/#ecdh-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -8940,7 +8990,7 @@ impl AlgorithmMethods for Ecdh {
     // https://w3c.github.io/webcrypto/#ecdh-operations-derive-bits
     fn derive_bits(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         key: Ref<CryptoKey>,
         length_optional: Option<u32>,
@@ -9054,7 +9104,7 @@ impl AlgorithmMethods for Ecdh {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key_format: KeyFormat,
         key_data: ImportKeyData,
@@ -9468,241 +9518,13 @@ impl AlgorithmMethods for Ecdh {
     }
 
     // https://w3c.github.io/webcrypto/#ecdh-operations-export-key
-    #[allow(
-        clippy::field_reassign_with_default,
-        reason = "the algorithm sets JWK members in separate steps"
-    )]
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
-        // NB: This is a parameter to the function.
-        // 1. Let key be the CryptoKey to be exported.
-
-        // 2. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
-        // NB: The key handle is always accessible.
-
-        // 3. If format is "spki":
-        let result = if format == KeyFormat::Spki {
-            // 1. If the [[type]] internal slot of key is not "public", then throw an InvalidAccessError.
-            if key.key_type() != KeyType::Public {
-                return Err(dom_error("InvalidAccessError", b"Key is not a public key"));
-            }
-
-            // 2. Let data be an instance of the SubjectPublicKeyInfo ASN.1 structure defined in [RFC5280] with the
-            //    following properties:
-            //    * Set the algorithm field to an AlgorithmIdentifier ASN.1 type with the following properties:
-            //       * Set the algorithm field to the OID id-ecPublicKey defined in [RFC5480].
-            //       * Set the parameters field to an instance of the ECParameters ASN.1 type defined in [RFC5480] as
-            //         follows:
-            //          If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256", "P-384" or
-            //          "P-521":
-            let algorithm = key.internal_algorithm();
-            let InternalAlgorithmData::Ec { named_curve, .. } = &*algorithm else {
-                unreachable!("the key has an EC algorithm")
-            };
-            let data = if ec_curve_from_name(named_curve).is_some() {
-                //    Let keyData be the byte sequence that represents the Elliptic Curve public key represented by the
-                //    [[handle]] internal slot of key according to the encoding rules specified in Section 2.3.3 of
-                //    [SEC1] and using the uncompressed form.
-                //    If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256":
-                //       Set parameters to the namedCurve choice with value equal to the object identifier secp256r1
-                //       defined in [RFC5480]
-                //    If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-384":
-                //       Set parameters to the namedCurve choice with value equal to the object identifier secp384r1
-                //       defined in [RFC5480]
-                //    If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-521":
-                //       Set parameters to the namedCurve choice with value equal to the object identifier secp521r1
-                //       defined in [RFC5480]
-                let maybe_data = libcrypto_rust::ec_export_der(key.handle()).map(Bytes::new);
-
-                let Ok(maybe_data) = maybe_data else {
-                    return Err(dom_error("DataError", b"Failed to encode public key"));
-                };
-
-                maybe_data
-            } else {
-                // Otherwise:
-                // FIXME: 1. Perform any key export steps defined by other applicable specifications, passing format and
-                //           the namedCurve attribute of the [[algorithm]] internal slot of key and obtaining
-                //           namedCurveOid and keyData.
-                // FIXME: 2. Set parameters to the namedCurve choice with value equal to the object identifier
-                //           namedCurveOid.
-                return Err(dom_error("DataError", b"Invalid algorithm"));
-            };
-
-            // * Set the subjectPublicKey field to keyData
-            // AD-HOC: The draft omits the result assignment for this DER format.
-            ExportKeyResult::Bytes(data)
-        }
-        // 3. If format is "pkcs8":
-        else if format == KeyFormat::Pkcs8 {
-            // 1. If the [[type]] internal slot of key is not "private", then throw an InvalidAccessError.
-            if key.key_type() != KeyType::Private {
-                return Err(dom_error("InvalidAccessError", b"Key is not a private key"));
-            }
-
-            // 2. Let data be an instance of the PrivateKeyInfo ASN.1 structure defined in [RFC5208] with the following
-            //    properties:
-            //    * Set the version field to 0.
-            //    * Set the privateKeyAlgorithm field to a PrivateKeyAlgorithmIdentifier ASN.1 type with the following
-            //      properties:
-            //       * Set the algorithm field to the OID id-ecPublicKey defined in [RFC5480].
-            //       * Set the parameters field to an instance of the ECParameters ASN.1 type defined in [RFC5480] as
-            //         follows:
-            //          If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256", "P-384" or
-            //          "P-521":
-            let algorithm = key.internal_algorithm();
-            let InternalAlgorithmData::Ec { named_curve, .. } = &*algorithm else {
-                unreachable!("the key has an EC algorithm")
-            };
-            let data = if ec_curve_from_name(named_curve).is_some() {
-                //    Let keyData be the result of DER-encoding an instance of the ECPrivateKey structure defined in
-                //    Section 3 of [RFC5915] for the Elliptic Curve private key represented by the [[handle]] internal
-                //    slot of key and that conforms to the following:
-                //    * The parameters field is present, and is equivalent to the parameters field of the
-                //      privateKeyAlgorithm field of this PrivateKeyInfo ASN.1 structure.
-                //    * The publicKey field is present and represents the Elliptic Curve public key associated with the
-                //      Elliptic Curve private key represented by the [[handle]] internal slot of key.
-                //    If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256":
-                //       Set parameters to the namedCurve choice with value equal to the object identifier secp256r1
-                //       defined in [RFC5480]
-                //    If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-384":
-                //       Set parameters to the namedCurve choice with value equal to the object identifier secp384r1
-                //       defined in [RFC5480]
-                //    If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-521":
-                //       Set parameters to the namedCurve choice with value equal to the object identifier secp521r1
-                //       defined in [RFC5480]
-                let maybe_data = libcrypto_rust::ec_export_der(key.handle()).map(Bytes::new);
-
-                let Ok(maybe_data) = maybe_data else {
-                    return Err(dom_error("DataError", b"Failed to encode private key"));
-                };
-
-                maybe_data
-            } else {
-                // Otherwise:
-                // FIXME: 1. Perform any key export steps defined by other applicable specifications, passing format and
-                //           the namedCurve attribute of the [[algorithm]] internal slot of key and obtaining
-                //           namedCurveOid and keyData.
-                // FIXME: 2. Set parameters to the namedCurve choice with value equal to the object identifier
-                //           namedCurveOid.
-                return Err(dom_error("DataError", b"Invalid algorithm"));
-            };
-
-            // * Set the privateKey field to keyData.
-            // AD-HOC: The draft omits the result assignment for this DER format.
-            ExportKeyResult::Bytes(data)
-        }
-        // 3. If format is "jwk":
-        else if format == KeyFormat::Jwk {
-            // 1. Let jwk be a new JsonWebKey dictionary.
-            let mut jwk = JsonWebKey::default();
-
-            // 2. Set the kty attribute of jwk to "EC".
-            jwk.kty = Some(Utf16String::from_ascii(b"EC"));
-
-            // 3. If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256", "P-384" or "P-521":
-            let algorithm = key.internal_algorithm();
-            let InternalAlgorithmData::Ec { named_curve, .. } = &*algorithm else {
-                unreachable!("the key has an EC algorithm")
-            };
-            if ec_curve_from_name(named_curve).is_some() {
-                // 1. If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256":
-                if *named_curve == Utf16String::from_ascii(b"P-256") {
-                    // Set the crv attribute of jwk to "P-256"
-                    jwk.crv = Some(Utf16String::from_ascii(b"P-256"));
-                }
-                // If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-384":
-                else if *named_curve == Utf16String::from_ascii(b"P-384") {
-                    // Set the crv attribute of jwk to "P-384"
-                    jwk.crv = Some(Utf16String::from_ascii(b"P-384"));
-                }
-                // If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-521":
-                else if *named_curve == Utf16String::from_ascii(b"P-521") {
-                    // Set the crv attribute of jwk to "P-521"
-                    jwk.crv = Some(Utf16String::from_ascii(b"P-521"));
-                }
-
-                // 2. Set the x attribute of jwk according to the definition in Section 6.2.1.2 of JSON Web Algorithms [JWA].
-                // 3. Set the y attribute of jwk according to the definition in Section 6.2.1.3 of JSON Web Algorithms [JWA].
-                // 2. Set the x attribute of jwk according to the definition in Section 6.2.1.2 of JSON Web Algorithms [JWA].
-                // 3. Set the y attribute of jwk according to the definition in Section 6.2.1.3 of JSON Web Algorithms [JWA].
-                let (x_bytes, y_bytes) = ec_export_public_coordinates(key)
-                    .map_err(|_| dom_error("DataError", b"Failed to encode public key"))?;
-                jwk.x = Some(base64_url_bytes_encode(x_bytes.as_slice()));
-                jwk.y = Some(base64_url_bytes_encode(y_bytes.as_slice()));
-
-                // 4. If the [[type]] internal slot of key is "private"
-                if key.key_type() == KeyType::Private {
-                    // Set the d attribute of jwk according to the definition in Section 6.2.2.1 of JSON Web Algorithms [JWA].
-                    let d_bytes = libcrypto_rust::ec_export_private_scalar(key.handle())
-                        .map(Bytes::new)
-                        .map_err(|_| dom_error("DataError", b"Failed to encode private key"))?;
-                    jwk.d = Some(base64_url_bytes_encode(d_bytes.as_slice()));
-                }
-            } else {
-                // 1. Perform any key export steps defined by other applicable specifications,
-                //    passing format and the namedCurve attribute of the [[algorithm]] internal slot
-                //    of key and obtaining namedCurve and a new value of jwk.
-                // 2. Set the crv attribute of jwk to namedCurve.
-                return Err(dom_error("DataError", b"Invalid algorithm"));
-            }
-
-            // 4. Set the key_ops attribute of jwk to the usages attribute of key.
-            jwk.key_ops = Some(
-                key.internal_usages()
-                    .iter()
-                    .map(|usage| Utf16String::from_ascii(KEY_USAGES[*usage as usize]))
-                    .collect(),
-            );
-
-            // 5. Set the ext attribute of jwk to the [[extractable]] internal slot of key.
-            jwk.ext = Some(key.is_extractable());
-
-            // 6. Let result be jwk.
-            ExportKeyResult::JsonWebKey(jwk)
-        }
-        // 3. If format is "raw":
-        // https://wicg.github.io/webcrypto-modern-algos/#subtlecrypto-interface-keyformat
-        // For all existing asymmetric algorithms in WebCrypto, "raw-public" acts as an alias of "raw".
-        else if format == KeyFormat::Raw || format == KeyFormat::RawPublic {
-            // 1. If the [[type]] internal slot of key is not "public", then throw an InvalidAccessError.
-            if key.key_type() != KeyType::Public {
-                return Err(dom_error("InvalidAccessError", b"Key is not a public key"));
-            }
-
-            // 2. If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256", "P-384" or "P-521":
-            let algorithm = key.internal_algorithm();
-            let InternalAlgorithmData::Ec { named_curve, .. } = &*algorithm else {
-                unreachable!("the key has an EC algorithm")
-            };
-            let data = if ec_curve_from_name(named_curve).is_some() {
-                // 2. If the namedCurve attribute of the [[algorithm]] internal slot of key is "P-256", "P-384" or
-                //    "P-521":
-                //    Let data be the byte sequence that represents the Elliptic Curve public key represented by the
-                //    [[handle]] internal slot of key according to the encoding rules specified in Section 2.3.3 of
-                //    [SEC1] and using the uncompressed form.
-                let maybe_data = libcrypto_rust::ec_export_uncompressed(key.handle()).map(Bytes::new);
-
-                let Ok(maybe_data) = maybe_data else {
-                    return Err(dom_error("DataError", b"Failed to encode public key"));
-                };
-
-                maybe_data
-            } else {
-                // Perform any key export steps defined by other applicable specifications, passing format and
-                // the namedCurve attribute of the [[algorithm]] internal slot of key and obtaining namedCurve and data.
-                return Err(dom_error("DataError", b"Invalid algorithm"));
-            };
-
-            // 3. Let result be data.
-            ExportKeyResult::Bytes(data)
-        }
-        // AD-HOC: The specification leaves result unset for unsupported formats.
-        else {
-            return Err(dom_error("NotSupportedError", b"Invalid key format"));
-        };
-
-        // 4. Return result.
-        Ok(result)
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
+        export_ec_key(format, key)
     }
 
     fn public_key_usages(&self) -> Option<Vec<KeyUsage>> {
@@ -9711,7 +9533,6 @@ impl AlgorithmMethods for Ecdh {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct Ed448Params {
     context: Option<Bytes>,
 }
@@ -9776,14 +9597,13 @@ fn data_error(error: CryptoError) -> Exception {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Ed25519;
 
 impl AlgorithmMethods for Ed25519 {
     // https://w3c.github.io/webcrypto/#ed25519-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -9856,7 +9676,7 @@ impl AlgorithmMethods for Ed25519 {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -10173,7 +9993,12 @@ impl AlgorithmMethods for Ed25519 {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. Let key be the CryptoKey to be exported.
 
         // 2. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
@@ -10284,7 +10109,13 @@ impl AlgorithmMethods for Ed25519 {
     }
 
     // https://w3c.github.io/webcrypto/#ed25519-operations-sign
-    fn sign(&self, _: &CallContext, _: &AlgorithmParams, key: Ref<CryptoKey>, message: &Bytes) -> WebIdlResult<Bytes> {
+    fn sign(
+        &self,
+        _: &BrandedCallContext<'_>,
+        _: &AlgorithmParams,
+        key: Ref<CryptoKey>,
+        message: &Bytes,
+    ) -> WebIdlResult<Bytes> {
         // 1. If the [[type]] internal slot of key is not "private", then throw an InvalidAccessError.
         if key.key_type() != KeyType::Private {
             return Err(dom_error("InvalidAccessError", b"Key is not a private key"));
@@ -10304,7 +10135,7 @@ impl AlgorithmMethods for Ed25519 {
     // https://w3c.github.io/webcrypto/#ed25519-operations-verify
     fn verify(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key: Ref<CryptoKey>,
         signature: &Bytes,
@@ -10333,7 +10164,6 @@ impl AlgorithmMethods for Ed25519 {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Ed448 {
     parameters: Option<Ed448Params>,
 }
@@ -10353,7 +10183,7 @@ impl AlgorithmMethods for Ed448 {
     // https://wicg.github.io/webcrypto-secure-curves/#ed448-operations
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -10428,7 +10258,7 @@ impl AlgorithmMethods for Ed448 {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -10749,7 +10579,12 @@ impl AlgorithmMethods for Ed448 {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. Let key be the CryptoKey to be exported.
 
         // 2. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
@@ -10857,7 +10692,13 @@ impl AlgorithmMethods for Ed448 {
     }
 
     // https://wicg.github.io/webcrypto-secure-curves/#ed448-operations
-    fn sign(&self, _: &CallContext, _: &AlgorithmParams, key: Ref<CryptoKey>, message: &Bytes) -> WebIdlResult<Bytes> {
+    fn sign(
+        &self,
+        _: &BrandedCallContext<'_>,
+        _: &AlgorithmParams,
+        key: Ref<CryptoKey>,
+        message: &Bytes,
+    ) -> WebIdlResult<Bytes> {
         // 1. If the [[type]] internal slot of key is not "private", then throw an InvalidAccessError.
         if key.key_type() != KeyType::Private {
             return Err(dom_error("InvalidAccessError", b"Key is not a private key"));
@@ -10888,7 +10729,7 @@ impl AlgorithmMethods for Ed448 {
     // https://wicg.github.io/webcrypto-secure-curves/#ed448-operations
     fn verify(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key: Ref<CryptoKey>,
         signature: &Bytes,
@@ -10931,7 +10772,6 @@ impl AlgorithmMethods for Ed448 {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct X25519 {
     parameters: Option<EcdhKeyDeriveParams>,
 }
@@ -10985,7 +10825,7 @@ impl AlgorithmMethods for X25519 {
     // https://w3c.github.io/webcrypto/#x25519-operations-derive-bits
     fn derive_bits(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         algorithm: &AlgorithmParams,
         key: Ref<CryptoKey>,
         length_optional: Option<u32>,
@@ -11054,7 +10894,7 @@ impl AlgorithmMethods for X25519 {
     // https://w3c.github.io/webcrypto/#x25519-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         key_usages: &[KeyUsage],
@@ -11131,7 +10971,7 @@ impl AlgorithmMethods for X25519 {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key_format: KeyFormat,
         key_data: ImportKeyData,
@@ -11426,7 +11266,12 @@ impl AlgorithmMethods for X25519 {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // NB: This is a parameter to the function.
         // 1. Let key be the CryptoKey to be exported.
 
@@ -11539,7 +11384,6 @@ impl AlgorithmMethods for X25519 {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct X448 {
     parameters: Option<EcdhKeyDeriveParams>,
 }
@@ -11559,7 +11403,7 @@ impl AlgorithmMethods for X448 {
     // https://wicg.github.io/webcrypto-secure-curves/#x448-operations
     fn derive_bits(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         key: Ref<CryptoKey>,
         length_optional: Option<u32>,
@@ -11630,7 +11474,7 @@ impl AlgorithmMethods for X448 {
     // https://wicg.github.io/webcrypto-secure-curves/#x448-operations
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         extractable: bool,
         usages: &[KeyUsage],
@@ -11703,7 +11547,12 @@ impl AlgorithmMethods for X448 {
         clippy::field_reassign_with_default,
         reason = "the algorithm sets JWK members in separate steps"
     )]
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. Let key be the CryptoKey to be exported.
 
         // 2. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be accessed, then throw an OperationError.
@@ -11814,7 +11663,7 @@ impl AlgorithmMethods for X448 {
     )]
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         _: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -12143,7 +11992,6 @@ fn ml_export_der(key: Ref<CryptoKey>, algorithm: KeyAlgorithm) -> WebIdlResult<B
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct MlDsa {
     parameters: Option<ContextParams>,
 }
@@ -12180,7 +12028,7 @@ impl AlgorithmMethods for MlDsa {
     // https://wicg.github.io/webcrypto-modern-algos/#ml-dsa-operations-sign
     fn sign(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         params: &AlgorithmParams,
         key: Ref<CryptoKey>,
         message: &Bytes,
@@ -12243,7 +12091,7 @@ impl AlgorithmMethods for MlDsa {
     // https://wicg.github.io/webcrypto-modern-algos/#ml-dsa-operations-verify
     fn verify(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         params: &AlgorithmParams,
         key: Ref<CryptoKey>,
         signature: &Bytes,
@@ -12290,7 +12138,7 @@ impl AlgorithmMethods for MlDsa {
     // https://wicg.github.io/webcrypto-modern-algos/#ml-dsa-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         params: &AlgorithmParams,
         extractable: bool,
         usages: &[KeyUsage],
@@ -12373,7 +12221,7 @@ impl AlgorithmMethods for MlDsa {
     // https://wicg.github.io/webcrypto-modern-algos/#ml-dsa-operations-import-key
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         params: &AlgorithmParams,
         key_format: KeyFormat,
         key_data: ImportKeyData,
@@ -12737,7 +12585,12 @@ impl AlgorithmMethods for MlDsa {
         clippy::field_reassign_with_default,
         reason = "keep the dictionary assignments in specification order"
     )]
-    fn export_key(&self, cx: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         let vm = cx.vm();
 
         // 1. Let key be the CryptoKey to be exported.
@@ -12921,14 +12774,13 @@ impl AlgorithmMethods for MlDsa {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct MlKem;
 
 impl AlgorithmMethods for MlKem {
     // https://wicg.github.io/webcrypto-modern-algos/#ml-kem-operations-generate-key
     fn generate_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         params: &AlgorithmParams,
         extractable: bool,
         usages: &[KeyUsage],
@@ -13027,7 +12879,7 @@ impl AlgorithmMethods for MlKem {
     // https://wicg.github.io/webcrypto-modern-algos/#ml-kem-operations-import-key
     fn import_key(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         params: &AlgorithmParams,
         format: KeyFormat,
         key_data: ImportKeyData,
@@ -13332,7 +13184,12 @@ impl AlgorithmMethods for MlKem {
     }
 
     // https://wicg.github.io/webcrypto-modern-algos/#ml-kem-operations-export-key
-    fn export_key(&self, _: &CallContext, format: KeyFormat, key: Ref<CryptoKey>) -> WebIdlResult<ExportKeyResult> {
+    fn export_key(
+        &self,
+        _: &BrandedCallContext<'_>,
+        format: KeyFormat,
+        key: Ref<CryptoKey>,
+    ) -> WebIdlResult<ExportKeyResult> {
         // 1. Let key be the CryptoKey to be exported.
 
         // 2. If the underlying cryptographic key material represented by the [[handle]] internal slot of key cannot be

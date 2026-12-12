@@ -7,7 +7,7 @@
 //! %Temporal.PlainMonthDay.prototype%.
 
 use ak::Utf16String;
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -63,7 +63,7 @@ fn string_value(vm: &Vm, string: &str) -> Value {
 
 impl PlainMonthDayPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<PlainMonthDayPrototype> {
-        realm.create_object(vm, |_| PlainMonthDayPrototype {
+        realm.create_prototype_object(vm, |_| PlainMonthDayPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,

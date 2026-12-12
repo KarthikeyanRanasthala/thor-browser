@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AddOnlyAtomicSet.h>
 #include <AK/Assertions.h>
 #include <AK/Atomic.h>
 #include <AK/FFIHelpers.h>
@@ -99,13 +100,20 @@ extern "C" void ladybird_did_end_short_lived_thread()
 
 #else
 
-#    if defined(AK_OS_LINUX) || defined(AK_OS_MACOS)
+#    if defined(AK_OS_LINUX) || defined(AK_OS_MACOS) || defined(AK_OS_WINDOWS)
 static struct MimallocConfiguration {
     MimallocConfiguration()
     {
 #        ifdef AK_OS_MACOS
         // Keep mimalloc allocations separate from IOAccelerator, which uses mimalloc's default tag of 100.
         mi_option_set_default(mi_option_os_tag, VM_MEMORY_APPLICATION_SPECIFIC_1);
+        // Avoid eagerly committing segments/arenas and purge abandoned pages when threads exit.
+        mi_option_set_default(mi_option_eager_commit, 0);
+        mi_option_set_default(mi_option_arena_eager_commit, 0);
+        mi_option_set_default(mi_option_abandoned_page_purge, 1);
+#        elif defined(AK_OS_WINDOWS)
+        mi_option_set_default(mi_option_eager_commit, 0);
+        mi_option_set_default(mi_option_purge_delay, 100);
 #        else
         // mimalloc otherwise purges with MADV_DONTNEED, and every later reuse of a purged page takes a page fault.
         mi_option_set_default(mi_option_purge_decommits, 0);
@@ -213,26 +221,19 @@ extern "C" void ladybird_did_end_short_lived_thread()
 
 // NB: Each library that links a Rust crate with a per-thread pool has a copy of that pool, and each copy adds its own
 //     release function.
-static Atomic<void (*)(), AK::MemoryOrder::memory_order_relaxed> s_idle_thread_memory_releases[8] {};
+static AddOnlyAtomicSet<void (*)(), 8> s_idle_thread_memory_releases;
 
 extern "C" void ladybird_add_idle_thread_memory_release(void (*release)())
 {
-    for (auto& slot : s_idle_thread_memory_releases) {
-        void (*expected)() = nullptr;
-        if (slot.compare_exchange_strong(expected, release) || expected == release)
-            return;
-    }
-    VERIFY_NOT_REACHED();
+    s_idle_thread_memory_releases.add(release);
 }
 
 void ak_release_idle_thread_memory()
 {
-    for (auto& slot : s_idle_thread_memory_releases) {
-        auto* release = slot.load();
-        if (!release)
-            return;
+    s_idle_thread_memory_releases.for_each([](auto* release) {
         release();
-    }
+        return IterationDecision::Continue;
+    });
 }
 
 extern "C" void ladybird_release_idle_thread_memory()

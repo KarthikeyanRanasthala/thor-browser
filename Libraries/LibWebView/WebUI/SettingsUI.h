@@ -41,6 +41,7 @@ class WEBVIEW_API SettingsUI final
 
 public:
     void default_browser_status_changed(Badge<Application>) { broadcast_settings_change(); }
+    void platform_passkeys_did_change(Badge<AuthenticatorManager>);
 
 private:
     virtual void register_interfaces() override;
@@ -62,6 +63,7 @@ private:
     virtual void permission_settings_changed(Web::Permissions::PermissionName) override { broadcast_settings_change(); }
     virtual void background_networking_settings_changed() override { broadcast_settings_change(); }
     virtual void content_blocker_settings_changed() override { broadcast_settings_change(); }
+    virtual void save_failure_changed() override { broadcast_settings_change(); }
 
     void load_features();
 
@@ -98,6 +100,11 @@ private:
     void estimate_browsing_data_sizes(JsonValue const&);
     void clear_browsing_data(JsonValue const&);
     void set_global_privacy_control(JsonValue const&);
+    void load_passkeys();
+    void send_passkeys();
+    void remove_passkey(JsonValue const&);
+    // If the page shows the passkeys. They stay hidden until the user asks for them.
+    bool m_shows_passkeys { false };
     void set_crash_report_sending(JsonValue const&);
 
     void set_services_network_access_enabled(JsonValue const&);

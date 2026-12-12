@@ -27,10 +27,10 @@ header {
 }
 
 .logomark {
+    display: block;
     object-fit: contain;
     width: 56px;
-    height: 46.8px;
-    color: var(--brand);
+    height: 46px;
 }
 
 header h1 {

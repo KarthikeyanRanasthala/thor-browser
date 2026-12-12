@@ -448,11 +448,13 @@ TEST_CASE(queued_same_document_entries_are_addressed_by_identity)
     auto enqueue_push = [&](Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor entry) {
         Web::FinalizeSameDocumentNavigationHistoryOperationParameters parameters {
             .navigable_id = traversable.id(),
+            .document_id = {},
             .target_entry = same_document_entry(move(entry)),
             .entry_to_replace = {},
             .previous_entry_persisted_state = {},
             .history_handling = Web::HTML::HistoryHandlingBehavior::Push,
             .user_involvement = Web::HTML::UserNavigationInvolvement::None,
+            .kind = Web::SameDocumentNavigationKind::URLAndHistoryUpdate,
         };
         traversable.enqueue_history_operation(operation_id, move(parameters), {});
     };
@@ -504,7 +506,7 @@ TEST_CASE(entry_among_its_own_nested_histories_is_rejected)
     EXPECT(WebView::CanonicalSessionHistoryEntry::create_from_descriptor(parent_entry).is_error());
 }
 
-TEST_CASE(child_history_mutations_use_the_reported_parent_document_state)
+TEST_CASE(child_history_removal_uses_the_reported_parent_document_state)
 {
     WebView::CanonicalTraversable traversable { {}, initial_history_entry() };
     traversable.set_id({ 9, 1 });
@@ -512,6 +514,9 @@ TEST_CASE(child_history_mutations_use_the_reported_parent_document_state)
 
     WebView::TraversableSessionHistory history { initial_history_entry() };
     auto earlier_parent_entry = entry(0, "https://parent.example/earlier"sv, 10, "main"sv);
+    earlier_parent_entry.document_state.nested_histories.append(nested_history("frame"sv, {
+                                                                                              entry(0, "https://child.example/earlier"sv),
+                                                                                          }));
     auto current_parent_entry = entry(1, "https://parent.example/current"sv, 11, "main"sv);
     current_parent_entry.document_state.nested_histories.append(nested_history("frame"sv, {
                                                                                               entry(1, "https://child.example/current"sv),
@@ -519,26 +524,11 @@ TEST_CASE(child_history_mutations_use_the_reported_parent_document_state)
     auto update_result = history.initialize_for_testing({ move(earlier_parent_entry), move(current_parent_entry) }, { 0, 1 }, 1);
     EXPECT_EQ(update_result, true);
 
-    auto assigned_step = history.append_nested_history(traversable, *history.entry_at(0)->document_state, navigable_id("frame"sv), canonical_entry(entry(0, "https://child.example/earlier"sv, 12, ""sv)));
-    VERIFY(assigned_step.has_value());
-    EXPECT_EQ(*assigned_step, 0);
-    EXPECT_EQ(history.current_step(), 1);
-
+    EXPECT(history.remove_nested_history(traversable, test_document_state_id(10), navigable_id("frame"sv)));
     auto* earlier_entry = history.entry_at(0);
     VERIFY(earlier_entry);
-    expect_nested_history(*earlier_entry, 0, "frame"sv, 1);
-    expect_nested_entry(earlier_entry->document_state->nested_histories[0], 0, 0, "https://child.example/earlier"sv);
-
-    auto* current_entry = history.entry_at(1);
-    VERIFY(current_entry);
-    expect_nested_history(*current_entry, 0, "frame"sv, 1);
-    expect_nested_entry(current_entry->document_state->nested_histories[0], 0, 1, "https://child.example/current"sv);
-
-    EXPECT(history.remove_nested_history(traversable, test_document_state_id(10), navigable_id("frame"sv)));
-    earlier_entry = history.entry_at(0);
-    VERIFY(earlier_entry);
     EXPECT(earlier_entry->document_state->nested_histories.is_empty());
-    current_entry = history.entry_at(1);
+    auto* current_entry = history.entry_at(1);
     VERIFY(current_entry);
     expect_nested_history(*current_entry, 0, "frame"sv, 1);
     expect_nested_entry(current_entry->document_state->nested_histories[0], 0, 1, "https://child.example/current"sv);
@@ -1111,25 +1101,23 @@ TEST_CASE(restore_from_ui_snapshot_preserves_shared_document_state_identity)
     EXPECT_EQ(first_id, second_id);
 }
 
-// The browser reads the local file an entry names for a history step only under the root of the local file content it
-// populated for the entry's document state, so a restored document state keeps that root under its new identity.
-TEST_CASE(restore_from_ui_snapshot_keeps_the_local_file_roots_of_document_states)
+// The browser reads the local file an entry names for a history step only when it populated local file content for the
+// entry's document state, so a restored document state keeps that under its new identity.
+TEST_CASE(restore_from_ui_snapshot_keeps_which_document_states_held_local_file_content)
 {
     WebView::TraversableSessionHistory history { initial_history_entry() };
 
-    WebView::LocalFileRoot root { "/tmp/a.html"sv, WebView::LocalFileRoot::Scope::File };
-    WebView::LocalFileRoot unused_root { "/tmp"sv, WebView::LocalFileRoot::Scope::Directory };
     auto result = history.restore_from_ui_snapshot({
                                                        entry(0, "file:///tmp/a.html"sv, 1, "main"sv),
                                                        entry(1, "https://a.example/"sv, 2, "main"sv),
                                                    },
-        { 0, 1 }, 1, allocate_test_ui_process_document_state_id, { { test_document_state_id(1), root }, { test_document_state_id(7), unused_root } });
+        { 0, 1 }, 1, allocate_test_ui_process_document_state_id, { test_document_state_id(1), test_document_state_id(7) });
 
     EXPECT(!result.is_error());
     auto const& file_document_state = *history.entry_at(0)->document_state;
-    EXPECT(file_document_state.local_file_root == root);
-    EXPECT(!history.entry_at(1)->document_state->local_file_root.has_value());
-    EXPECT(history.local_file_roots_of_document_states() == Vector<WebView::DocumentStateLocalFileRoot> { { file_document_state.id, root } });
+    EXPECT(file_document_state.held_local_file_content);
+    EXPECT(!history.entry_at(1)->document_state->held_local_file_content);
+    EXPECT(history.document_states_holding_local_file_content() == Vector<Web::HTML::CrossProcessId> { file_document_state.id });
 }
 
 TEST_CASE(restore_from_ui_snapshot_rejects_structurally_invalid_snapshots)

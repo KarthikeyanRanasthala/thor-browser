@@ -48,7 +48,7 @@ struct WEBCOMMON_API InterceptionOverrides {
     Optional<Vector<Header>> headers;
     Optional<ByteBuffer> body;
     Optional<ByteString> cookie_header;
-    Optional<Vector<Header>> set_cookie_headers;
+    Optional<Vector<ByteString>> set_cookie_values;
     Optional<u64> status;
     Optional<ByteString> reason;
 };

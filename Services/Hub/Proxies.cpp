@@ -62,6 +62,32 @@ void PictureInPictureWindowInUI::set_video_size(Gfx::IntSize video_size)
         ui->async_pip_set_video_size(m_view_id, video_size);
 }
 
+// The UI shows the popup under the toolbar button of the extension, in the window of the tab that it is part of. The
+// popup takes no input until the UI says that it shows it.
+ExtensionPopupInUI::ExtensionPopupInUI(View& view, u64 owner_view_id, String extension_id)
+    : ExtensionPopup(owner_view_id, move(extension_id))
+    , m_view(view)
+    , m_view_id(view.view_id())
+{
+    attach_to_view();
+    m_view.set_accepts_input(false);
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_extension_popup_open(m_view_id, owner_view_id, this->extension_id(), size());
+}
+
+ExtensionPopupInUI::~ExtensionPopupInUI()
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_extension_popup_close(m_view_id);
+    Application::the().destroy_view(m_view_id);
+}
+
+void ExtensionPopupInUI::did_resize(Gfx::IntSize size)
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_extension_popup_resize(m_view_id, size);
+}
+
 void MediaSessionPlatformBackendInUI::update(Optional<WebView::NowPlayingState> const& state)
 {
     if (auto* ui = ConnectionFromUI::the())
@@ -183,46 +209,65 @@ void GeolocationProviderInUI::did_change_authorization(Core::GeolocationAuthoriz
         on_authorization_change();
 }
 
-static MicrophoneAuthorizerInUI* s_microphone_authorizer = nullptr;
+static CaptureAuthorizerInUI* s_capture_authorizer = nullptr;
 
-MicrophoneAuthorizerInUI::MicrophoneAuthorizerInUI(WebView::MicrophoneAuthorization authorization)
-    : m_authorization(authorization)
+CaptureAuthorizerInUI::CaptureAuthorizerInUI(WebView::CaptureAuthorization microphone, WebView::CaptureAuthorization camera)
+    : m_microphone({ .authorization = microphone })
+    , m_camera({ .authorization = camera })
 {
-    s_microphone_authorizer = this;
+    s_capture_authorizer = this;
 }
 
-MicrophoneAuthorizerInUI::~MicrophoneAuthorizerInUI()
+CaptureAuthorizerInUI::~CaptureAuthorizerInUI()
 {
-    s_microphone_authorizer = nullptr;
+    s_capture_authorizer = nullptr;
 }
 
-MicrophoneAuthorizerInUI* MicrophoneAuthorizerInUI::the()
+CaptureAuthorizerInUI* CaptureAuthorizerInUI::the()
 {
-    return s_microphone_authorizer;
+    return s_capture_authorizer;
 }
 
-void MicrophoneAuthorizerInUI::request_authorization(Function<void(WebView::MicrophoneAuthorization)> on_complete)
+CaptureAuthorizerInUI::Device& CaptureAuthorizerInUI::device(WebView::CaptureDevice device)
+{
+    return const_cast<Device&>(const_cast<CaptureAuthorizerInUI const&>(*this).device(device));
+}
+
+CaptureAuthorizerInUI::Device const& CaptureAuthorizerInUI::device(WebView::CaptureDevice device) const
+{
+    switch (device) {
+    case WebView::CaptureDevice::Microphone:
+        return m_microphone;
+    case WebView::CaptureDevice::Camera:
+        return m_camera;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+void CaptureAuthorizerInUI::request_authorization(WebView::CaptureDevice device, Function<void(WebView::CaptureAuthorization)> on_complete)
 {
     // NB: With no UI to ask, nothing would ever answer, and every later request would wait behind this one.
     auto* ui = ConnectionFromUI::the();
     if (!ui) {
-        on_complete(m_authorization);
+        on_complete(authorization(device));
         return;
     }
 
     // Requests made while the system is asking share its answer.
-    m_pending_requests.append(move(on_complete));
-    if (m_pending_requests.size() > 1)
+    auto& pending_requests = this->device(device).pending_requests;
+    pending_requests.append(move(on_complete));
+    if (pending_requests.size() > 1)
         return;
-    ui->async_microphone_request_authorization();
+    ui->async_capture_request_authorization(device);
 }
 
-void MicrophoneAuthorizerInUI::did_change_authorization(WebView::MicrophoneAuthorization authorization)
+void CaptureAuthorizerInUI::did_change_authorization(WebView::CaptureDevice device, WebView::CaptureAuthorization authorization)
 {
-    m_authorization = authorization;
-    if (authorization == WebView::MicrophoneAuthorization::NotDetermined)
+    auto& changed = this->device(device);
+    changed.authorization = authorization;
+    if (authorization == WebView::CaptureAuthorization::NotDetermined)
         return;
-    auto pending_requests = move(m_pending_requests);
+    auto pending_requests = move(changed.pending_requests);
     for (auto& on_complete : pending_requests)
         on_complete(authorization);
 }
@@ -481,6 +526,20 @@ void SpellCheckerInUI::did_suggest(u64 request_id, Optional<Web::WritingSuggesti
 {
     if (auto on_complete = m_pending_suggestions.take(request_id); on_complete.has_value())
         (*on_complete)(move(suggestion));
+}
+
+void SpellCheckerInUI::find_text_replacement(DocumentTag tag, Utf16String const& text, Function<void(Optional<Web::TextReplacement>)> on_complete)
+{
+    auto request_id = m_next_request_id++;
+    m_pending_text_replacements.set(request_id, move(on_complete));
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_spell_checker_find_text_replacement(request_id, tag, text);
+}
+
+void SpellCheckerInUI::did_find_text_replacement(u64 request_id, Optional<Web::TextReplacement> replacement)
+{
+    if (auto on_complete = m_pending_text_replacements.take(request_id); on_complete.has_value())
+        (*on_complete)(move(replacement));
 }
 
 ExternalURLHandlerInUI::ExternalURLHandlerInUI(u64 handler_id, String application_name, bool is_ladybird)

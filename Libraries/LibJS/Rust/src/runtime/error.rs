@@ -7,7 +7,7 @@
 use core::ops::Deref;
 
 use ak::Utf16String;
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use super::completion::{Throw, ThrowCompletionOr};
 use super::error_types::ErrorType;
@@ -129,7 +129,7 @@ define_cell!(
 
 impl ExternalMemorySize for Error {
     fn external_memory_size(&self) -> usize {
-        self.base.external_memory_size() + self.error_data.external_memory_size()
+        self.error_data.external_memory_size()
     }
 }
 
@@ -157,7 +157,7 @@ impl Error {
                 Some(prototype),
                 MayInterfereWithIndexedPropertyAccess::No,
             ),
-            error_data: ErrorData::new(vm),
+            error_data: ErrorData::new(vm, Some(realm)),
         }
     }
 
@@ -178,7 +178,7 @@ impl Error {
                 Some(prototype),
                 MayInterfereWithIndexedPropertyAccess::No,
             ),
-            error_data: ErrorData::new_in_constructor(vm, new_target),
+            error_data: ErrorData::new_in_constructor(vm, Some(realm), new_target),
         }
     }
 

@@ -53,6 +53,8 @@ if (APPLE AND ENABLE_THORVG_RASTERIZER AND NOT ENABLE_SKIA)
         set(LADYBIRD_APP_NAME "Thor Browser")
         set(LADYBIRD_BUNDLE_ID "sh.karthikeyan.thor-browser")
     endif()
+    set(LADYBIRD_BROWSER_NAME "${LADYBIRD_APP_NAME}")
+    set(LADYBIRD_BUNDLE_IDENTIFIER "${LADYBIRD_BUNDLE_ID}")
 endif()
 
 include(compile_options)

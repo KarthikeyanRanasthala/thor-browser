@@ -41,7 +41,6 @@ void PageBackingStores::track_installed_backing_stores(ReadonlySpan<i32> bitmap_
 
     // NOTE: We keep the outgoing front bitmap as a backup so we have something to paint until we get a new one.
     PageBackingStores::keep_front_as_backup();
-    m_has_usable_front_bitmap = false;
     m_front_bitmap.id = bitmap_ids[0];
     m_front_bitmap.shared_image_buffer = nullptr;
     m_other_bitmaps.clear();
@@ -124,6 +123,12 @@ void PageBackingStores::retire(ReadonlySpan<i32> bitmap_ids)
     m_other_bitmaps.remove_all_matching([&](auto const& bitmap) {
         return bitmap_ids.contains_slow(bitmap.id);
     });
+    // The Compositor retires the front backing store of a page hidden for long, which then has no frame to show until
+    // it presents one from the backing stores installed next.
+    if (bitmap_ids.contains_slow(m_front_bitmap.id)) {
+        m_front_bitmap = {};
+        m_has_usable_front_bitmap = false;
+    }
 }
 
 PageBackingStores::PresentationResult PageBackingStores::present(i32 bitmap_id, Gfx::IntSize size, double device_pixel_ratio)
@@ -157,6 +162,7 @@ void PageBackingStores::keep_front_as_backup()
     m_backup.last_painted_size = m_front_bitmap.last_painted_size;
     m_backup.last_painted_device_pixel_ratio = m_front_bitmap.last_painted_device_pixel_ratio;
     m_has_backup = true;
+    m_has_usable_front_bitmap = false;
 }
 
 void PageBackingStores::clear_backup()

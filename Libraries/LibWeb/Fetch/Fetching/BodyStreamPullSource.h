@@ -8,10 +8,10 @@
 
 #include <AK/DistinctNumeric.h>
 #include <LibCore/EventLoop.h>
+#include <LibFetch/Fetch/Engine/FetchByteChannel.h>
+#include <LibGC/Cell.h>
 #include <LibGC/CellAllocator.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibWeb/Export.h>
-#include <LibWeb/Fetch/Engine/FetchByteChannel.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Forward.h>
 
@@ -43,16 +43,17 @@ private:
 
 // The pull algorithm of a response stream whose bytes arrive through a FetchByteChannel. The channel's error, or its
 // close with no bytes left unread, reaches the stream even when no pull is pending.
-class BodyStreamPullSource final : public JS::Cell {
-    GC_CELL(BodyStreamPullSource, JS::Cell);
+class BodyStreamPullSource final : public GC::Cell {
+    GC_CELL(BodyStreamPullSource, GC::Cell);
     GC_DECLARE_ALLOCATOR(BodyStreamPullSource);
 
 public:
-    BodyStreamPullSource(JS::Realm&, GC::Ptr<Infrastructure::FetchController>, GC::Ref<Streams::ReadableStream>, NonnullRefPtr<Engine::FetchByteChannel>, BodyStreamWakeSink const&, GC::Ptr<GC::Function<void()>> pull_task_discard_steps);
+    BodyStreamPullSource(GC::Ptr<Infrastructure::FetchController>, GC::Ref<Streams::ReadableStream>, NonnullRefPtr<Engine::FetchByteChannel>, BodyStreamWakeSink const&);
     virtual ~BodyStreamPullSource() override;
 
     GC::Ref<WebIDL::Promise> pull();
-    GC::Ref<WebIDL::Promise> cancel(JS::Value reason);
+    // Cancels reading, and returns the fetch controller that the cancelAlgorithm aborts, if any.
+    GC::Ptr<Infrastructure::FetchController> cancel();
 
     enum class WakeResult : u8 {
         Consumed,
@@ -81,12 +82,8 @@ private:
     void run_pull_task();
     void drain_into_stream();
 
-    // The realm the stream is set up in.
-    GC::Ref<JS::Realm> m_realm;
     // Null for a navigation body adopted from another process.
     GC::Ptr<Infrastructure::FetchController> m_fetch_controller;
-    // Run in place of a pull task that is discarded.
-    GC::Ptr<GC::Function<void()>> m_pull_task_discard_steps;
     GC::Ref<Streams::ReadableStream> m_stream;
     NonnullRefPtr<Engine::FetchByteChannel> m_channel;
     BodyStreamWakeToken const m_registry_token { 0 };
@@ -104,7 +101,7 @@ private:
 };
 
 // The view of a body whose bytes arrive through the channel; its stream's pull source is the channel's consumer. The
-// discard steps run in place of a pull task that is discarded.
-WEB_API GC::Ref<Infrastructure::Body> create_body_from_channel(JS::Realm&, GC::Ptr<Infrastructure::FetchController>, NonnullRefPtr<Engine::FetchByteChannel>, GC::Ptr<GC::Function<void()>> pull_task_discard_steps = {});
+// stream is a new ReadableStream, which the body sets up, in the realm that script sees the body in.
+WEB_API GC::Ref<Infrastructure::Body> create_body_from_channel(GC::Ref<Streams::ReadableStream>, GC::Ptr<Infrastructure::FetchController>, NonnullRefPtr<Engine::FetchByteChannel>);
 
 }

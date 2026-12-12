@@ -37,6 +37,8 @@ pub enum StringCharacter {
     CodeUnit,
     /// `String.prototype.charAt`: the string of the code unit.
     String,
+    /// `String.prototype.codePointAt`: the code point that starts at the code unit.
+    CodePoint,
 }
 
 /// How many values `try_build_array_push()` appends inline at most.
@@ -112,7 +114,8 @@ impl<'a> GraphBuilder<'a, '_> {
 
     /// Builds a `Call` whose feedback saw a builtin that compiled code runs
     /// inline: a function of `Math` that computes with numbers,
-    /// `String.prototype.charAt` and `charCodeAt`, or `String.fromCharCode`.
+    /// `String.prototype.charAt`, `charCodeAt` and `codePointAt`, or
+    /// `String.fromCharCode`.
     /// Returns `None`, having built nothing, if it is no such call.
     pub(super) fn try_build_builtin_call(&mut self, instruction: &Instruction) -> Result<Option<Flow>, CompileFailure> {
         let Instruction::Call {
@@ -154,9 +157,18 @@ impl<'a> GraphBuilder<'a, '_> {
         let characters = [
             (layout.builtin_string_prototype_char_code_at, StringCharacter::CodeUnit),
             (layout.builtin_string_prototype_char_at, StringCharacter::String),
+            (
+                layout.builtin_string_prototype_code_point_at,
+                StringCharacter::CodePoint,
+            ),
         ];
         // NB: Only calls with as many arguments as the builtin reads take the inline path. The code calls the
         //     builtin directly for others, which are rare, and the slow path of the inline path would not.
+        if feedback.target_builtin == Some(layout.builtin_math_random) && arguments.is_empty() {
+            return self
+                .build_math_call(Float64Function::Random, dst, callee, arguments, call_feedback)
+                .map(Some);
+        }
         let Some(&first) = arguments.first() else {
             return Ok(None);
         };
@@ -186,7 +198,7 @@ impl<'a> GraphBuilder<'a, '_> {
             && arguments.len() == 1
         {
             return self
-                .build_string_character(character, dst, callee, this_value, first)
+                .build_string_character(character, dst, callee, this_value, first, call_feedback)
                 .map(Some);
         }
         Ok(None)
@@ -262,7 +274,9 @@ impl<'a> GraphBuilder<'a, '_> {
     /// Builds `Math.<function>(arguments...)`, a `Call` of the builtin, for
     /// numbers, like `build_math_function()`: the code
     /// calls the runtime's function of doubles for it, which only computes,
-    /// so nothing after the call forgets what it knew.
+    /// so nothing after the call forgets what it knew. `Math.random()` takes
+    /// no number: the code draws one from the generator of the callee's
+    /// realm, which changes nothing but the state of that generator.
     pub(super) fn build_math_call(
         &mut self,
         function: Float64Function,
@@ -279,6 +293,7 @@ impl<'a> GraphBuilder<'a, '_> {
             Float64Function::Cos => layout.builtin_math_cos,
             Float64Function::Tan => layout.builtin_math_tan,
             Float64Function::Pow => layout.builtin_math_pow,
+            Float64Function::Random => layout.builtin_math_random,
         };
         let target = self
             .call_feedback(call_feedback)
@@ -300,6 +315,10 @@ impl<'a> GraphBuilder<'a, '_> {
         let mut numbers = self.node_list();
         for &value in &values {
             numbers.push(self.float64_of_number(&mut slow_paths, value));
+        }
+        if function == Float64Function::Random {
+            let address = self.cell_address(callee);
+            numbers.push(address);
         }
         let result = self.emit(Op::CallFloat64Function { function }, &numbers, Some(Repr::Float64));
         self.release_node_list(numbers);
@@ -410,7 +429,8 @@ impl<'a> GraphBuilder<'a, '_> {
     }
 
     /// The tagged result of `Math.<op>(integer)` of a `Repr::Int32`
-    /// `integer`: itself for the functions that round, and the absolute
+    /// `integer`: itself for the functions that round, where it may stand
+    /// for the result (see `may_stand_for_result()`), and the absolute
     /// value but for the smallest int32, whose absolute value is no int32
     /// and goes to a slow path of `slow_paths`.
     fn build_int32_math_function(
@@ -420,7 +440,11 @@ impl<'a> GraphBuilder<'a, '_> {
         integer: NodeId,
     ) -> NodeId {
         match op {
-            Float64UnaryOp::Floor | Float64UnaryOp::Ceil | Float64UnaryOp::Round => self.tagged(integer),
+            Float64UnaryOp::Floor | Float64UnaryOp::Ceil | Float64UnaryOp::Round
+                if crate::passes::may_stand_for_result(&self.graph, integer) =>
+            {
+                self.tagged(integer)
+            }
             // NB: Negating the smallest int32 overflows, and exits.
             Float64UnaryOp::Abs if self.may_speculate(ExitKind::Overflow) => {
                 let zero = self.int32_constant(0);
@@ -439,7 +463,11 @@ impl<'a> GraphBuilder<'a, '_> {
                 let result = self.emit(Op::Int32Abs, &[integer], Some(Repr::Int32));
                 self.tagged(result)
             }
-            Float64UnaryOp::Sqrt | Float64UnaryOp::Negate => {
+            Float64UnaryOp::Sqrt
+            | Float64UnaryOp::Negate
+            | Float64UnaryOp::Floor
+            | Float64UnaryOp::Ceil
+            | Float64UnaryOp::Round => {
                 let double = self.int32_to_float64(integer);
                 let result = self.emit(Op::Float64Unary { op }, &[double], Some(Repr::Float64));
                 self.emit(Op::BoxFloat64, &[result], Some(Repr::Tagged))
@@ -447,11 +475,12 @@ impl<'a> GraphBuilder<'a, '_> {
         }
     }
 
-    /// Builds `this_value.charCodeAt(argument)` or `.charAt(argument)`, a
-    /// `Call` of the builtin, for
+    /// Builds `this_value.charCodeAt(argument)`, `.charAt(argument)` or
+    /// `.codePointAt(argument)`, a `Call` of the builtin, for
     /// strings whose characters are readable and int32 indices in bounds,
     /// if `callee` is the builtin of any realm. `charAt` makes the strings
-    /// of ASCII code units, which the VM keeps. The instruction's slow path,
+    /// of ASCII code units, which the VM keeps, and `codePointAt` reads the
+    /// code units of a surrogate pair. The instruction's slow path,
     /// which calls the callee, handles everything else.
     pub(super) fn build_string_character(
         &mut self,
@@ -460,28 +489,100 @@ impl<'a> GraphBuilder<'a, '_> {
         callee: Operand,
         this_value: Operand,
         argument: Operand,
+        call_feedback: u16,
     ) -> Result<Flow, CompileFailure> {
         let layout = &self.runtime.layout;
         let builtin = match character {
             StringCharacter::CodeUnit => layout.builtin_string_prototype_char_code_at,
             StringCharacter::String => layout.builtin_string_prototype_char_at,
+            StringCharacter::CodePoint => layout.builtin_string_prototype_code_point_at,
         };
         let callee = self.read(callee)?;
         let string = self.read(this_value)?;
         let index = self.read(argument)?;
+        // NB: A callee that is the constant the site saw is the builtin.
+        let is_builtin = self
+            .call_feedback(call_feedback)
+            .and_then(|feedback| feedback.monomorphic_builtin(builtin))
+            .is_some_and(|target| self.graph.constant_value(callee) == Some(self.boxed_object(target)));
         let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
-        self.branch_to_slow_path(&mut slow_paths, BranchCondition::Builtin(builtin), &[callee], true);
+        if !is_builtin {
+            self.branch_to_slow_path(&mut slow_paths, BranchCondition::Builtin(builtin), &[callee], true);
+        }
         let index = self.int32_or_slow_path(&mut slow_paths, index);
+        if character == StringCharacter::CodePoint {
+            let result = self.string_code_point(slow_paths, string, index);
+            self.write(dst, result)?;
+            return Ok(Flow::Continue);
+        }
         let code_unit = self.string_code_unit(&mut slow_paths, string, index);
         let result = match character {
             StringCharacter::CodeUnit => self.emit(Op::BoxInt32, &[code_unit], Some(Repr::Tagged)),
             StringCharacter::String => self.ascii_character_string(&mut slow_paths, code_unit),
+            StringCharacter::CodePoint => unreachable!("code points are built above"),
         };
         let result = self
             .join_slow_paths(slow_paths, Some(result))
             .expect("the instruction has a value");
         self.write(dst, result)?;
         Ok(Flow::Continue)
+    }
+
+    /// The code point that starts at `index` of the tagged `string`, boxed, joined with the slow paths of `slow_paths`:
+    /// the code unit there, or the code point of the surrogate pair that starts there. A lead surrogate that no trail
+    /// surrogate follows takes a slow path, like strings whose characters cannot be read and indices out of bounds.
+    fn string_code_point(&mut self, mut slow_paths: SlowPaths<'a>, string: NodeId, index: NodeId) -> NodeId {
+        const SURROGATE_MASK: i32 = 0xFC00;
+        const LEAD_SURROGATE: i32 = 0xD800;
+        const TRAIL_SURROGATE: i32 = 0xDC00;
+        // NB: (lead - 0xD800) * 0x400 + (trail - 0xDC00) + 0x10000, with the constants folded.
+        const PAIR_BIAS: i32 = 0x10000 - (LEAD_SURROGATE << 10) - TRAIL_SURROGATE;
+
+        let string = self.branch_to_slow_path(&mut slow_paths, BranchCondition::String, &[string], true);
+        let address = self.emit(Op::StringAddress, &[string], Some(Repr::Pointer));
+        let readable = self.branch_to_slow_path(&mut slow_paths, BranchCondition::ResolvedString, &[address], true);
+        let length = self.string_length_bounding_indices(&mut slow_paths, address);
+        let index = self.branch_to_slow_path(&mut slow_paths, BranchCondition::IndexInBounds, &[index, length], true);
+        let code_unit = self.emit(Op::LoadStringCodeUnit, &[readable, index], Some(Repr::Int32));
+        let mask = self.int32_constant(SURROGATE_MASK);
+        let lead_surrogate = self.int32_constant(LEAD_SURROGATE);
+        let kind = self.int32_binary(BinaryOp::BitwiseAnd, code_unit, mask);
+        self.branch_to_next_case(
+            &mut slow_paths,
+            BranchCondition::Int32(Comparison::StrictlyInequals),
+            &[kind, lead_surrogate],
+            true,
+        );
+        let result = self.emit(Op::BoxInt32, &[code_unit], Some(Repr::Tagged));
+        self.end_hot_path(&mut slow_paths, &[result]);
+
+        let is_lead_surrogate = self.start_next_case(&mut slow_paths);
+        assert!(is_lead_surrogate, "the branch on lead surrogates has two sides");
+        let one = self.int32_constant(1);
+        let next_index = self.int32_binary(BinaryOp::Add, index, one);
+        let next_index = self.branch_to_slow_path(
+            &mut slow_paths,
+            BranchCondition::IndexInBounds,
+            &[next_index, length],
+            true,
+        );
+        let trail = self.emit(Op::LoadStringCodeUnit, &[readable, next_index], Some(Repr::Int32));
+        let trail_kind = self.int32_binary(BinaryOp::BitwiseAnd, trail, mask);
+        let trail_surrogate = self.int32_constant(TRAIL_SURROGATE);
+        self.branch_to_slow_path(
+            &mut slow_paths,
+            BranchCondition::Int32(Comparison::StrictlyEquals),
+            &[trail_kind, trail_surrogate],
+            true,
+        );
+        let ten = self.int32_constant(10);
+        let high = self.int32_binary(BinaryOp::LeftShift, code_unit, ten);
+        let pair = self.int32_binary(BinaryOp::Add, high, trail);
+        let bias = self.int32_constant(PAIR_BIAS);
+        let code_point = self.int32_binary(BinaryOp::Add, pair, bias);
+        let result = self.emit(Op::BoxInt32, &[code_point], Some(Repr::Tagged));
+        self.end_hot_path(&mut slow_paths, &[result]);
+        self.join_hot_paths(slow_paths).expect("the instruction has a value")
     }
 
     /// The code unit at `index`, a `Repr::Int32`, of the tagged `string`,
@@ -491,9 +592,24 @@ impl<'a> GraphBuilder<'a, '_> {
         let string = self.branch_to_slow_path(slow_paths, BranchCondition::String, &[string], true);
         let address = self.emit(Op::StringAddress, &[string], Some(Repr::Pointer));
         let readable = self.branch_to_slow_path(slow_paths, BranchCondition::ResolvedString, &[address], true);
-        let length = self.emit(Op::StringLength, &[address], Some(Repr::Int32));
+        let length = self.string_length_bounding_indices(slow_paths, address);
         let index = self.branch_to_slow_path(slow_paths, BranchCondition::IndexInBounds, &[index, length], true);
         self.emit(Op::LoadStringCodeUnit, &[readable, index], Some(Repr::Int32))
+    }
+
+    /// The length of the string at `address`, taking a slow path of
+    /// `slow_paths` for a length of 2^31 or more: The bounds check compares
+    /// the index as unsigned, so a negative int32 index passes it only
+    /// against a length that large.
+    fn string_length_bounding_indices(&mut self, slow_paths: &mut SlowPaths<'a>, address: NodeId) -> NodeId {
+        let length = self.emit(Op::StringLength, &[address], Some(Repr::Int32));
+        let zero = self.int32_constant(0);
+        self.branch_to_slow_path(
+            slow_paths,
+            BranchCondition::Int32(Comparison::GreaterThanEquals),
+            &[length, zero],
+            true,
+        )
     }
 
     /// The VM's string of `code_unit`, taking a slow path of `slow_paths`
@@ -717,6 +833,83 @@ impl<'a> GraphBuilder<'a, '_> {
         );
         let result = self.emit(Op::BoxInt32, &[product], Some(Repr::Tagged));
         self.write(dst, result)?;
+        Ok(Some(Flow::Continue))
+    }
+
+    /// Builds `Array.isArray(argument)`, a `Call` of the builtin, as a
+    /// boolean of whether the argument is an array, which branches on it can
+    /// test directly. The code exits for proxies, which the call checks (and
+    /// throws for if they are revoked). Returns `None`, having built nothing,
+    /// if the `Call` is no such call.
+    pub(super) fn try_build_array_is_array(
+        &mut self,
+        instruction: &Instruction,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        let Instruction::Call {
+            call_feedback,
+            dst,
+            callee,
+            arguments,
+            ..
+        } = *instruction
+        else {
+            return Ok(None);
+        };
+        let Some(&argument) = arguments.first() else {
+            return Ok(None);
+        };
+        if self.holds_virtual_arguments(argument) {
+            return Ok(None);
+        }
+        let Some((target, Intrinsic::ArrayIsArray)) = self
+            .call_feedback(call_feedback)
+            .and_then(|feedback| feedback.monomorphic_intrinsic())
+        else {
+            return Ok(None);
+        };
+        // NB: The slow path is the call, whose result is tagged, so the
+        //     boolean below never joins it.
+        if !self.may_speculate(ExitKind::BadCallTarget) || !self.may_speculate(ExitKind::SlowPath) {
+            return Ok(None);
+        }
+        self.check_callee(callee, target)?;
+        let value = self.read(argument)?;
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        self.exit_instead_of_slow_path(&mut slow_paths);
+
+        // 23.1.2.2 Array.isArray ( arg ), https://tc39.es/ecma262/#sec-array.isarray
+        // 1. Return ? IsArray(arg).
+        // 7.2.2 IsArray ( arg ), https://tc39.es/ecma262/#sec-isarray
+        // 1. If arg is not an Object, return false.
+        let (object, not_object) = self.branch_both_ways(BranchCondition::Object, &[value]);
+        self.block = object;
+        let object = self.refine(BranchCondition::Object, true, &[value]);
+        let address = self.cell_address(object);
+
+        // 2. If arg is an Array exotic object, return true.
+        // NB: Only arrays have a magical length.
+        let (array, other) = self.branch_both_ways(BranchCondition::MagicalLength, &[address]);
+        self.block = array;
+        let truth = self.typed_constant(1, Repr::Bool);
+        self.end_hot_path(&mut slow_paths, &[truth]);
+
+        // 3. If arg is a Proxy exotic object, then
+        //    a. Perform ? ValidateNonRevokedProxy(arg).
+        //    b. Let proxyTarget be arg.[[ProxyTarget]].
+        //    c. Return ? IsArray(proxyTarget).
+        // NB: The call does this.
+        self.block = other;
+        self.branch_to_slow_path(&mut slow_paths, BranchCondition::ProxyObject, &[address], false);
+
+        // 4. Return false.
+        let not_proxy = self.block;
+        self.join_blocks(&[not_object, not_proxy]);
+        let falsity = self.typed_constant(0, Repr::Bool);
+        let result = self
+            .join_slow_paths(slow_paths, Some(falsity))
+            .expect("the instruction has a value");
+        let boolean = self.emit(Op::BoxBool, &[result], Some(Repr::Tagged));
+        self.write(dst, boolean)?;
         Ok(Some(Flow::Continue))
     }
 

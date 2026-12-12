@@ -177,6 +177,7 @@ struct DisplayListPlayerThorVG::Impl {
     HashTable<unsigned> reported_skips;
     bool reported_text {};
     bool has_draws {};
+    Gfx::IntRect start_clip;
 
     void open(Gfx::PaintingSurface& surface)
     {
@@ -199,6 +200,7 @@ struct DisplayListPlayerThorVG::Impl {
         }
         state = { tvg::Scene::gen(), surface.paint_matrix(), false };
         auto clip = surface.device_clip();
+        start_clip = clip;
 #ifdef ENABLE_THORVG_GL
         if (gl_target) {
             // GL row zero is the bottom of its viewport and the first row of the shared bitmap.
@@ -477,7 +479,7 @@ void DisplayListPlayerThorVG::Impl::command(DisplayListCommandType type, u8 cons
         if (fill.paint_kind != PathPaintKind::Color)
             break;
         auto* outline = decoded_shape(data(fill.path_data), fill.winding_rule);
-        path(outline, fill.color, m, 0, tvg::StrokeCap::Butt, tvg::StrokeJoin::Miter, 4, blend_method(fill.compositing_and_blending_operator));
+        path(outline, fill.color, m);
         return;
     }
     case DisplayListCommandType::StrokePath: {
@@ -559,10 +561,11 @@ Replay::FfiRasterPainter DisplayListPlayerThorVG::Impl::callbacks()
 {
     return {
         .context = this,
-        .canvas_matrix = [](void* c) {
-            return static_cast<Impl*>(c)->state.matrix; },
+        .start = {
+            .matrix = state.matrix,
+            .clip_bounds = start_clip,
+        },
         .set_matrix = [](void* c, Gfx::FloatMatrix4x4 const* m) { static_cast<Impl*>(c)->state.matrix = *m; },
-        .would_be_fully_clipped_by_painter = [](void* c, Gfx::IntRect) { return static_cast<Impl*>(c)->state.hidden; },
         .push_clip = [](void* c, ReplayClip const* clip) {
             auto& p = *static_cast<Impl*>(c);
             p.group();

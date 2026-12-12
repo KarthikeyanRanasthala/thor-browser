@@ -30,7 +30,6 @@ unsafe extern "C" {
 
 /// https://w3c.github.io/gamepad/#internal-slots
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct NavigatorGamepad {
     // https://w3c.github.io/gamepad/#dfn-hasgamepadgesture
     // A flag indicating that a gamepad user gesture has been observed
@@ -79,7 +78,6 @@ pub(crate) fn fire_a_gamepad_event(vm: &Vm, window: &CppWindow, event_name: &str
         gamepad: Some(gamepad),
     };
     let event = GamepadEvent::create(vm, window.realm(), &Utf16String::from_utf8(event_name), event_init);
-    event.event().set_is_trusted(true);
     window.as_event_target().dispatch_event(event.event());
 }
 
@@ -180,7 +178,6 @@ pub(crate) fn select_an_unused_gamepad_index(vm: &Vm, navigator: &NavigatorGamep
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct GamepadConnection {
     window: CppWindow,
     document: CppDocument,
@@ -242,7 +239,6 @@ pub(crate) fn handle_gamepad_connected(vm: &Vm, window: &CppWindow, description:
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct GamepadUpdate {
     window: CppWindow,
     #[gc(untraced)]

@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ak::{Utf16FlyString, Utf16String};
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 pub use crate::ast::FunctionKind;
 use crate::bytecode::executable::{Executable, TemplateObjectCache};
@@ -22,11 +22,12 @@ use crate::gc::class::{GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::sweep::Sweep;
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeaderTail, Gc};
+use crate::layout::environment::Environment;
 use crate::layout::execution_context::{ScriptOrModule, ScriptOrModuleSlot};
-use crate::layout::function_object::CallEnvironmentTemplate;
+use crate::layout::function_object::{CallEnvironmentTemplate, FUNCTION_ENVIRONMENT_WORDS};
 pub use crate::layout::function_object::{SharedFunctionInstanceData, asm_call_metadata};
 use crate::layout::member::NullableMember;
 use crate::runtime::completion::ThrowCompletionOr;
@@ -201,6 +202,9 @@ pub struct SharedFunctionInstanceDataStorage {
     parameter_names: OnceCell<Box<ParameterNames>>,
     #[gc(untraced)]
     compile_input: CompileInputSlot,
+    #[gc(
+        owned = "the rare data is the shared data's own, which only the mutator changes, and only its destructor frees"
+    )]
     rare_data: OnceCell<Box<SharedFunctionInstanceDataRareData>>,
 
     function_environment_bindings_count: Cell<u32>,
@@ -226,9 +230,14 @@ define_cell!(SharedFunctionInstanceData, Other, traced_on: owner_thread_only);
 //         flushes code, an executable that idled long enough is left to what else holds it, and the cells that outlive
 //         a flush of it are visited instead (see `bytecode::flushing`).
 unsafe impl Trace for SharedFunctionInstanceData {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         match self.executable() {
             Some(executable) if flushing::bytecode_flush_candidate(self, executable) => {
+                // NB: The executable is not visited, so that it dies unless something else holds it. If it survives,
+                //     it stays where it is, as the slot of the shared data is not rewritten.
+                visitor.pin(executable);
+                // SAFETY: The executable is pinned, so it stays where it is until the collection is over.
+                let executable = unsafe { &*executable.as_ptr() };
                 executable.trace_what_outlives_a_flush(visitor);
             }
             _ => self.executable.trace(visitor),
@@ -236,8 +245,8 @@ unsafe impl Trace for SharedFunctionInstanceData {
         self.call_environment_template.trace(visitor);
         match self.script_or_module.get() {
             ScriptOrModule::Empty => {}
-            ScriptOrModule::Script(script) => script.trace(visitor),
-            ScriptOrModule::Module(module) => module.trace(visitor),
+            ScriptOrModule::Script(script) => visitor.visit(script),
+            ScriptOrModule::Module(module) => visitor.visit(module),
         }
         self.storage.trace(visitor);
     }
@@ -248,7 +257,24 @@ define_cell!(CallEnvironmentTemplate, Other);
 // SAFETY: The words of a template refer to the environment's shape, which the shared function instance data keeps
 //         alive, and to no other cell.
 unsafe impl Trace for CallEnvironmentTemplate {
-    fn trace(&self, _visitor: &mut Visitor) {}
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        // NB: The words are an image of the environment, whose shape they hold as a member, which is visited as a slot
+        //     of the template so that a collection that moves the shape rewrites it.
+        const SHAPE_OFFSET: usize = core::mem::offset_of!(Environment, shape);
+        const _: () =
+            assert!(SHAPE_OFFSET + size_of::<NullableMember<EnvironmentShape>>() <= 8 * FUNCTION_ENVIRONMENT_WORDS);
+        // SAFETY: The words hold the shape member of the environment at its offset in the environment, and nothing
+        //         writes them once the template is made.
+        let shape = unsafe {
+            &*self
+                .words
+                .as_ptr()
+                .cast::<u8>()
+                .add(SHAPE_OFFSET)
+                .cast::<NullableMember<EnvironmentShape>>()
+        };
+        visitor.visit_member(shape);
+    }
 }
 
 /// OPTIMIZATION: Precompute the argument indices that alias parameter bindings. Only the last occurrence of each
@@ -304,10 +330,6 @@ fn parameter_names_of(parameter_names: &[Utf16FlyString]) -> Option<Box<Paramete
         mapped_argument_names,
         parameter_binding_names,
     }))
-}
-
-fn source_text_offset_or_length(offset_or_length: usize) -> u32 {
-    u32::try_from(offset_or_length).expect("a source code fits u32 code units")
 }
 
 impl SharedFunctionInstanceData {
@@ -389,36 +411,38 @@ impl SharedFunctionInstanceData {
         }
     }
 
-    /// Creates the shared data of a function the frontend described, which is strict if `strict`.
+    /// Creates the shared data of a function the frontend described, in its enclosing strict or non-strict code.
     pub fn create(
         vm: &Vm,
         description: &SharedFunctionDescription,
-        strict: bool,
+        enclosing_strict: bool,
         source_code: Option<&Rc<SourceCode>>,
     ) -> Gc<SharedFunctionInstanceData> {
-        Self::create_from_owned_description(vm, description.clone(), strict, source_code)
+        Self::create_from_owned_description(vm, description.clone(), enclosing_strict, source_code)
     }
 
     fn create_from_owned_description(
         vm: &Vm,
         description: SharedFunctionDescription,
-        strict: bool,
+        enclosing_strict: bool,
         source_code: Option<&Rc<SourceCode>>,
     ) -> Gc<SharedFunctionInstanceData> {
-        let SharedFunctionDescription {
-            name,
-            function_kind,
-            function_length,
-            formal_parameter_count,
-            is_arrow,
-            has_simple_parameter_list,
-            source_text_offset,
-            source_text_length,
-            uses_this,
-            uses_this_from_environment,
-            payload,
-            ..
-        } = description;
+        use libjs_parser::columns::function_flag;
+
+        let SharedFunctionDescription { name, payload } = description;
+        let index = &payload.script.index;
+        let row = payload.row.0 as usize;
+        let flags = index.flags[row];
+        let function_kind = FunctionKind::from_async_generator(
+            flags & function_flag::ASYNC != 0,
+            flags & function_flag::GENERATOR != 0,
+        );
+        let function_length = i32::try_from(index.length[row]).expect("a function has a sane number of parameters");
+        let formal_parameter_count = index.parameter_count[row];
+        let is_arrow = flags & function_flag::ARROW != 0;
+        let uses_this_from_environment = flags & function_flag::INSIGHT_THIS_FROM_ENVIRONMENT != 0;
+        let source_text_offset = index.start[row];
+        let source_text_length = index.end[row] - source_text_offset;
         let shared = vm.heap().allocate(|defer| {
             Self::new(
                 defer,
@@ -426,9 +450,9 @@ impl SharedFunctionInstanceData {
                 name,
                 function_length,
                 formal_parameter_count,
-                strict,
+                enclosing_strict || flags & function_flag::STRICT != 0,
                 is_arrow,
-                has_simple_parameter_list,
+                flags & function_flag::SIMPLE_PARAMETERS != 0,
                 Vec::new(),
                 Some(payload),
             )
@@ -436,7 +460,7 @@ impl SharedFunctionInstanceData {
         shared.update_can_inline_call();
 
         // Set parsing insights that must be available before lazy compilation.
-        shared.set_uses_this(uses_this);
+        shared.set_uses_this(flags & function_flag::INSIGHT_USES_THIS != 0);
         shared.set_metadata_bit(
             asm_call_metadata::THIS_VALUE_NEEDS_ENVIRONMENT_RESOLUTION,
             uses_this_from_environment,
@@ -449,15 +473,6 @@ impl SharedFunctionInstanceData {
         shared.storage.source_text_offset.set(source_text_offset);
         shared.storage.source_text_length.set(source_text_length);
         shared
-    }
-
-    fn initialize_source_text_range(&self, source_text_offset: usize, source_text_length: usize) {
-        self.storage
-            .source_text_offset
-            .set(source_text_offset_or_length(source_text_offset));
-        self.storage
-            .source_text_length
-            .set(source_text_offset_or_length(source_text_length));
     }
 
     /// vm.heap().allocate<SharedFunctionInstanceData>(vm, kind, name, function_length, formal_parameter_count, strict,
@@ -502,7 +517,7 @@ impl SharedFunctionInstanceData {
         is_strict: bool,
         source_code: Option<&Rc<SourceCode>>,
     ) -> Gc<SharedFunctionInstanceData> {
-        let shared = Self::create(vm, &pending.description, pending.is_strict_in(is_strict), source_code);
+        let shared = Self::create(vm, &pending.description, is_strict, source_code);
         if let Some(field) = &pending.class_field_initializer_name {
             let (name, is_private) = &**field;
             shared.set_class_field_initializer_name_from_utf16(&name.to_utf16(), *is_private);
@@ -520,8 +535,7 @@ impl SharedFunctionInstanceData {
         is_strict: bool,
         source_code: Option<&Rc<SourceCode>>,
     ) -> Gc<SharedFunctionInstanceData> {
-        let strict = pending.is_strict_in(is_strict);
-        let shared = Self::create_from_owned_description(vm, pending.description, strict, source_code);
+        let shared = Self::create_from_owned_description(vm, pending.description, is_strict, source_code);
         if let Some(field) = &pending.class_field_initializer_name {
             let (name, is_private) = &**field;
             shared.set_class_field_initializer_name_from_utf16(&name.to_utf16(), *is_private);
@@ -542,7 +556,11 @@ impl SharedFunctionInstanceData {
         self.update_can_inline_call();
     }
 
-    pub fn set_is_class_constructor(&self) {
+    /// The constructor uses the source text of the entire class, including when its constructor is implicit.
+    pub fn initialize_class_constructor(&self, is_derived: bool, source_text_offset: u32, source_text_length: u32) {
+        self.storage.source_text_offset.set(source_text_offset);
+        self.storage.source_text_length.set(source_text_length);
+        self.set_metadata_bit(asm_call_metadata::IS_DERIVED_CONSTRUCTOR, is_derived);
         self.set_metadata_bit(asm_call_metadata::IS_CLASS_CONSTRUCTOR, true);
         self.update_can_inline_call();
     }
@@ -596,17 +614,6 @@ impl SharedFunctionInstanceData {
         self.storage.source_text_length.set(0);
     }
 
-    pub fn set_source_text_range(
-        &self,
-        source_code: &Rc<SourceCode>,
-        source_text_offset: usize,
-        source_text_length: usize,
-    ) {
-        self.rare_data().source_text_owner.replace(Utf16String::default());
-        self.storage.source_code.set(Some(source_code.clone()));
-        self.initialize_source_text_range(source_text_offset, source_text_length);
-    }
-
     pub fn source_code(&self) -> Option<Rc<SourceCode>> {
         let source_code = self.storage.source_code.take();
         self.storage.source_code.set(source_code.clone());
@@ -630,11 +637,11 @@ impl SharedFunctionInstanceData {
         self.set_function_environment_needed(metadata.function_environment_needed);
         self.storage
             .function_environment_bindings_count
-            .set(u32::try_from(metadata.function_environment_bindings_count).expect("the count fits in u32"));
+            .set(metadata.function_environment_bindings_count);
         if metadata.var_environment_bindings_count != 0 || self.storage.rare_data.get().is_some() {
             self.rare_data()
                 .var_environment_bindings_count
-                .set(u32::try_from(metadata.var_environment_bindings_count).expect("the count fits in u32"));
+                .set(metadata.var_environment_bindings_count);
         }
         self.set_metadata_bit(
             asm_call_metadata::MIGHT_NEED_ARGUMENTS_OBJECT,
@@ -684,13 +691,32 @@ impl SharedFunctionInstanceData {
     /// Drops the function's executable, which no one else holds, and goes back to the lazy state from which the next
     /// call compiles the function again. Keeps what the next executable takes over. Only the sweep callback of a
     /// collection calls this, through its Sweep.
-    pub fn flush_executable(&self, executable: Gc<Executable>, _: &Sweep<'_>) {
+    pub fn flush_executable(&self, executable: Gc<Executable>, sweep: &Sweep<'_>) {
         assert!(self.can_flush_code());
-        let flushed_code = FlushedCode {
+        let flushed_code = Box::new(FlushedCode {
             shared_function_data: executable.shared_function_data_slice().to_vec(),
             template_object_caches: executable.template_object_caches_slice().to_vec(),
-        };
-        self.rare_data().flushed_code.replace(Some(Box::new(flushed_code)));
+        });
+        // NB: The cells were copied out of the dead executable after marking, which traced them for the shared data
+        //     (see Executable::trace_what_outlives_a_flush()), so a collection that moves them rewrites the copies.
+        if sweep.moves_cells() {
+            for shared_data in &flushed_code.shared_function_data {
+                // SAFETY: The box is the shared data's own from now on, which nothing changes until the collection is
+                //         over, and marking traced the cell.
+                unsafe { sweep.record_slot(shared_data) };
+            }
+            for cache in &flushed_code.template_object_caches {
+                // SAFETY: As above.
+                unsafe { sweep.record_slot(cache) };
+            }
+        }
+        // NB: A function with flushed code has no executable to flush until it is compiled again, which takes the
+        //     flushed code. Dropping flushed code here would free slots that marking recorded.
+        let previous = self.rare_data().flushed_code.replace(Some(flushed_code));
+        assert!(
+            previous.is_none(),
+            "a function whose code was flushed has no executable to flush"
+        );
         self.set_executable(None);
         // NB: The retained code only costs memory once no executable shares it, which forget_retained_code() checks.
         if let CompileInput::Unparsed(payload) = self.storage.compile_input.take() {
@@ -774,18 +800,20 @@ impl SharedFunctionInstanceData {
         self.asm_call_metadata.get() as u32
     }
 
-    pub fn mapped_argument_names(&self) -> Rc<[Utf16FlyString]> {
-        self.storage.parameter_names.get().map_or_else(
-            || Vm::of_cell(self).no_parameter_names.clone(),
-            |names| names.mapped_argument_names.clone(),
-        )
+    /// The name each argument index of a mapped arguments object maps to, which is empty where a later parameter has
+    /// the same name.
+    pub fn mapped_argument_names(&self) -> &[Utf16FlyString] {
+        self.storage
+            .parameter_names
+            .get()
+            .map_or(&[], |names| &names.mapped_argument_names)
     }
 
-    pub fn parameter_binding_names(&self) -> Rc<[Utf16FlyString]> {
-        self.storage.parameter_names.get().map_or_else(
-            || Vm::of_cell(self).no_parameter_names.clone(),
-            |names| names.parameter_binding_names.clone(),
-        )
+    pub fn parameter_binding_names(&self) -> &[Utf16FlyString] {
+        self.storage
+            .parameter_names
+            .get()
+            .map_or(&[], |names| &names.parameter_binding_names)
     }
 
     pub fn strict(&self) -> bool {
@@ -818,13 +846,6 @@ impl SharedFunctionInstanceData {
         } else {
             ConstructorKind::Base
         }
-    }
-
-    pub fn set_constructor_kind(&self, constructor_kind: ConstructorKind) {
-        self.set_metadata_bit(
-            asm_call_metadata::IS_DERIVED_CONSTRUCTOR,
-            constructor_kind == ConstructorKind::Derived,
-        );
     }
 
     pub fn uses_this(&self) -> bool {
@@ -942,6 +963,22 @@ impl SharedFunctionInstanceData {
 
     pub(crate) fn var_environment_shape_slot(&self) -> &NullableMember<EnvironmentShape> {
         &self.rare_data().var_environment_shape
+    }
+
+    /// The payload the function compiles from, if it has one.
+    #[cfg(feature = "jit")]
+    pub(crate) fn payload(&self) -> Option<Arc<FunctionPayload>> {
+        match self.storage.compile_input.take() {
+            CompileInput::Unparsed(payload) => {
+                let clone = payload.clone();
+                self.storage.compile_input.set(CompileInput::Unparsed(payload));
+                Some(clone)
+            }
+            input => {
+                self.storage.compile_input.set(input);
+                None
+            }
+        }
     }
 
     /// RustIntegration::compile_function(): the function's executable, from the bytecode compiled ahead of time if

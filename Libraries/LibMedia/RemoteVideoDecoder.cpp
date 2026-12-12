@@ -9,6 +9,8 @@
 #include <AK/HashMap.h>
 #include <AK/Mutex.h>
 #include <AK/NeverDestroyed.h>
+#include <AK/NumericLimits.h>
+#include <AK/ScopeGuard.h>
 #include <AK/ThreadID.h>
 #include <AK/ThreadSafeWeakable.h>
 #include <AK/Vector.h>
@@ -27,7 +29,6 @@ namespace Media {
 
 static constexpr size_t MINIMUM_RING_SIZE = 4 * MiB;
 static constexpr size_t MAXIMUM_RING_SIZE = 256 * MiB;
-static constexpr AK::Duration SERVER_SILENCE_UNTIL_TREATED_AS_LOST = AK::Duration::from_seconds(10);
 
 namespace {
 
@@ -44,6 +45,7 @@ struct EventLoopThread {
 struct RemoteVideoDecoder::State : public AtomicRefCounted<State> {
     struct Output {
         NonnullRefPtr<VideoFrame> frame;
+        String decoder_name;
     };
 
     // A coded frame the server has yet to answer, whose data occupies its range of the ring until then.
@@ -73,6 +75,7 @@ struct RemoteVideoDecoder::State : public AtomicRefCounted<State> {
         server_is_waiting_for_storage = false;
         submissions_in_flight.clear();
         server_decoder_has_any_decode_in_progress = false;
+        created_hosted_decoder_index.clear();
         failure.clear();
         server_decoder_state_changed.broadcast();
         drained = false;
@@ -90,7 +93,15 @@ struct RemoteVideoDecoder::State : public AtomicRefCounted<State> {
 
     Vector<Output> outputs;
     Vector<SubmissionInFlight> submissions_in_flight;
+    // When the server last showed that it is not stuck, by answering or by being given something new to answer.
+    MonotonicTime last_progress_time { MonotonicTime::now_coarse() };
     bool server_decoder_has_any_decode_in_progress { false };
+    // The server's decoder to start from.
+    u32 first_hosted_decoder_index { 0 };
+    DecoderSearch decoder_search { DecoderSearch::FromIndexOnward };
+    // Which of the server's decoders it created, once it has, and that decoder's latest name.
+    Optional<u32> created_hosted_decoder_index;
+    String decoder_name;
     Optional<DecoderError> failure;
     bool drained { false };
 
@@ -108,7 +119,15 @@ struct RemoteVideoDecoder::State : public AtomicRefCounted<State> {
     // Returns whether the server was waiting for storage, so that the storage freed callback must be called.
     [[nodiscard]] bool clear_server_wait_for_storage_while_locked()
     {
-        return exchange(server_is_waiting_for_storage, false);
+        if (!exchange(server_is_waiting_for_storage, false))
+            return false;
+        note_progress_while_locked();
+        return true;
+    }
+
+    void note_progress_while_locked()
+    {
+        last_progress_time = MonotonicTime::now_coarse();
     }
 
     // Returns whether the server was waiting for this release, so that the storage freed callback must be called.
@@ -137,6 +156,8 @@ struct RemoteVideoDecoder::State : public AtomicRefCounted<State> {
 namespace {
 
 NeverDestroyed<RemoteVideoDecoder::TransportRequester> s_transport_requester;
+NeverDestroyed<RemoteVideoDecoder::UnresponsiveServerReporter> s_unresponsive_server_reporter;
+Atomic<i64> s_milliseconds_without_progress_until_server_is_stuck { 10'000 };
 Core::EventLoop* s_transport_requester_event_loop { nullptr };
 AK::ThreadID s_transport_requester_thread_id;
 
@@ -267,16 +288,23 @@ public:
         s_transport_request_condition->broadcast();
     }
 
-    // Shuts the connection down on its own thread, where its death is handled, for a caller that found the server
-    // unresponsive from any other thread.
+    // Reports the server and shuts the connection down on its own thread, where its death is handled, for a caller
+    // that found the server stuck from any other thread. The report is posted before the death is handled, so that it
+    // reaches the reporter's event loop before any request for a replacement.
     static void disconnect_from_unresponsive_server(ThreadSafeWeakRef<VideoDecoderClientConnection> connection)
     {
         connection_thread().event_loop->deferred_invoke([connection = move(connection)] {
             // Shutting down revokes the weak reference, so it happens outside the reference's lock.
             RefPtr<VideoDecoderClientConnection> strong_connection;
             connection.with_target([&](auto& target) { strong_connection = target; });
-            if (strong_connection)
-                strong_connection->shutdown();
+            if (!strong_connection || strong_connection != *s_connection)
+                return;
+            if (*s_unresponsive_server_reporter) {
+                s_transport_requester_event_loop->deferred_invoke([] {
+                    (*s_unresponsive_server_reporter)();
+                });
+            }
+            strong_connection->shutdown();
         });
     }
 
@@ -426,7 +454,7 @@ private:
             if (server_was_waiting_for_storage && state->storage_freed_callback)
                 state->storage_freed_callback();
         };
-        auto frame_or_error = create_received_video_frame(metadata, move(pixels), 0, move(release_to_server));
+        auto frame_or_error = create_received_video_frame(metadata, move(pixels), {}, 0, move(release_to_server));
         if (frame_or_error.is_error()) {
             disconnect_misbehaving_server("unusable frame"sv, frame_or_error.release_error());
             return;
@@ -438,7 +466,8 @@ private:
             if (generation != state.generation)
                 return {};
             auto storage_was_freed = state.clear_server_wait_for_storage_while_locked();
-            state.outputs.append({ frame.release_nonnull() });
+            state.note_progress_while_locked();
+            state.outputs.append({ frame.release_nonnull(), state.decoder_name });
             return { .has_something_to_take = true, .storage_was_freed = storage_was_freed };
         });
     }
@@ -457,6 +486,7 @@ private:
         with_decoder(decoder_id, [&](RemoteVideoDecoder::State& state) -> CallerWakeup {
             if (!state.submissions_in_flight.is_empty())
                 state.submissions_in_flight.remove(0);
+            state.note_progress_while_locked();
             return {};
         });
     }
@@ -469,12 +499,41 @@ private:
         });
     }
 
+    virtual void decoder_created(u64 decoder_id, u32 hosted_decoder_index, String name) override
+    {
+        auto index_is_valid = true;
+        with_decoder(decoder_id, [&](RemoteVideoDecoder::State& state) -> CallerWakeup {
+            auto index_was_asked_for = hosted_decoder_index >= state.first_hosted_decoder_index;
+            if (state.decoder_search == DecoderSearch::OnlyAtIndex)
+                index_was_asked_for = hosted_decoder_index == state.first_hosted_decoder_index;
+            if (!index_was_asked_for || hosted_decoder_index >= MAXIMUM_DECODER_COUNT_IN_SET) {
+                index_is_valid = false;
+                return {};
+            }
+            state.note_progress_while_locked();
+            state.created_hosted_decoder_index = hosted_decoder_index;
+            state.decoder_name = move(name);
+            return {};
+        });
+        if (!index_is_valid)
+            disconnect_misbehaving_server("decoder creation"sv, Error::from_string_literal("Created a decoder outside the range it was asked for"));
+    }
+
+    virtual void decoder_renamed(u64 decoder_id, String name) override
+    {
+        with_decoder(decoder_id, [&](RemoteVideoDecoder::State& state) -> CallerWakeup {
+            state.decoder_name = move(name);
+            return {};
+        });
+    }
+
     virtual void decoder_failed(u64 decoder_id, u32 generation, DecoderError error) override
     {
         with_decoder(decoder_id, [&](RemoteVideoDecoder::State& state) -> CallerWakeup {
             if (generation != state.generation)
                 return {};
             auto storage_was_freed = state.clear_server_wait_for_storage_while_locked();
+            state.note_progress_while_locked();
             if (!state.failure.has_value())
                 state.failure = move(error);
             return { .has_something_to_take = true, .storage_was_freed = storage_was_freed };
@@ -487,6 +546,7 @@ private:
             if (generation != state.generation)
                 return {};
             auto storage_was_freed = state.clear_server_wait_for_storage_while_locked();
+            state.note_progress_while_locked();
             state.drained = true;
             return { .has_something_to_take = true, .storage_was_freed = storage_was_freed };
         });
@@ -502,9 +562,15 @@ NeverDestroyed<Optional<ThreadSafeWeakRef<VideoDecoderClientConnection>>> VideoD
 
 }
 
-void RemoteVideoDecoder::set_transport_requester(TransportRequester requester)
+void RemoteVideoDecoder::set_time_without_progress_until_server_is_stuck(AK::Duration duration)
+{
+    s_milliseconds_without_progress_until_server_is_stuck.store(duration.to_milliseconds(), AK::MemoryOrder::memory_order_relaxed);
+}
+
+void RemoteVideoDecoder::set_server_broker(TransportRequester requester, UnresponsiveServerReporter reporter)
 {
     *s_transport_requester = move(requester);
+    *s_unresponsive_server_reporter = move(reporter);
     s_transport_requester_event_loop = &Core::EventLoop::current();
     s_transport_requester_thread_id = AK::ThreadID::current();
 }
@@ -531,18 +597,21 @@ Optional<DecoderCapabilities> RemoteVideoDecoder::capabilities(ParsedCodec const
     return *capabilities;
 }
 
-DecoderErrorOr<NonnullOwnPtr<RemoteVideoDecoder>> RemoteVideoDecoder::try_create(CodecID codec_id, ReadonlyBytes codec_initialization_data)
+DecoderErrorOr<VideoDecoderInSet> RemoteVideoDecoder::try_create(ParsedCodec const& codec, ReadonlyBytes codec_initialization_data, u32 first_hosted_decoder_index, DecoderSearch decoder_search)
 {
     auto codec_configuration = DECODER_TRY_ALLOC(ByteBuffer::copy(codec_initialization_data));
     auto state = DECODER_TRY_ALLOC(try_make_ref_counted<State>());
-    auto decoder = DECODER_TRY_ALLOC(adopt_nonnull_own_or_enomem(new (nothrow) RemoteVideoDecoder(codec_id, move(codec_configuration), move(state))));
+    auto decoder = DECODER_TRY_ALLOC(adopt_nonnull_own_or_enomem(new (nothrow) RemoteVideoDecoder(codec, move(codec_configuration), first_hosted_decoder_index, decoder_search, move(state))));
     TRY(decoder->start_server_decoder());
-    return decoder;
+    auto hosted_decoder_index = decoder->m_hosted_decoder_index;
+    return VideoDecoderInSet { move(decoder), hosted_decoder_index };
 }
 
-RemoteVideoDecoder::RemoteVideoDecoder(CodecID codec_id, ByteBuffer codec_configuration, NonnullRefPtr<State> state)
-    : m_codec_id(codec_id)
+RemoteVideoDecoder::RemoteVideoDecoder(ParsedCodec codec, ByteBuffer codec_configuration, u32 first_hosted_decoder_index, DecoderSearch decoder_search, NonnullRefPtr<State> state)
+    : m_codec(move(codec))
     , m_codec_configuration(move(codec_configuration))
+    , m_hosted_decoder_index(first_hosted_decoder_index)
+    , m_decoder_search(decoder_search)
     , m_state(move(state))
 {
 }
@@ -568,10 +637,18 @@ RemoteVideoDecoder::~RemoteVideoDecoder()
 
 DecoderErrorOr<void> RemoteVideoDecoder::start_server_decoder()
 {
+    // A server lost before it answered is replaced like one lost later, for as long as new servers are launched.
+    while (true) {
+        TRY(request_server_decoder());
+        if (TRY(wait_for_server_decoder_creation()))
+            return {};
+    }
+}
+
+DecoderErrorOr<void> RemoteVideoDecoder::request_server_decoder()
+{
     if (!*s_transport_requester)
         return DecoderError::with_description(DecoderErrorCategory::NotImplemented, "This process cannot reach a video decoder server"sv);
-    if (m_server_loss_count > MAXIMUM_SERVER_LOSSES)
-        return DecoderError::with_description(DecoderErrorCategory::NotImplemented, "The video decoder server was lost too many times"sv);
 
     auto connection_or_error = VideoDecoderClientConnection::acquire();
     if (connection_or_error.is_error())
@@ -587,6 +664,9 @@ DecoderErrorOr<void> RemoteVideoDecoder::start_server_decoder()
         m_state->connection_was_lost = false;
         m_state->connection = connection;
         m_state->decoder_id = decoder_id;
+        m_state->first_hosted_decoder_index = m_hosted_decoder_index;
+        m_state->decoder_search = m_decoder_search;
+        m_state->note_progress_while_locked();
         generation = m_state->generation;
     }
     m_ring = {};
@@ -595,7 +675,7 @@ DecoderErrorOr<void> RemoteVideoDecoder::start_server_decoder()
     auto connection_is_open = false;
     connection.with_target([&](auto& connection) {
         connection.register_decoder(decoder_id, m_state);
-        connection.async_create_decoder(decoder_id, generation, m_codec_id, m_codec_configuration);
+        connection.async_create_decoder(decoder_id, generation, m_codec, m_hosted_decoder_index, m_decoder_search, m_codec_configuration);
         connection_is_open = true;
     });
     if (!connection_is_open) {
@@ -604,6 +684,40 @@ DecoderErrorOr<void> RemoteVideoDecoder::start_server_decoder()
         outputs_of_the_unopened_connection = m_state->forget_server_while_locked();
     }
     return {};
+}
+
+DecoderErrorOr<bool> RemoteVideoDecoder::wait_for_server_decoder_creation()
+{
+    auto time_without_progress_until_stuck = AK::Duration::from_milliseconds(s_milliseconds_without_progress_until_server_is_stuck.load(AK::MemoryOrder::memory_order_relaxed));
+    auto server_was_found_stuck = false;
+
+    MutexLocker locker { m_state->mutex };
+    m_state->caller_is_waiting_for_output = true;
+    ScopeGuard stop_waiting = [&] { m_state->caller_is_waiting_for_output = false; };
+    while (true) {
+        if (m_state->connection_was_lost)
+            return false;
+        if (m_state->created_hosted_decoder_index.has_value()) {
+            m_hosted_decoder_index = *m_state->created_hosted_decoder_index;
+            m_name = m_state->decoder_name;
+            return true;
+        }
+        if (m_state->failure.has_value())
+            return m_state->failure.release_value();
+        // Once the server is found stuck, its connection's death ends the wait.
+        if (server_was_found_stuck) {
+            m_state->server_decoder_state_changed.wait();
+            continue;
+        }
+        auto time_until_stuck = m_state->last_progress_time + time_without_progress_until_stuck - MonotonicTime::now_coarse();
+        if (time_until_stuck > AK::Duration::zero()) {
+            (void)m_state->server_decoder_state_changed.wait_for(time_until_stuck);
+            continue;
+        }
+        dbgln("The video decoder server has made no progress for {} ms while creating a decoder, disconnecting.", time_without_progress_until_stuck.to_milliseconds());
+        server_was_found_stuck = true;
+        VideoDecoderClientConnection::disconnect_from_unresponsive_server(m_state->connection);
+    }
 }
 
 void RemoteVideoDecoder::set_storage_freed_callback(Function<void()> callback)
@@ -627,7 +741,6 @@ bool RemoteVideoDecoder::has_any_decode_in_progress() const
 DecoderError RemoteVideoDecoder::report_server_loss()
 {
     m_server_loss_was_reported = true;
-    m_server_loss_count++;
     return DecoderError::with_description(DecoderErrorCategory::NeedsResubmission, "The video decoder server was lost"sv);
 }
 
@@ -702,6 +815,7 @@ DecoderErrorOr<void> RemoteVideoDecoder::receive_coded_data(CodedFrame const& co
 
     MutexLocker locker { m_state->mutex };
     m_state->submissions_in_flight.append({ m_ring_serial, ring_offset, coded_frame.data().size(), m_state->generation });
+    m_state->note_progress_while_locked();
     m_state->connection.with_target([&](auto& connection) {
         connection.async_submit_coded_frame(m_state->decoder_id, m_state->generation, ring_offset, coded_frame.data().size(), coded_frame.presentation_timestamp(), coded_frame.decode_timestamp(), coded_frame.duration(), coded_frame.flags(), coded_frame.maximum_scene_luminance(), move(new_codec_configuration), intent, m_output_target);
     });
@@ -713,6 +827,7 @@ void RemoteVideoDecoder::signal_end_of_stream()
     m_reached_end_of_stream = true;
     MutexLocker locker { m_state->mutex };
     m_state->drained = false;
+    m_state->note_progress_while_locked();
     m_state->connection.with_target([&](auto& connection) {
         connection.async_signal_end_of_stream(m_state->decoder_id, m_state->generation);
     });
@@ -722,6 +837,9 @@ DecoderErrorOr<NonnullRefPtr<VideoFrame>> RemoteVideoDecoder::take_next_output(C
 {
     // The server hears of the target with the next submission, which follows the flush that any new target comes after.
     m_output_target = target;
+
+    auto time_without_progress_until_stuck = AK::Duration::from_milliseconds(s_milliseconds_without_progress_until_server_is_stuck.load(AK::MemoryOrder::memory_order_relaxed));
+    auto server_was_found_stuck = false;
 
     Optional<State::Output> output;
     {
@@ -738,6 +856,7 @@ DecoderErrorOr<NonnullRefPtr<VideoFrame>> RemoteVideoDecoder::take_next_output(C
 
             if (!m_state->outputs.is_empty()) {
                 output = m_state->outputs.take_first();
+                m_name = output->decoder_name;
                 break;
             }
             if (m_state->failure.has_value())
@@ -752,12 +871,20 @@ DecoderErrorOr<NonnullRefPtr<VideoFrame>> RemoteVideoDecoder::take_next_output(C
             if (m_state->server_is_waiting_for_storage)
                 return DecoderError::with_description(DecoderErrorCategory::TryAgain, "Every slot of the video decoder server is held"sv);
             m_state->caller_is_waiting_for_output = true;
-            auto server_answered = m_state->server_decoder_state_changed.wait_for(SERVER_SILENCE_UNTIL_TREATED_AS_LOST);
-            m_state->caller_is_waiting_for_output = false;
-            if (!server_answered) {
-                dbgln("The video decoder server has answered nothing for {} seconds, disconnecting.", SERVER_SILENCE_UNTIL_TREATED_AS_LOST.to_seconds());
-                VideoDecoderClientConnection::disconnect_from_unresponsive_server(m_state->connection);
+            ScopeGuard stop_waiting = [&] { m_state->caller_is_waiting_for_output = false; };
+            // Once the server is found stuck, its connection's death ends the wait.
+            if (server_was_found_stuck) {
+                m_state->server_decoder_state_changed.wait();
+                continue;
             }
+            auto time_until_stuck = m_state->last_progress_time + time_without_progress_until_stuck - MonotonicTime::now_coarse();
+            if (time_until_stuck > AK::Duration::zero()) {
+                (void)m_state->server_decoder_state_changed.wait_for(time_until_stuck);
+                continue;
+            }
+            dbgln("The video decoder server has made no progress for {} ms, disconnecting.", time_without_progress_until_stuck.to_milliseconds());
+            server_was_found_stuck = true;
+            VideoDecoderClientConnection::disconnect_from_unresponsive_server(m_state->connection);
         }
     }
 
@@ -766,7 +893,7 @@ DecoderErrorOr<NonnullRefPtr<VideoFrame>> RemoteVideoDecoder::take_next_output(C
     color_metadata.adopt_specified_values(frame->color_metadata());
     return DECODER_TRY_ALLOC(try_make_ref_counted<VideoFrame>(
         frame->timestamp(), frame->duration(), frame->size(),
-        frame->bit_depth(), frame->subsampling(), move(color_metadata), frame->storage()));
+        frame->bit_depth(), frame->subsampling(), move(color_metadata), frame->storage(), frame->alpha_type()));
 }
 
 void RemoteVideoDecoder::flush()
@@ -781,6 +908,7 @@ void RemoteVideoDecoder::flush()
     m_state->failure.clear();
     m_state->drained = false;
     m_state->server_is_waiting_for_storage = false;
+    m_state->note_progress_while_locked();
     m_state->connection.with_target([&](auto& connection) {
         connection.async_flush(m_state->decoder_id, m_state->generation);
     });

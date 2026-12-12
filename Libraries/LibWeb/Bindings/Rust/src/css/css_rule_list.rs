@@ -16,9 +16,10 @@ use libweb_rust::NativeRuleList;
 
 use super::css_rule::AnyCSSRule;
 use super::exports::rule_from_abi;
+use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate};
+use crate::bindings::world::BrandedCallContext;
 
 unsafe extern "C" {
     fn web_css_style_sheet_import_rule(sheet: *mut c_void, identity: u64) -> *mut c_void;
@@ -32,7 +33,7 @@ struct RuleObjects(HashMap<u64, AnyCSSRule>);
 
 // SAFETY: Forwards to every object.
 unsafe impl Trace for RuleObjects {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         for object in self.0.values() {
             object.trace(visitor);
         }
@@ -40,7 +41,6 @@ unsafe impl Trace for RuleObjects {
 }
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct CSSRuleList {
     #[gc(untraced)]
     rules: Rc<NativeRuleList>,
@@ -108,7 +108,7 @@ impl CSSRuleList {
             AnyCSSRule::create(vm, self.rules.cssom_rule_at(index), self.document.borrow().as_ref())
         } else {
             // SAFETY: LibWeb returns the live cell of the CSSImportRule of the rule.
-            unsafe { rule_from_abi(import) }
+            unsafe { rule_from_abi(InterfaceCell::from_raw(import)) }
         };
         self.objects.borrow_mut(vm).0.insert(identity, object);
         let owner = *self.owner_rule.borrow();
@@ -187,7 +187,7 @@ impl CSSRuleList {
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssrulelist-item
-    pub(crate) fn item(&self, cx: &mut CallContext, index: u32) -> WebIdlResult<Option<AnyCSSRule>> {
+    pub(crate) fn item(&self, cx: &BrandedCallContext<'_>, index: u32) -> WebIdlResult<Option<AnyCSSRule>> {
         let vm = cx.vm();
         let index = index as usize;
         if index >= self.native_length() {
@@ -197,7 +197,7 @@ impl CSSRuleList {
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssrulelist-length
-    pub(crate) fn length(&self, _: &mut CallContext) -> WebIdlResult<u32> {
+    pub(crate) fn length(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         Ok(u32::try_from(self.native_length()).expect("a list has fewer than 2^32 rules"))
     }
 }

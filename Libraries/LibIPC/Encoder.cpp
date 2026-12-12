@@ -19,6 +19,7 @@
 #include <AK/Utf16View.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibIPC/Attachment.h>
+#include <LibIPC/BufferCopiedOnReceipt.h>
 #include <LibIPC/Encoder.h>
 #include <LibIPC/File.h>
 #include <LibURL/Origin.h>
@@ -123,6 +124,12 @@ ErrorOr<void> encode(Encoder& encoder, UnixDateTime const& value)
 }
 
 template<>
+ErrorOr<void> encode(Encoder& encoder, MonotonicTime const& value)
+{
+    return encoder.encode(value.nanoseconds());
+}
+
+template<>
 ErrorOr<void> encode(Encoder& encoder, IPv4Address const& ipv4)
 {
     return encoder.encode(ipv4.to_u32());
@@ -190,10 +197,16 @@ ErrorOr<void> encode(Encoder& encoder, URL::OpaqueHost const& opaque_host)
 template<>
 ErrorOr<void> encode(Encoder& encoder, File const& file)
 {
+#if defined(AK_OS_WINDOWS)
+    auto attachment = file.take_attachment();
+    VERIFY(attachment.is_valid());
+    TRY(encoder.append_attachment(move(attachment)));
+#else
     int fd = file.take_fd();
     VERIFY(fd >= 0);
 
     TRY(encoder.append_attachment(Attachment::from_fd(fd)));
+#endif
     return {};
 }
 
@@ -210,10 +223,16 @@ ErrorOr<void> encode(Encoder& encoder, Core::AnonymousBuffer const& buffer)
 
     if (buffer.is_valid()) {
         TRY(encoder.encode(static_cast<u64>(buffer.size())));
-        TRY(encoder.encode(TRY(IPC::File::clone_fd(buffer.fd()))));
+        TRY(encoder.encode(IPC::File::adopt_handle(TRY(buffer.handle().duplicate()))));
     }
 
     return {};
+}
+
+template<>
+ErrorOr<void> encode(Encoder& encoder, BufferCopiedOnReceipt const& buffer)
+{
+    return encoder.encode(buffer.buffer());
 }
 
 }

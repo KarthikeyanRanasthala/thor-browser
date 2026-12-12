@@ -4,29 +4,24 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Array.h>
-#include <AK/Format.h>
 #include <AK/ScopeGuard.h>
-#include <AK/StringBuilder.h>
-#include <AK/Vector.h>
 #include <LibGfx/FontCascadeList.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineBridge.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/DOM/ShadowRoot.h>
-#include <LibWeb/HTML/AttributeNames.h>
+#include <LibWeb/DOM/NodeIdentity.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLEmbedElement.h>
+#include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLObjectElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
+#include <LibWeb/HTML/TagNames.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
-#include <LibWeb/Layout/TreeBuilder.h>
-#include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/Painting/DocumentPaintState.h>
+#include <LibWeb/Painting/PaintFacts.h>
 
 namespace Web::DOM {
 
@@ -35,7 +30,6 @@ Layout::RustFFI::FfiLayoutUpdateHostCallbacks Document::layout_update_host_callb
 {
     return {
         .context = this,
-        .connected_element_count = [](void* context, Layout::BegunRead const* read) -> u32 { return CSS::StyleEngineFFI::style_engine_connected_element_count(static_cast<Document*>(context)->style_computer().style_engine().host(), read); },
         .update_style = [](void* context, Layout::BegunRead const*) { static_cast<Document*>(context)->update_style(); },
         .process_pending_list_item_renumbers = [](void* context, Layout::BegunRead const*) { static_cast<Document*>(context)->process_pending_list_item_renumbers(); },
         .process_pending_top_layer_layout_changes = [](void* context, Layout::BegunRead const* read) { static_cast<Document*>(context)->process_pending_top_layer_layout_changes(*read); },
@@ -54,10 +48,11 @@ Layout::RustFFI::FfiLayoutUpdateHostCallbacks Document::layout_update_host_callb
                 .suppresses_viewport_scrolling = document_is_active && navigable->container_suppresses_viewport_scrolling(),
                 .viewport_inline_size_raw = viewport_rect.width().raw_value(),
                 .viewport_block_size_raw = viewport_rect.height().raw_value(),
+                // NB: The popup of an extension is as big as its content, which its layout measures.
+                .measures_max_content_inline_size = document_is_active && navigable->is_top_level_traversable() && document.page().is_extension_popup(),
                 .document_style_node = document.style_node_id().value(),
                 .has_stale_list_item_counters = !document.m_list_owners_with_stale_item_counters.is_empty(),
             }; },
-        .container_query_evaluation_is_pending = [](void* context, Layout::BegunRead const* read) -> bool { return static_cast<Document*>(context)->has_size_containers_needing_evaluation_after_layout(*read); },
         .needs_style_update_after_layout = [](void* context, Layout::BegunRead const* read) -> bool { return static_cast<Document*>(context)->needs_style_update_after_layout(*read); },
         .prepare_layout_tree_build = [](void* context, Layout::BegunRead const* read, bool may_create_viewport) -> u64 {
             auto& document = *static_cast<Document*>(context);
@@ -71,20 +66,11 @@ Layout::RustFFI::FfiLayoutUpdateHostCallbacks Document::layout_update_host_callb
             if (auto navigable = document.navigable())
                 Layout::RustFFI::render_state_set_viewport_scroll_offset(document.layout_node_arena().host(), navigable->viewport_scroll_offset());
             return document_style_record.value(); },
-        // The build records the root it placed in the arena itself, so what is left for the document is to retire the
-        // tree that was replaced and give the new one a paint state.
-        .finish_layout_tree_build = [](void* context, Layout::BegunRead const* read, Compositing::RustFFI::NodeSlotId replaced_root, Compositing::RustFFI::NodeSlotId viewport) {
+        .finish_layout_tree_build = [](void* context, bool replaced_tree) {
             auto& document = *static_cast<Document*>(context);
             document.m_needs_throttled_animation_style_update_check = true;
-            auto& arena = document.layout_node_arena();
-            VERIFY(is<Layout::Viewport>(arena.node_if_live(*read, viewport)));
-            if (replaced_root.index == viewport.index)
-                return;
-            if (auto* replaced_layout_root = arena.node_if_live(*read, replaced_root)) {
-                replaced_layout_root->prepare_subtree_for_detach_from_layout_tree();
-                arena.free_subtree(*read, replaced_root);
-            }
-            document.m_paint_state = make<Painting::DocumentPaintState>(arena); },
+            if (replaced_tree)
+                document.m_has_paint_state = true; },
         .reconcile_stale_list_item_counters_after_tree_build = [](void* context, Layout::RustFFI::FfiNodeIdentity const* rebuilt_roots, size_t count) -> bool { return static_cast<Document*>(context)->reconcile_stale_list_item_counters_after_tree_build({ rebuilt_roots, count }); },
         .after_layout_commit = [](void* context, Layout::BegunRead const* read, bool layout_tree_changed) { static_cast<Document*>(context)->after_layout_commit(*read, layout_tree_changed ? LayoutTreeChanged::Yes : LayoutTreeChanged::No); },
         .evaluate_pending_container_queries = [](void* context, Layout::BegunRead const* read) { static_cast<Document*>(context)->style_computer().style_engine().evaluate_size_containers_needing_evaluation_after_layout(*read); },
@@ -96,19 +82,31 @@ Layout::RustFFI::FfiLayoutUpdateHostCallbacks Document::layout_update_host_callb
                 .needs_animated_style_update = document.m_needs_animated_style_update,
                 .has_pending_style_update = document.style_computer().style_engine().has_pending_transaction(*read),
                 .has_flown_style_update = document.has_flown_style_update(),
-                .size_containers_await_evaluation = document.has_size_containers_needing_evaluation_after_layout(*read),
                 .list_items_await_renumbering = !document.m_list_owners_pending_item_renumber.is_empty(),
                 .top_layer_membership_changes_pending = !document.m_elements_with_pending_top_layer_membership_change.is_empty(),
                 .document_needs_layout_tree_update = document.needs_layout_tree_update(),
             }; },
-        .attach_style_resources = [](void* context, Layout::BegunRead const* read, Compositing::RustFFI::NodeSlotId slot, bool owns_content_replacement_image, Layout::RustFFI::FfiStyleImageFacts images) {
+        .owes_image_resources = [](void* context, Layout::BegunRead const* read, Compositing::RustFFI::NodeSlotId slot, u32 generator) -> bool {
             auto& document = *static_cast<Document*>(context);
-            if (Layout::attach_owed_style_resources(*read, document, slot, owns_content_replacement_image, images))
-                document.m_owed_image_provider_arrived_with_image = true; },
-        .attach_generated_image = [](void* context, Layout::BegunRead const* read, Compositing::RustFFI::NodeSlotId slot, u32 element_style_node, Layout::RustFFI::FfiPseudoElement pseudo_element, Layout::RustFFI::FfiGeneratedImage image, Layout::RustFFI::FfiStyleImageFacts images) {
+            if (generator)
+                return document.style_computer().element_for_style_node(CSS::StyleNodeID { generator }) != nullptr;
+            auto* layout_node = static_cast<Layout::Node*>(Layout::RustFFI::render_state_node_shell_if_live(document.layout_node_arena().host(), read, slot));
+            VERIFY(layout_node);
+            return layout_node->is_anonymous() || layout_node->dom_node(); },
+        .attach_generated_image = [](void* context, Compositing::RustFFI::NodeSlotId slot, void const* image) {
             auto& document = *static_cast<Document*>(context);
-            if (Layout::attach_owed_generated_image(*read, document, slot, element_style_node, pseudo_element, image, images))
+            if (Layout::RustFFI::layout_attach_generated_image(document.layout_node_arena().host(), slot, &document, &document.css_image_resources(), image, document.page().client().device_pixels_per_css_pixel()))
                 document.m_owed_image_provider_arrived_with_image = true; },
+        .attach_style_resources = [](void* context, Layout::BegunRead const* read, Compositing::RustFFI::NodeSlotId slot, Layout::RustFFI::FfiStyleImageFacts images) {
+            auto& document = *static_cast<Document*>(context);
+            auto& layout_node = as<Layout::NodeWithStyle>(*static_cast<Layout::Node*>(Layout::RustFFI::render_state_node_shell_if_live(document.layout_node_arena().host(), read, slot)));
+            layout_node.attach_style_resources(CSS::StyleRecordID { images.style_record }, images.holds_image_values ? Painting::StyleHoldsImageValues::Yes : Painting::StyleHoldsImageValues::No); },
+        .image_with_usemap = [](void* context, Layout::BegunRead const*, u32 style_node) -> DOM::Node const* {
+            auto& document = *static_cast<Document*>(context);
+            auto* image_element = as_if<HTML::HTMLImageElement>(DOM::NodeIdentity::of_style_node(CSS::StyleNodeID { style_node }).resolve(document).ptr());
+            if (!image_element || !image_element->has_attribute(HTML::AttributeNames::usemap))
+                return nullptr;
+            return image_element; },
     };
 }
 
@@ -187,8 +185,12 @@ bool Document::let_layout_fly(Layout::RustFFI::FfiFlightBlocker blocker)
         return false;
     Layout::ForcedReadScope read { *this };
     update_highlight_states_if_needed(read);
+    Layout::RustFFI::render_state_relayout_position_options_after_scroll(m_layout_node_arena->host());
     auto inputs = first_layout_round_inputs();
-    return Layout::RustFFI::render_state_let_first_layout_round_fly(m_layout_node_arena->host(), read, &inputs, blocker);
+    if (!Layout::RustFFI::render_state_let_first_layout_round_fly(m_layout_node_arena->host(), read, &inputs, blocker))
+        return false;
+    m_svg_paint_resource_changes_when_layout_flew = m_svg_paint_resource_changes;
+    return true;
 }
 
 bool Document::take_flown_layout_in()
@@ -203,6 +205,7 @@ bool Document::take_flown_layout_in()
     bool laid_out = Layout::RustFFI::render_state_take_flown_layout_in(host, read);
     style_computer().end_style_record_view_epoch();
     Layout::RustFFI::document_host_end_update_layout(host);
+    hand_svg_root_natural_size_to_container(read);
     page().client().flush_pending_dom_mutations();
     // As after a layout update's pass, a face the round reached is requested now. A box the round built that was handed
     // an image already there, or a face that was requested, lays out again, as the layout update does: the round did not
@@ -268,6 +271,7 @@ void Document::update_style_and_layout_once(Layout::BegunRead const& read, Updat
         style_computer().end_style_record_view_epoch();
     };
 
+    Layout::RustFFI::render_state_relayout_position_options_after_scroll(arena.host());
     Layout::RustFFI::FfiLayoutUpdateInputs inputs {
         .reason_is_inspect_devtools_layout_data = reason == UpdateLayoutReason::InspectDevToolsLayoutData,
         .is_template_contents_document = m_created_for_appropriate_template_contents,
@@ -281,16 +285,34 @@ void Document::update_style_and_layout_once(Layout::BegunRead const& read, Updat
     if (Gfx::request_wanted_pending_faces())
         m_requested_wanted_font_faces = true;
 
-    // An <object> showing this document is sized from its <svg> document element, whose natural size only this
-    // document's layout works out. Hand it over as it changes.
+    hand_svg_root_natural_size_to_container(read);
+}
+
+// An <embed> or <object> showing this document is sized from its <svg> document element, whose natural size only this
+// document's layout works out. Hand it over as it changes, through the UI process to a container hosted in another
+// process.
+void Document::hand_svg_root_natural_size_to_container(Layout::BegunRead const& read)
+{
+    auto navigable = this->navigable();
+    if (!navigable || !m_layout_node_arena)
+        return;
+    auto& arena = *m_layout_node_arena;
     auto container = navigable->container();
-    if (container && (is<HTML::HTMLObjectElement>(*container) || is<HTML::HTMLEmbedElement>(*container))) {
+    auto is_embed_or_object = [](Optional<Utf16FlyString> const& local_name) {
+        return local_name == HTML::TagNames::embed || local_name == HTML::TagNames::object;
+    };
+    bool is_shown_by_embed_or_object = container
+        ? is<HTML::HTMLObjectElement>(*container) || is<HTML::HTMLEmbedElement>(*container)
+        : navigable->is_local_root() && navigable->parent() && is_embed_or_object(navigable->container_state().local_name);
+    if (is_shown_by_embed_or_object) {
         Layout::RustFFI::FfiNaturalSize natural_size {};
         if (Layout::RustFFI::render_state_take_changed_document_svg_root_natural_size(arena.host(), &read, &natural_size)) {
             CSS::SizeWithAspectRatio size { natural_size.width, natural_size.height, {} };
             if (natural_size.has_aspect_ratio)
                 size.aspect_ratio = CSSPixelFraction(natural_size.aspect_ratio_numerator, natural_size.aspect_ratio_denominator);
-            if (auto* embed = as_if<HTML::HTMLEmbedElement>(*container))
+            if (!container)
+                navigable->set_natural_size_of_active_document_for_remote_container(size);
+            else if (auto* embed = as_if<HTML::HTMLEmbedElement>(*container))
                 embed->set_natural_size_of_content_document(size);
             else
                 as<HTML::HTMLObjectElement>(*container).set_natural_size_of_content_document(size);

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -65,7 +65,7 @@ fn number_to_string_value(vm: &Vm, number_value: Value) -> Value {
 
 impl NumberPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<NumberPrototype> {
-        realm.create_object(vm, |_| NumberPrototype {
+        realm.create_prototype_object(vm, |_| NumberPrototype {
             base: NumberObject::new(vm, realm, Self::CLASS, 0.0, realm.object_prototype()),
         })
     }

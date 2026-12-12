@@ -13,13 +13,12 @@ use libjs_rust::api::{
 };
 
 use crate::bindings::interface::{Ref, create_dictionary_object, implementation_if_wrapper, wrap};
-use crate::bindings::promise::{WebIdlPromise, resolve_promise};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::{StoredValue, with_call_context};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::crypto::crypto_algorithms::{Bytes, EncapsulatedBitsData, EncapsulatedKeyData};
 use crate::crypto::crypto_key::CryptoKey;
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct RsaOtherPrimesInfo {
     pub(crate) d: Option<Utf16String>,
     pub(crate) r: Option<Utf16String>,
@@ -27,7 +26,6 @@ pub(crate) struct RsaOtherPrimesInfo {
 }
 
 #[derive(Clone, Default, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct JsonWebKey {
     pub(crate) alg: Option<Utf16String>,
     pub(crate) crv: Option<Utf16String>,
@@ -58,12 +56,12 @@ pub(crate) struct CryptoKeyPair {
 
 pub(crate) struct EncapsulatedKey {
     pub(crate) shared_key: Option<Ref<CryptoKey>>,
-    pub(crate) ciphertext: Option<Gc<ArrayBuffer>>,
+    pub(crate) ciphertext: Option<StoredValue>,
 }
 
 pub(crate) struct EncapsulatedBits {
-    pub(crate) shared_key: Option<Gc<ArrayBuffer>>,
-    pub(crate) ciphertext: Option<Gc<ArrayBuffer>>,
+    pub(crate) shared_key: Option<StoredValue>,
+    pub(crate) ciphertext: Option<StoredValue>,
 }
 
 // https://w3c.github.io/webcrypto/#concept-parse-a-jwk
@@ -100,16 +98,12 @@ pub(crate) fn bindings_unavailable<T>(_: impl Sized) -> T {
     unreachable!("Crypto dictionary conversions require the generated bindings")
 }
 
-pub(crate) fn resolve_crypto_key_promise(vm: &Vm, realm: Gc<Realm>, promise: WebIdlPromise, key: Ref<CryptoKey>) {
-    resolve_promise(vm, promise, Value::from_object(wrap(&CallContext::new(vm, realm), key)));
-}
-
 pub(crate) fn encapsulated_bits(
     vm: &Vm,
     realm: Gc<Realm>,
     encapsulated_bits: &EncapsulatedBitsData,
 ) -> ThrowCompletionOr<Value> {
-    let object = create_dictionary_object(&CallContext::new(vm, realm));
+    let object = with_call_context(vm, realm, create_dictionary_object);
 
     object.create_data_property(
         vm,
@@ -134,26 +128,27 @@ pub(crate) fn encapsulated_key(
     realm: Gc<Realm>,
     encapsulated_key: &EncapsulatedKeyData,
 ) -> ThrowCompletionOr<Value> {
-    let cx = CallContext::new(vm, realm);
-    let object = create_dictionary_object(&cx);
+    with_call_context(vm, realm, |cx| {
+        let object = create_dictionary_object(cx);
 
-    object.create_data_property(
-        vm,
-        &PropertyKey::from_utf8("sharedKey"),
-        Value::from_object(wrap(&cx, encapsulated_key.shared_key)),
-        None,
-        None,
-    )?;
+        object.create_data_property(
+            vm,
+            &PropertyKey::from_utf8("sharedKey"),
+            Value::from_object(wrap(cx, encapsulated_key.shared_key)),
+            None,
+            None,
+        )?;
 
-    object.create_data_property(
-        vm,
-        &PropertyKey::from_utf8("ciphertext"),
-        array_buffer(vm, realm, &encapsulated_key.ciphertext),
-        None,
-        None,
-    )?;
+        object.create_data_property(
+            vm,
+            &PropertyKey::from_utf8("ciphertext"),
+            array_buffer(vm, realm, &encapsulated_key.ciphertext),
+            None,
+            None,
+        )?;
 
-    Ok(Value::from_object(object))
+        Ok(Value::from_object(object))
+    })
 }
 
 pub(crate) fn crypto_key_pair(
@@ -162,19 +157,20 @@ pub(crate) fn crypto_key_pair(
     public_key: Ref<CryptoKey>,
     private_key: Ref<CryptoKey>,
 ) -> ThrowCompletionOr<Value> {
-    let cx = CallContext::new(vm, realm);
-    let object = create_dictionary_object(&cx);
-    object.create_data_property_or_throw(
-        vm,
-        &PropertyKey::from_utf8("publicKey"),
-        Value::from_object(wrap(&cx, public_key)),
-    )?;
-    object.create_data_property_or_throw(
-        vm,
-        &PropertyKey::from_utf8("privateKey"),
-        Value::from_object(wrap(&cx, private_key)),
-    )?;
-    Ok(Value::from_object(object))
+    with_call_context(vm, realm, |cx| {
+        let object = create_dictionary_object(cx);
+        object.create_data_property_or_throw(
+            vm,
+            &PropertyKey::from_utf8("publicKey"),
+            Value::from_object(wrap(cx, public_key)),
+        )?;
+        object.create_data_property_or_throw(
+            vm,
+            &PropertyKey::from_utf8("privateKey"),
+            Value::from_object(wrap(cx, private_key)),
+        )?;
+        Ok(Value::from_object(object))
+    })
 }
 
 pub(crate) fn array_buffer(vm: &Vm, realm: Gc<Realm>, bytes: &Bytes) -> Value {

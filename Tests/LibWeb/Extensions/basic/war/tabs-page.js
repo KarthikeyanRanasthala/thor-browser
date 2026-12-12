@@ -1,0 +1,120 @@
+// Opens, loads, reloads and closes tabs, with the URLs that the page that embeds this one gives, and reports what it
+// sees of them.
+addEventListener("message", async event => {
+    const { id, first, second, hidden } = event.data;
+    const lines = [];
+    const report = line => lines.push(line);
+    const describe = async promise => {
+        try {
+            return await promise;
+        } catch (error) {
+            return `error: ${error.message}`;
+        }
+    };
+
+    // NB: Other copies of this page may open tabs at the same time, so each copy looks only at the tabs it opened.
+    const ownTabs = new Set();
+    const events = [];
+    const waiters = [];
+    const record = (name, tabId, details) => {
+        events.push({ name, tabId, details });
+        for (const waiter of [...waiters]) {
+            if (waiter.predicate(name, tabId, details)) {
+                waiters.splice(waiters.indexOf(waiter), 1);
+                waiter.resolve(details);
+            }
+        }
+    };
+    // Waits for an event that the predicate matches, which may have come already unless only a later one counts.
+    const waitFor = (predicate, { onlyLater = false } = {}) =>
+        new Promise(resolve => {
+            const event = onlyLater ? undefined : events.find(each => predicate(each.name, each.tabId, each.details));
+            if (event) resolve(event.details);
+            else waiters.push({ predicate, resolve });
+        });
+    const complete = (tabId, url) =>
+        waitFor(
+            (name, eventTabId, details) =>
+                name === "onUpdated" &&
+                eventTabId === tabId &&
+                details.tab.status === "complete" &&
+                details.tab.url === url
+        );
+
+    browser.tabs.onCreated.addListener(tab => record("onCreated", tab.id, { tab }));
+    browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => record("onUpdated", tabId, { changeInfo, tab }));
+    browser.tabs.onRemoved.addListener((tabId, removeInfo) => record("onRemoved", tabId, { removeInfo }));
+    browser.webRequest.onBeforeRequest.addListener(details => record("onBeforeRequest", details.tabId, details), {
+        urls: ["*://a.webrequest.localhost/*"],
+    });
+
+    const current = await browser.tabs.getCurrent();
+    report(`getCurrent: tab ${typeof current.id}, url ${"url" in current ? "seen" : "hidden"}`);
+    const activeTabs = await browser.tabs.query({ active: true, currentWindow: true });
+    report(`active in the current window: ${current.active}, ${activeTabs.some(each => each.id === current.id)}`);
+
+    const tab = await browser.tabs.create({ url: first, active: false });
+    ownTabs.add(tab.id);
+    report(`create: ${typeof tab.id}, ${typeof tab.index}, ${typeof tab.windowId}`);
+    const loaded = await complete(tab.id, first);
+    report(`loaded: ${loaded.tab.title.replace(id, "ID")}`);
+    await waitFor((name, tabId) => name === "onCreated" && tabId === tab.id);
+    report("onCreated: seen");
+    const request = await waitFor((name, tabId, details) => name === "onBeforeRequest" && details.url === first);
+    report(`request: ${request.type}, tab ${request.tabId === tab.id ? "of the tab" : request.tabId}`);
+    const fetched = `${second}?fetched`;
+    await fetch(fetched, { mode: "no-cors" });
+    const fetchRequest = await waitFor((name, tabId, details) => name === "onBeforeRequest" && details.url === fetched);
+    report(
+        `fetch: ${fetchRequest.type}, tab ${fetchRequest.tabId === current.id ? "of this page" : fetchRequest.tabId}`
+    );
+
+    const got = await browser.tabs.get(tab.id);
+    report(`get: ${got.url === first}, ${got.title.replace(id, "ID")}, ${got.status}`);
+    const byUrl = await browser.tabs.query({ url: "*://a.webrequest.localhost/*" });
+    const byTitle = await browser.tabs.query({ title: `${id} *` });
+    report(
+        `query: by URL ${byUrl.filter(each => each.id === tab.id).length}, by title ${byTitle.map(each => each.id === tab.id)}`
+    );
+
+    const updated = await browser.tabs.update(tab.id, { url: second });
+    report(`update: ${updated.id === tab.id}`);
+    report(`updated: ${(await complete(tab.id, second)).tab.title.replace(id, "ID")}`);
+
+    const reloaded = waitFor(
+        (name, tabId, details) => name === "onUpdated" && tabId === tab.id && details.changeInfo.status === "complete",
+        { onlyLater: true }
+    );
+    await browser.tabs.reload(tab.id);
+    await reloaded;
+    report("reload: complete");
+
+    // NB: The extension has no host permission for the URL of this tab.
+    const hiddenTab = await browser.tabs.create({ url: hidden, active: false });
+    ownTabs.add(hiddenTab.id);
+    await waitFor(
+        (name, tabId, details) =>
+            name === "onUpdated" && tabId === hiddenTab.id && details.changeInfo.status === "complete"
+    );
+    const hiddenDetails = await browser.tabs.get(hiddenTab.id);
+    report(`hidden: url ${"url" in hiddenDetails}, title ${"title" in hiddenDetails}, status ${hiddenDetails.status}`);
+    const hiddenUpdates = events.filter(each => each.name === "onUpdated" && each.tabId === hiddenTab.id);
+    report(
+        `hidden updates: ${hiddenUpdates.some(each => "url" in each.details.changeInfo || "title" in each.details.changeInfo)}`
+    );
+    report(`hidden query: ${(await browser.tabs.query({ title: `${id} *` })).some(each => each.id === hiddenTab.id)}`);
+
+    const removed = Promise.all(
+        [...ownTabs].map(tabId => waitFor((name, eventTabId) => name === "onRemoved" && eventTabId === tabId))
+    );
+    await browser.tabs.remove([...ownTabs]);
+    report(`removed: ${(await removed).map(details => details.removeInfo.isWindowClosing)}`);
+    report(`get removed: ${(await describe(browser.tabs.get(tab.id))).replace(tab.id, "N")}`);
+
+    report(`remove none: ${await describe(browser.tabs.remove([]))}`);
+    report(`get not a tab: ${await describe(browser.tabs.get(-5))}`);
+    report(`create javascript: ${await describe(browser.tabs.create({ url: "javascript:void 0" }))}`);
+    report(`query bad status: ${await describe(browser.tabs.query({ status: "done" }))}`);
+    report(`TAB_ID_NONE: ${browser.tabs.TAB_ID_NONE}`);
+    parent.postMessage(lines, "*");
+});

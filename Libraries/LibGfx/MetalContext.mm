@@ -6,6 +6,7 @@
 
 #include <AK/Function.h>
 #include <AK/OwnPtr.h>
+#include <LibCore/EventLoop.h>
 #include <LibGfx/MetalContext.h>
 
 #import <Metal/Metal.h>
@@ -49,6 +50,8 @@ static MTLPixelFormat metal_pixel_format(MetalTextureFormat format)
         return MTLPixelFormatR16Unorm;
     case MetalTextureFormat::RG16:
         return MTLPixelFormatRG16Unorm;
+    case MetalTextureFormat::RGBA16Float:
+        return MTLPixelFormatRGBA16Float;
     }
     VERIFY_NOT_REACHED();
 }
@@ -93,11 +96,16 @@ public:
     {
         // The queue schedules its command buffers in the order they were committed.
         @autoreleasepool {
+            // Metal runs the handler on a thread of its own, so it only hands the callback back to this thread: Running
+            // or destroying it there would race this thread on whatever the callback holds.
             auto* callback_to_invoke = new Function<void()>(move(callback));
+            auto event_loop = Core::EventLoop::current_weak();
             id<MTLCommandBuffer> command_buffer = [m_queue commandBuffer];
             [command_buffer addScheduledHandler:^(id<MTLCommandBuffer>) {
-                (*callback_to_invoke)();
-                delete callback_to_invoke;
+                event_loop->deferred_invoke([callback_to_invoke] {
+                    (*callback_to_invoke)();
+                    delete callback_to_invoke;
+                });
             }];
             [command_buffer commit];
         }

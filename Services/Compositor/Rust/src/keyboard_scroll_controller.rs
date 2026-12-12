@@ -13,6 +13,7 @@ use libgfx_rust::FloatPoint;
 
 pub struct KeyboardScrollController {
     state: KeyboardScrollState,
+    visual_context_tree_structural_epoch_of_state: u64,
     held_keys: Vec<KeyCode>,
 }
 
@@ -21,22 +22,9 @@ pub struct KeyStep {
     pub keyboard_scroll_target: AsyncScrollNodeStableID,
     pub delta: FloatPoint,
     pub scrolls_to_extent: bool,
+    // Whether the step is a page, whose distance comes from the scrollport of the box it scrolls.
+    pub is_page_step: bool,
     pub snap_selection_intent: SnapSelectionStrategyType,
-}
-
-impl Default for KeyStep {
-    fn default() -> Self {
-        Self {
-            keyboard_scroll_target: AsyncScrollNodeStableID {
-                node_id: Default::default(),
-                kind: libcompositing_rust::scrolling::AsyncScrollNodeKind::Element,
-                pseudo_element_type: 0,
-            },
-            delta: Default::default(),
-            scrolls_to_extent: false,
-            snap_selection_intent: SnapSelectionStrategyType::EndPositionAndDirection,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,14 +39,29 @@ impl Default for KeyboardScrollController {
         Self {
             state: KeyboardScrollState {
                 generation: 0,
-                visual_context_tree_structural_epoch: 0,
                 target: None,
                 page_scroll_distance: 0.0,
                 arrow_scroll_distance: 0.0,
             },
+            visual_context_tree_structural_epoch_of_state: 0,
             held_keys: Vec::new(),
         }
     }
+}
+
+// The step of a page key: most of the scrollport's height, keeping a little of what was in view.
+pub fn page_step_for_scrollport_height(height: f32, async_scroll_tree: &AsyncScrollTree) -> f32 {
+    let device_height_of = |css_pixels: i64| {
+        async_scroll_tree
+            .device_offset_from_css_pixels(CssPixelPoint {
+                x: CssPixels::default(),
+                y: CssPixels::from_integer(css_pixels),
+            })
+            .y
+    };
+    (height * 0.875)
+        .max(height - device_height_of(40))
+        .max(device_height_of(1))
 }
 
 impl KeyboardScrollController {
@@ -71,11 +74,12 @@ impl KeyboardScrollController {
     }
 
     // Returns whether the state is not older than the one already adopted.
-    pub fn adopt_state(&mut self, state: KeyboardScrollState) -> bool {
+    pub fn adopt_state(&mut self, state: KeyboardScrollState, visual_context_tree_structural_epoch: u64) -> bool {
         if state.generation < self.state.generation {
             return false;
         }
         self.state = state;
+        self.visual_context_tree_structural_epoch_of_state = visual_context_tree_structural_epoch;
         true
     }
 
@@ -86,7 +90,7 @@ impl KeyboardScrollController {
         self.state.target.is_some()
     }
     pub fn state_matches_visual_context_tree_epoch(&self, visual_context_tree_structural_epoch: u64) -> bool {
-        self.state.visual_context_tree_structural_epoch == visual_context_tree_structural_epoch
+        self.visual_context_tree_structural_epoch_of_state == visual_context_tree_structural_epoch
     }
 
     pub fn step_for_key(&self, event: &KeyEvent, async_scroll_tree: &AsyncScrollTree) -> Option<KeyStep> {
@@ -144,6 +148,7 @@ impl KeyboardScrollController {
             keyboard_scroll_target: self.state.target.unwrap(),
             delta,
             scrolls_to_extent,
+            is_page_step: !scrolls_to_extent && !is_arrow,
             snap_selection_intent,
         })
     }
@@ -175,9 +180,5 @@ impl KeyboardScrollController {
         }
         self.held_keys.clear();
         true
-    }
-
-    pub fn has_held_keys(&self) -> bool {
-        !self.held_keys.is_empty()
     }
 }

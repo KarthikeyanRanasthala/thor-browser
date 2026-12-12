@@ -55,7 +55,9 @@ pub(crate) mod selector_analysis;
 pub(crate) use container_queries::ContainerUnitBases;
 mod custom_property_cascade;
 mod custom_property_environments;
+pub mod dom_inputs;
 mod dom_reads;
+mod dom_tree_relations;
 pub(crate) mod drag_selection;
 pub(crate) mod effect_descriptions;
 mod element_declarations;
@@ -71,6 +73,7 @@ pub(crate) use crate::fast_hash;
 mod engine_handle;
 mod flush;
 mod font_resolution;
+pub(crate) use font_resolution::resolve_font_taking_reference;
 pub(crate) mod hover_lane;
 pub mod identities;
 pub mod index;
@@ -91,9 +94,10 @@ mod publication;
 mod random_bases;
 pub mod reaction_application;
 mod resource_contexts;
+pub(crate) mod rule_cache;
 pub(crate) mod rule_writes;
 mod style_invalidation;
-pub(crate) use style_invalidation::SampleBounds;
+pub(crate) use style_invalidation::{SampleBounds, style_value_is_none};
 pub(crate) mod pipeline;
 mod transition_baselines;
 pub(crate) use atoms::{AtomLease, AtomLeases, ProcessAtoms, process_atoms};
@@ -325,6 +329,9 @@ pub struct RetainedState {
     /// The elements a style() container query asked as containers with a value counting their place among their
     /// siblings. A fork shares them, as too many only walk more. An element's identity used again stays here too.
     containers_counted_by_style_queries: Arc<Mutex<HashSet<StyleNodeID>>>,
+    /// The elements a style() container query asked as containers with a value reading their attributes. A fork
+    /// shares them, as too many only restyle more. An element's identity used again stays here too.
+    containers_whose_attributes_style_queries_read: Arc<Mutex<HashSet<StyleNodeID>>>,
     /// What the engine keeps of the document it owns, which a fork goes on keeping.
     live_style: Option<Box<pipeline::Live>>,
     /// Whether this is the state the host writes, on which alone the engine starts.
@@ -451,6 +458,11 @@ impl RetainedState {
     /// The groups of default values every computation starting from nothing starts from.
     pub(crate) fn default_groups(&self) -> &crate::css::computed_values::DefaultGroups {
         &self.process_style.default_groups
+    }
+
+    /// Whether a style scope of the document holds a `@starting-style` rule, as of the last style update.
+    pub(crate) fn has_starting_style_rules(&self) -> bool {
+        self.document_style_computation_inputs.has_starting_style_rules
     }
 }
 

@@ -16,10 +16,10 @@ use super::css_math_value::*;
 use super::css_numeric_array::CSSNumericArray;
 use super::css_numeric_value::{AnyCSSNumericValue, CSSNumberish};
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct CSSMathSum {
     math_value: CSSMathValue,
     values: Ref<CSSNumericArray>,
@@ -57,7 +57,7 @@ impl CSSMathSum {
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-cssmathsum-cssmathsum
-    pub(crate) fn construct(cx: &mut CallContext, args: MarkedVec<'_, CSSNumberish>) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>, args: MarkedVec<'_, CSSNumberish>) -> WebIdlResult<Ref<Self>> {
         // The CSSMathSum(...args) constructor must, when called, perform the following steps:
 
         // 1. Replace each item of args with the result of rectifying a numberish value for the item.
@@ -85,7 +85,7 @@ impl CSSMathSum {
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-cssmathsum-values
-    pub(crate) fn values(&self, _: &mut CallContext) -> WebIdlResult<Ref<CSSNumericArray>> {
+    pub(crate) fn values(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CSSNumericArray>> {
         Ok(self.values)
     }
 

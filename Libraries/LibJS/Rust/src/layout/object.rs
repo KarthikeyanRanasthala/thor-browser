@@ -27,11 +27,7 @@ pub mod object_flag {
     pub const IS_GLOBAL_OBJECT: u16 = 1 << 11;
     pub const HAS_UNIMPLEMENTED_PROPERTIES: u16 = 1 << 12;
     pub const IS_HTMLDDA: u16 = 1 << 13;
-    /// The named or indexed storage is a malloc allocation (rather than inline or a ValueStorage cell), which the
-    /// object frees. The flags let a dead object's destructor tell without reading the storage, since a ValueStorage
-    /// cell may be swept before its object.
-    pub const HAS_MALLOC_NAMED_STORAGE: u16 = 1 << 14;
-    pub const HAS_MALLOC_INDEXED_STORAGE: u16 = 1 << 15;
+    pub const IS_GLOBAL_OBJECT_ACCESSOR: u16 = 1 << 14;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +46,7 @@ pub mod array_flags {
 }
 
 /// Packed and holey indexed storage keeps its capacity in a header right in front of the first element.
-pub const INDEXED_ELEMENTS_HEADER_SIZE: usize = 8;
+pub const INDEXED_ELEMENTS_HEADER_SIZE: usize = size_of::<u32>();
 
 /// An object starts with the shape and the array-like size in the first word of its cell header, which LibGC leaves
 /// to the cell, followed by the rest of the header.

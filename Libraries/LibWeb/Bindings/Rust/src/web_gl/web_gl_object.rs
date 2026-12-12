@@ -11,14 +11,14 @@ use core::cell::{Cell, RefCell};
 use libjs_rust::api::{Gc, Realm, Trace};
 
 use super::state::{ContextRef, ContextState};
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::Wrappable;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 pub(crate) struct InvalidOperation;
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct WebGLObject {
     context: ContextRef,
     #[gc(untraced)]
@@ -49,11 +49,11 @@ impl WebGLObject {
         }
     }
 
-    pub(crate) fn label(&self, _: &mut CallContext) -> WebIdlResult<UsvString> {
+    pub(crate) fn label(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
         Ok(self.label.borrow().clone())
     }
 
-    pub(crate) fn set_label(&self, _: &mut CallContext, value: UsvString) -> WebIdlResult<()> {
+    pub(crate) fn set_label(&self, _: &BrandedCallContext<'_>, value: UsvString) -> WebIdlResult<()> {
         self.label.replace(value);
         Ok(())
     }
@@ -64,6 +64,13 @@ impl WebGLObject {
         } else {
             Err(InvalidOperation)
         }
+    }
+
+    /// Whether this object belongs to `context`, and was deleted there rather than lost with an earlier context.
+    pub(crate) fn was_deleted_in(&self, context: &ContextState) -> bool {
+        self.validate_context(context).is_ok()
+            && self.invalidated.get()
+            && self.context_generation == context.context_generation()
     }
 
     pub(crate) fn invalidated_for_context(&self, context: &ContextState) -> bool {
@@ -107,7 +114,6 @@ macro_rules! modules_of_interfaces_that_only_inherit_from_web_gl_object {
             use $crate::web_gl::web_gl_object::WebGLObject;
 
             #[derive(Trace)]
-            #[gc(crate = libjs_rust)]
             pub(crate) struct $interface {
                 object: WebGLObject,
             }

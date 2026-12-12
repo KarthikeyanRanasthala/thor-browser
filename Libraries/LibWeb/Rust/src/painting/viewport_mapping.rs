@@ -13,12 +13,13 @@ use crate::painting::hit_test::to_css_point;
 use crate::painting::paint_read::PaintRead;
 use crate::painting::style_queries;
 use crate::painting::visual_context::{
-    ClipBehavior, ContextRef, IncludeVisualViewportTransform, SpatialNodeIndex, VISUAL_VIEWPORT_NODE_INDEX,
-    VisualContextTree, WorldTransforms,
+    ClipBehavior, ContextRef, IncludeVisualViewportTransform, SpatialNodeIndex, SpatialNodeTransforms,
+    VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree, WorldTransforms,
 };
 use crate::painting::visual_context::{basic_shapes, node_values};
 use crate::render_state::DocumentHost;
-use libcompositing_rust::scrolling::{AccumulatedVisualContextTree, ScrollStateSnapshot};
+use libcompositing_rust::scrolling::ScrollStateSnapshot;
+use libcompositing_rust::visual_context::world_transforms::MINIMUM_PROJECTION_W;
 use libgfx_rust::{FloatMatrix4x4, FloatPoint, FloatRect};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -55,7 +56,22 @@ pub(crate) struct ViewportMapping<'a> {
     transforms: Option<Transforms<'a>>,
 }
 
+// The matrix that maps the z=0 plane of a space as `matrix` does, and leaves z as it is.
+fn z0_plane_of(matrix: FloatMatrix4x4) -> FloatMatrix4x4 {
+    let mut elements = matrix.elements;
+    for row in &mut elements {
+        row[2] = 0.0;
+    }
+    elements[2] = [0.0, 0.0, 1.0, 0.0];
+    FloatMatrix4x4 { elements }
+}
+
 impl<'a> ViewportMapping<'a> {
+    /// Whether the mapping leaves every rect as it is, as it does where there are no visual contexts to map through.
+    pub(crate) fn is_identity(&self) -> bool {
+        self.transforms.is_none()
+    }
+
     pub(crate) fn new(
         tree: &'a VisualContextTree,
         world_transforms: &'a WorldTransforms,
@@ -113,6 +129,66 @@ impl<'a> ViewportMapping<'a> {
         self.rect_in_space_to_viewport(context.spatial, rect, space)
     }
 
+    /// Maps `rect`, of the line content of `node` that the line root `root` lays out, into the space in which
+    /// `container` lays out its content, through the transforms, scroll offsets and sticky offsets between the two.
+    pub(crate) fn line_content_rect_to_content_of(
+        &self,
+        arena: &impl PaintRead,
+        root: NodeSlotId,
+        node: NodeSlotId,
+        rect: CssPixelRect,
+        container: NodeSlotId,
+    ) -> CssPixelRect {
+        let Some(transforms) = &self.transforms else {
+            return rect;
+        };
+        let painter =
+            crate::painting::fragment_ownership::nearest_self_painting_inline_box(arena, node).unwrap_or(root);
+        if !arena.paintable_row_is_populated(painter) || !arena.paintable_row_is_populated(container) {
+            return rect;
+        }
+        let from = arena
+            .paintable_data(painter)
+            .accumulated_visual_context_for_descendants
+            .spatial;
+        let to = arena
+            .paintable_data(container)
+            .accumulated_visual_context_for_descendants
+            .spatial;
+        if from == to {
+            return rect;
+        }
+        let to_viewport = |spatial| {
+            transforms
+                .world_transforms
+                .to_viewport_matrix(spatial, ViewportSpace::LayoutViewport.into())
+        };
+        // The container's content lies in its z=0 plane, so invert just that plane: A box inside that flattens the
+        // container's 3D transform keeps no depth for a full inverse to map back.
+        let Some(from_viewport) = z0_plane_of(to_viewport(to)).inverse() else {
+            return rect;
+        };
+        let to_container = from_viewport.multiplied(to_viewport(from));
+        let pixel_ratio = transforms.device_pixels_per_css_pixel;
+        let mapped = libgfx_rust::map_rect_through_matrix(
+            to_container,
+            FloatRect {
+                x: rect.x.to_float() * pixel_ratio,
+                y: rect.y.to_float() * pixel_ratio,
+                width: rect.width.to_float() * pixel_ratio,
+                height: rect.height.to_float() * pixel_ratio,
+            },
+            MINIMUM_PROJECTION_W,
+        );
+        let inverse_pixel_ratio = 1.0 / pixel_ratio;
+        CssPixelRect {
+            x: CssPixels::nearest_value_for_f32(mapped.x * inverse_pixel_ratio),
+            y: CssPixels::nearest_value_for_f32(mapped.y * inverse_pixel_ratio),
+            width: CssPixels::nearest_value_for_f32(mapped.width * inverse_pixel_ratio),
+            height: CssPixels::nearest_value_for_f32(mapped.height * inverse_pixel_ratio),
+        }
+    }
+
     /// Maps `rect`, in the local space of `spatial`, into the viewport.
     pub(crate) fn rect_in_space_to_viewport(
         &self,
@@ -150,14 +226,24 @@ impl<'a> ViewportMapping<'a> {
         space: ViewportSpace,
     ) -> Option<CssPixelRect> {
         let overflow_clip = node_values::overflow_clip_rect(arena, node);
-        let clip_path_bounds =
-            basic_shapes::compute_basic_shape_clip_path_data(arena, node, 1.0).map(|(_, bounds, _)| {
+        let clip_path_bounds = basic_shapes::compute_basic_shape_clip_path_data(arena, node, 1.0)
+            .map(|(_, bounds, _)| {
                 CssPixelRect::new(
                     CssPixels::from_integer(bounds.x.into()),
                     CssPixels::from_integer(bounds.y.into()),
                     CssPixels::from_integer(bounds.width.into()),
                     CssPixels::from_integer(bounds.height.into()),
                 )
+            })
+            .or_else(|| {
+                let style = arena.node_style_if_live(node)?;
+                if !style_queries::clip_path_is_url(style.mask()) {
+                    return None;
+                }
+                let area = crate::painting::svg_masking::css_box_clip_path_mask_area(arena, node)?;
+                Some(area.translated_by(
+                    crate::painting::paintable_geometry::absolute_border_box_rect(arena, node).location(),
+                ))
             });
         let clip = match (overflow_clip, clip_path_bounds) {
             (Some(overflow_clip), Some(clip_path_bounds)) => overflow_clip.intersected(clip_path_bounds),
@@ -218,7 +304,7 @@ impl<'a> ViewportMapping<'a> {
             y: point.y.to_float() * pixel_ratio,
         };
         if space == ViewportSpace::LayoutViewport {
-            let visual_viewport_transform = transforms.world_transforms.local[VISUAL_VIEWPORT_NODE_INDEX.0 as usize];
+            let visual_viewport_transform = transforms.world_transforms.local_matrix(VISUAL_VIEWPORT_NODE_INDEX);
             screen_point = visual_viewport_transform.extract_2d_affine().map_point(screen_point);
         }
         let local = transforms.tree.transform_point_for_hit_test(
@@ -351,7 +437,7 @@ impl FfiViewportMapping<'_> {
         else {
             return ResolvedViewportMapping { transforms: None };
         };
-        let tree = AccumulatedVisualContextTree::from_arc(tree);
+        let tree = tree;
         let scroll_state = host.scroll_state();
         let world_transforms = scroll_state.world_transforms(&tree);
         ResolvedViewportMapping {
@@ -366,7 +452,7 @@ impl FfiViewportMapping<'_> {
 }
 
 struct ResolvedTransforms {
-    tree: AccumulatedVisualContextTree,
+    tree: Arc<VisualContextTree>,
     scroll_state: Rc<ScrollStateSnapshot>,
     world_transforms: Arc<WorldTransforms>,
     device_pixels_per_css_pixel: f32,
@@ -379,10 +465,16 @@ pub(crate) struct ResolvedViewportMapping {
 }
 
 impl ResolvedViewportMapping {
+    /// The mapping of a document without a tree, which leaves geometry as it is, as a zeroed [`FfiViewportMapping`]
+    /// resolves.
+    pub(crate) fn unmapped() -> Self {
+        Self { transforms: None }
+    }
+
     pub(crate) fn mapping(&self) -> ViewportMapping<'_> {
         match &self.transforms {
             Some(transforms) => ViewportMapping::new(
-                transforms.tree.as_arc(),
+                &transforms.tree,
                 &transforms.world_transforms,
                 transforms.scroll_state.device_offsets(),
                 transforms.device_pixels_per_css_pixel,
@@ -407,8 +499,7 @@ fn viewport_mapping_through(
         trees.tree(visual_animation_sample_time_ns)
     };
     if let Some(mapped_tree) = mapped_tree {
-        host.scroll_state()
-            .world_transforms(&AccumulatedVisualContextTree::from_arc(mapped_tree));
+        host.scroll_state().world_transforms(&mapped_tree);
     }
     FfiViewportMapping {
         host: Some(host),
@@ -416,6 +507,21 @@ fn viewport_mapping_through(
         samples_visual_animations: visual_animation_sample_time_ns.is_some(),
         visual_animation_sample_time_ns: visual_animation_sample_time_ns.unwrap_or_default(),
     }
+}
+
+/// The mapping between the viewport of `host`'s document and the spaces of its visual context tree, prepared up to date,
+/// as [`render_state_viewport_mapping`] makes it without sampling the compositor's animations, resolved for a read.
+pub(crate) fn resolved_viewport_mapping(
+    _: &crate::stage::MainThread<'_>,
+    host: &DocumentHost,
+    read: &crate::render_state::BegunRead,
+    device_pixels_per_css_pixel: f32,
+) -> ResolvedViewportMapping {
+    // SAFETY: The main thread token proves that the call is made on the thread of `host`'s document.
+    let Some(tree) = (unsafe { crate::painting::ffi::main_visual_context_tree(host, read) }) else {
+        return ResolvedViewportMapping { transforms: None };
+    };
+    viewport_mapping_through(host, tree, None, device_pixels_per_css_pixel).resolve()
 }
 
 /// The mapping between the viewport of `host`'s document and the spaces of its visual context tree, prepared up to date,
@@ -445,17 +551,6 @@ pub unsafe extern "C" fn render_state_viewport_mapping<'a>(
         samples_visual_animations.then_some(visual_animation_sample_time_ns),
         device_pixels_per_css_pixel,
     );
-}
-
-/// The matrix that takes the local space of `spatial` into the viewport, both in device pixels.
-#[unsafe(no_mangle)]
-pub extern "C" fn viewport_mapping_matrix_to_viewport(
-    mapping: FfiViewportMapping<'_>,
-    spatial: SpatialNodeIndex,
-    space: ViewportSpace,
-    out: &mut FloatMatrix4x4,
-) {
-    *out = mapping.resolve().mapping().matrix_to_viewport(spatial, space);
 }
 
 #[unsafe(no_mangle)]

@@ -20,12 +20,9 @@ find_package(zmij CONFIG REQUIRED)
 find_package(harfbuzz REQUIRED)
 find_package(JPEG REQUIRED)
 find_package(LIBAVIF REQUIRED)
-find_package(PNG REQUIRED)
 find_package(PDFJS QUIET)
 find_package(WebP REQUIRED)
 find_path(WUFFS_INCLUDE_DIR NAMES wuffs/wuffs-v0.3.c REQUIRED)
-
-pkg_check_modules(WOFF2 REQUIRED IMPORTED_TARGET libwoff2dec)
 
 # TODO: Figure out if we can do this the same way on all platforms
 if (NOT ANDROID)
@@ -35,6 +32,46 @@ if (NOT ANDROID)
 else()
     find_package(FFMPEG REQUIRED)
 endif()
+
+# LibMediaCodecs loads these at runtime on Linux, rather than linking them, and the install rules ship them. CMake 3.25.0
+# also sets LINUX for Android, which links FFmpeg.
+if (LINUX AND NOT ANDROID)
+    foreach (library IN ITEMS AVCODEC LIBSWRESAMPLE)
+        # pkg-config leaves out the directory of a library in a default one, so the path it was resolved to is used.
+        set(LADYBIRD_BUNDLED_${library}_LIBRARY "${${library}_LINK_LIBRARIES}")
+        list(FILTER LADYBIRD_BUNDLED_${library}_LIBRARY INCLUDE REGEX "/lib${${library}_LIBRARIES}\\.so$")
+        if (NOT LADYBIRD_BUNDLED_${library}_LIBRARY)
+            message(FATAL_ERROR "The bundled lib${${library}_LIBRARIES} is not a shared library")
+        endif()
+        file(REAL_PATH "${LADYBIRD_BUNDLED_${library}_LIBRARY}" library_file)
+        # FFmpeg names each library's soname after its major version, which the file's name starts with.
+        cmake_path(GET library_file FILENAME library_file_name)
+        if (NOT library_file_name MATCHES "^(.+\\.so\\.[0-9]+)")
+            message(FATAL_ERROR "Cannot tell the soname of the bundled ${library_file_name}")
+        endif()
+        set(LADYBIRD_BUNDLED_${library}_SONAME "${CMAKE_MATCH_1}")
+        add_library(BundledFFmpeg::${library} SHARED IMPORTED)
+        set_target_properties(BundledFFmpeg::${library} PROPERTIES IMPORTED_LOCATION "${library_file}")
+
+        # Without vcpkg, installs do not carry the bundled FFmpeg, so binaries look for it where it was found, as they do
+        # for the libraries they link.
+        if ("${VCPKG_INSTALLED_DIR}" STREQUAL "")
+            cmake_path(GET LADYBIRD_BUNDLED_${library}_LIBRARY PARENT_PATH library_directory)
+            if (NOT library_directory IN_LIST CMAKE_CXX_IMPLICIT_LINK_DIRECTORIES AND NOT library_directory IN_LIST CMAKE_INSTALL_RPATH)
+                list(APPEND CMAKE_INSTALL_RPATH "${library_directory}")
+            endif()
+        endif()
+    endforeach()
+endif()
+
+# Compiles a target against the bundled FFmpeg's headers without linking it, for code that calls it through the
+# functions LibMediaCodecs loads.
+function(ladybird_use_bundled_ffmpeg_headers target)
+    foreach (library IN ITEMS AVCODEC AVUTIL LIBSWRESAMPLE)
+        target_include_directories(${target} SYSTEM PRIVATE $<TARGET_PROPERTY:PkgConfig::${library},INTERFACE_INCLUDE_DIRECTORIES>)
+        target_compile_options(${target} PRIVATE $<TARGET_PROPERTY:PkgConfig::${library},INTERFACE_COMPILE_OPTIONS>)
+    endforeach()
+endfunction()
 
 if (NOT APPLE AND NOT ANDROID AND NOT WIN32)
     find_package(Fontconfig REQUIRED)
@@ -67,6 +104,20 @@ else()
     set(USE_VULKAN_DMABUF_IMAGES OFF CACHE BOOL "" FORCE)
 endif()
 
+# Video decoded through VA-API reaches the Compositor as dma-bufs, which it imports through Vulkan. Only libva's headers
+# are needed, since the library itself is loaded at runtime. AV1 needs VA-API 1.8, from libva 2.8.
+set(USE_VAAPI OFF CACHE BOOL "" FORCE)
+if (ENABLE_VAAPI AND USE_VULKAN_DMABUF_IMAGES AND LINUX AND NOT ANDROID)
+    pkg_check_modules(LIBVA IMPORTED_TARGET libva>=1.8 libva-drm>=1.8)
+    if (NOT LIBVA_FOUND)
+        message(FATAL_ERROR "Decoding video through VA-API needs the headers of libva 2.8 or newer, but pkg-config found no "
+            "libva.pc and libva-drm.pc of that version. Install libva's development package, or configure with "
+            "-DENABLE_VAAPI=OFF to build without VA-API.")
+    endif()
+    set(USE_VAAPI ON CACHE BOOL "" FORCE)
+    add_cxx_compile_definitions(USE_VAAPI=1)
+endif()
+
 find_package(CURL REQUIRED)
 find_package(ICU 78.3 EXACT REQUIRED COMPONENTS data i18n uc)
 find_package(OpenSSL REQUIRED)
@@ -84,11 +135,6 @@ if(unofficial-angle_FOUND)
 else()
     pkg_check_modules(angle REQUIRED IMPORTED_TARGET angle)
     set(ANGLE_TARGETS PkgConfig::angle)
-endif()
-
-if (WIN32)
-    find_package(pthread REQUIRED)
-    find_package(mman REQUIRED)
 endif()
 
 find_package(Git REQUIRED)
@@ -139,8 +185,7 @@ if (ENABLE_SKIA)
             set(HAS_DIRECTX ON CACHE BOOL "" FORCE)
             add_cxx_compile_definitions(USE_DIRECTX=1)
         else()
-            set(HAS_DIRECTX OFF CACHE BOOL "" FORCE)
-            message(WARNING "Skia was not built with Direct3D support; Windows GPU painting will be disabled")
+            message(FATAL_ERROR "Skia must be built with Direct3D support, which GPU painting and hardware video decoding on Windows need")
         endif()
     else()
         set(HAS_DIRECTX OFF CACHE BOOL "" FORCE)
@@ -153,8 +198,8 @@ if (ENABLE_GUI_TARGETS AND NOT ANDROID)
         list(APPEND LADYBIRD_QT_COMPONENTS Positioning)
     endif()
 
-    if (APPLE OR HAS_DIRECTX)
-        # The native presentation paths use platform GPU buffer handles directly instead of copying frames through CPU
+    if (APPLE)
+        # The native presentation path uses platform GPU buffer handles directly instead of copying frames through CPU
         # memory.
         list(APPEND LADYBIRD_QT_COMPONENTS GuiPrivate)
         set(QT_NO_PRIVATE_MODULE_WARNING ON)

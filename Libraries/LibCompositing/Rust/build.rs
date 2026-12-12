@@ -7,7 +7,8 @@
 use std::env;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+use ladybird_build_support::{generate_ffi_header, generate_ffi_header_strict};
 
 #[path = "generate/webgl_wire.rs"]
 mod webgl_wire;
@@ -15,61 +16,6 @@ mod webgl_wire;
 #[allow(dead_code, reason = "the model is for the generators of the other crates as well")]
 #[path = "generate/webgl_wire_model.rs"]
 mod webgl_wire_model;
-
-// AK::Optional is not trivial for calls under every C++ ABI: Apple clang returns it through memory, where Rust
-// returns the matching #[repr(C)] struct in registers. Keep it out of extern "C" signatures; pass a plain
-// #[repr(C)] struct and convert it to an Optional on the C++ side.
-fn reject_optional_in_extern_c_signatures(header: &Path) {
-    let text = std::fs::read_to_string(header).unwrap_or_default();
-    for block in text.split("extern \"C\" {").skip(1) {
-        let (signatures, _) = block.split_once("}  // extern \"C\"").unwrap_or((block, ""));
-        if let Some(line) = signatures.lines().find(|line| line.contains("Optional<")) {
-            panic!(
-                "{}: AK::Optional in an extern \"C\" signature: {line}",
-                header.display()
-            );
-        }
-    }
-}
-
-fn generate_ffi_header(config: cbindgen::Config, sources: &[PathBuf], out_dir: &Path, header: &Path) {
-    let builder = sources
-        .iter()
-        .fold(cbindgen::Builder::new().with_config(config), |builder, source| {
-            builder.with_src(source)
-        });
-    builder.generate().map_or_else(
-        |error| match error {
-            cbindgen::Error::ParseSyntaxError { .. } => {
-                // Do nothing, the build will fail later with a nicer error message when compiling with rustc
-            }
-            other => panic!("{other:?}"),
-        },
-        |bindings| {
-            let output_header = out_dir.join(header);
-            std::fs::create_dir_all(output_header.parent().unwrap()).unwrap();
-            bindings.write_to_file(&output_header);
-            reject_optional_in_extern_c_signatures(&output_header);
-        },
-    );
-}
-
-fn generate_ffi_header_strict(config: cbindgen::Config, sources: &[PathBuf], out_dir: &Path, header: &Path) {
-    let builder = sources
-        .iter()
-        .fold(cbindgen::Builder::new().with_config(config), |builder, source| {
-            builder.with_src(source)
-        });
-    builder.generate().map_or_else(
-        |error| panic!("{error}"),
-        |bindings| {
-            let output_header = out_dir.join(header);
-            std::fs::create_dir_all(output_header.parent().unwrap()).unwrap();
-            bindings.write_to_file(&output_header);
-            reject_optional_in_extern_c_signatures(&output_header);
-        },
-    );
-}
 
 fn expose_css_pixel_types_as_web_types(config: &mut cbindgen::Config) {
     for (rust_name, cpp_name) in [
@@ -84,68 +30,44 @@ fn expose_css_pixel_types_as_web_types(config: &mut cbindgen::Config) {
     config.includes.push("LibWebCommon/PixelUnits.h".to_string());
 }
 
+const CPP_NAMES_OF_GFX_TYPES: [(&str, &str); 29] = [
+    ("IntPoint", "Gfx::IntPoint"),
+    ("FloatPoint", "Gfx::FloatPoint"),
+    ("IntSize", "Gfx::IntSize"),
+    ("FloatSize", "Gfx::FloatSize"),
+    ("FloatVector3", "Gfx::FloatVector3"),
+    ("IntRect", "Gfx::IntRect"),
+    ("FloatRect", "Gfx::FloatRect"),
+    ("Color", "Gfx::Color"),
+    ("AffineTransform", "Gfx::AffineTransform"),
+    ("FloatMatrix4x4", "Gfx::FloatMatrix4x4"),
+    ("CornerRadius", "Gfx::CornerRadius"),
+    ("CornerRadii", "Gfx::CornerRadii"),
+    ("GradientInterpolationMethod", "Gfx::GradientInterpolationMethod"),
+    ("GradientInterpolationType", "Gfx::GradientInterpolationMethod::Type"),
+    ("RectangularColorSpace", "Gfx::RectangularColorSpace"),
+    ("PolarColorSpace", "Gfx::PolarColorSpace"),
+    ("HueInterpolationMethod", "Gfx::HueInterpolationMethod"),
+    ("InterpolationColorSpace", "Gfx::InterpolationColorSpace"),
+    ("WindingRule", "Gfx::WindingRule"),
+    ("LineStyle", "Gfx::LineStyle"),
+    ("CapStyle", "Gfx::CapStyle"),
+    ("JoinStyle", "Gfx::JoinStyle"),
+    ("ScalingMode", "Gfx::ScalingMode"),
+    ("CompositingAndBlendingOperator", "Gfx::CompositingAndBlendingOperator"),
+    ("ColorFilterType", "Gfx::ColorFilterType"),
+    ("Orientation", "Gfx::Orientation"),
+    ("GlyphRunOrientation", "Gfx::GlyphRunOrientation"),
+    ("MaskKind", "Gfx::MaskKind"),
+    ("ShouldAntiAlias", "Gfx::ShouldAntiAlias"),
+];
+
 // The types the C++ side defines itself, which the generated header refers to by their C++ names.
 fn expose_shared_abi_types_as_cpp_types(config: &mut cbindgen::Config) {
-    config.export.exclude.extend(
-        [
-            "OptionalFloatRect",
-            "OptionalColor",
-            "OptionalU32",
-            "OptionalF32",
-            "OptionalAffineTransform",
-            "OptionalCssPixels",
-            "OptionalCssPixelRect",
-            "OptionalIntRect",
-            "OptionalFloatPoint",
-            "OptionalFloatSize",
-            "OptionalI64",
-            "OptionalUsize",
-            "ClipMode",
-            "SpatialNodeIndex",
-            "ClipNodeIndex",
-            "EffectNodeIndex",
-            "ContextRef",
-            "DisplayListCommandType",
-            "FillRoundedRectRing",
-            "ReplayClip",
-            "ReplayLayer",
-            "ReplayMask",
-            "CanvasId",
-            "VideoSinkHandle",
-            "Canvas2DPaintKind",
-            "Canvas2DPatternRepetition",
-            "PathGeometryData",
-            "CompositorScrollNodeKind",
-            "CompositorScrollNodeRecord",
-            "CompositorSnapContainerRecord",
-            "CompositorSnapAreaRecord",
-        ]
-        .map(String::from),
-    );
     for (rust_name, cpp_name) in [
-        ("IntPoint", "Gfx::IntPoint"),
-        ("FloatPoint", "Gfx::FloatPoint"),
-        ("IntSize", "Gfx::IntSize"),
-        ("FloatSize", "Gfx::FloatSize"),
-        ("FloatVector3", "Gfx::FloatVector3"),
-        ("IntRect", "Gfx::IntRect"),
-        ("FloatRect", "Gfx::FloatRect"),
-        ("Color", "Gfx::Color"),
-        ("AffineTransform", "Gfx::AffineTransform"),
-        ("FloatMatrix4x4", "Gfx::FloatMatrix4x4"),
-        ("CornerRadius", "Gfx::CornerRadius"),
-        ("CornerRadii", "Gfx::CornerRadii"),
-        ("GradientInterpolationMethod", "Gfx::GradientInterpolationMethod"),
-        ("WindingRule", "Gfx::WindingRule"),
-        ("MaskKind", "Gfx::MaskKind"),
-        ("CompositingAndBlendingOperator", "Gfx::CompositingAndBlendingOperator"),
-        ("ColorFilterType", "Gfx::ColorFilterType"),
-        ("ScalingMode", "Gfx::ScalingMode"),
-        ("InterpolationColorSpace", "Gfx::InterpolationColorSpace"),
         ("OptionalFloatRect", "Optional<Gfx::FloatRect>"),
         ("OptionalColor", "Optional<Gfx::Color>"),
         ("OptionalU32", "Optional<u32>"),
-        ("OptionalF32", "Optional<float>"),
         ("OptionalAffineTransform", "Optional<Gfx::AffineTransform>"),
         ("OptionalCssPixels", "Optional<Web::CSSPixels>"),
         ("OptionalCssPixelRect", "Optional<Web::CSSPixelRect>"),
@@ -168,8 +90,6 @@ fn expose_shared_abi_types_as_cpp_types(config: &mut cbindgen::Config) {
         ("VideoSinkHandle", "Media::VideoSinkHandle"),
         ("Canvas2DPaintKind", "Compositing::Canvas2DPaintKind"),
         ("Canvas2DPatternRepetition", "Compositing::Canvas2DPatternRepetition"),
-        ("CapStyle", "Gfx::CapStyle"),
-        ("JoinStyle", "Gfx::JoinStyle"),
         ("PathGeometryData", "Gfx::FFI::PathGeometryData"),
         ("CompositorScrollNodeKind", "Compositing::CompositorScrollNodeKind"),
         ("CompositorScrollNodeRecord", "Compositing::CompositorScrollNodeRecord"),
@@ -179,6 +99,10 @@ fn expose_shared_abi_types_as_cpp_types(config: &mut cbindgen::Config) {
         ),
         ("CompositorSnapAreaRecord", "Compositing::CompositorSnapAreaRecord"),
     ] {
+        config.export.exclude.push(rust_name.to_string());
+        config.export.rename.insert(rust_name.to_string(), cpp_name.to_string());
+    }
+    for (rust_name, cpp_name) in CPP_NAMES_OF_GFX_TYPES {
         config.export.rename.insert(rust_name.to_string(), cpp_name.to_string());
     }
 
@@ -225,25 +149,6 @@ fn public_type_names(path: &Path) -> Result<Vec<String>, Box<dyn Error>> {
     Ok(names)
 }
 
-fn display_list_command_names(path: &Path) -> Result<Vec<String>, Box<dyn Error>> {
-    let source = std::fs::read_to_string(path)?;
-    let mut names = Vec::new();
-    for line in source.lines() {
-        let Some(rest) = line.strip_prefix("impl DisplayListCommand for ") else {
-            continue;
-        };
-        let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
-        if name.is_empty() {
-            return Err(format!("unparsable DisplayListCommand impl header: {line}").into());
-        }
-        names.push(name);
-    }
-    if names.is_empty() {
-        return Err("no DisplayListCommand impls found".into());
-    }
-    Ok(names)
-}
-
 // The variants of DisplayListCommandType in declaration order, which is the order of their discriminants.
 fn display_list_command_type_variants(path: &Path) -> Result<Vec<String>, Box<dyn Error>> {
     let source = std::fs::read_to_string(path)?;
@@ -278,23 +183,13 @@ fn display_list_payload_alignment(path: &Path) -> Result<String, Box<dyn Error>>
 
 fn generate_ipc_definitions(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<dyn Error>> {
     let source_dir = manifest_dir.join("../../..");
-    let generator = source_dir.join("Meta/Generators/generate_ipc_definitions.py");
-    println!("cargo:rerun-if-changed={}", generator.display());
-    for module in ["lexer.py", "utils.py"] {
-        println!(
-            "cargo:rerun-if-changed={}",
-            source_dir.join("Meta/Utils").join(module).display()
-        );
-    }
-
-    println!("cargo:rerun-if-env-changed=PYTHON");
-    let python = env::var_os("PYTHON").unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
-    for (definition, generated_file) in [
+    let definitions = [
         (
             "Libraries/LibCompositing/DisplayList/DisplayListProperties.ipc",
             "DisplayListProperties.rs",
         ),
         ("Libraries/LibCompositing/Types.ipc", "Types.rs"),
+        ("Libraries/LibCompositing/UIOverlays.ipc", "UIOverlays.rs"),
         ("Libraries/LibWebCommon/UIEvents/KeyCode.ipc", "KeyCode.rs"),
         ("Libraries/LibWebCommon/UIEvents/MouseButton.ipc", "MouseButton.rs"),
         (
@@ -339,21 +234,10 @@ fn generate_ipc_definitions(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             "Services/Compositor/RenderClockServer.ipc",
             "RenderClockServerEndpoint.rs",
         ),
-    ] {
-        let definition = source_dir.join(definition);
-        println!("cargo:rerun-if-changed={}", definition.display());
-        let status = Command::new(&python)
-            .arg(&generator)
-            .arg("--input")
-            .arg(&definition)
-            .arg("--rust-output")
-            .arg(out_dir.join(generated_file))
-            .status()?;
-        if !status.success() {
-            return Err(format!("IPC compiler failed for {}", definition.display()).into());
-        }
-    }
-    Ok(())
+    ];
+    ladybird_build_support::generate_ipc_rust_modules(
+        definitions.map(|(definition, generated_file)| (source_dir.join(definition), out_dir.join(generated_file))),
+    )
 }
 
 /// The vocabulary of the WebGL command stream, which src/webgl/vocabulary.rs includes.
@@ -432,7 +316,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         "FfiVisualAnimationTargetKind",
         "FfiVisualAnimationTransformOperationKind",
         "FfiCompositorAnimationPublishOutcome",
-        "FfiVisualAnimationSummary",
         "FfiRasterPainter",
         "FfiEasingDescriptor",
         "FfiEasingKind",
@@ -492,7 +375,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             "OptionalFloatRect",
             "OptionalColor",
             "OptionalU32",
-            "OptionalF32",
             "OptionalAffineTransform",
             "FontResourceId",
             "ImageFrameResourceId",
@@ -525,7 +407,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         "OptionalFloatRect",
         "OptionalColor",
         "OptionalU32",
-        "OptionalF32",
         "OptionalAffineTransform",
         "VISUAL_VIEWPORT_NODE_INDEX",
         "DISPLAY_LIST_COMMAND_TYPE_COUNT",
@@ -544,47 +425,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map(|name| name.to_string())
         .collect();
     let references_renamed_to_real_types = [
-        ("IntPoint", "Gfx::IntPoint"),
-        ("FloatPoint", "Gfx::FloatPoint"),
-        ("IntSize", "Gfx::IntSize"),
-        ("FloatSize", "Gfx::FloatSize"),
-        ("IntRect", "Gfx::IntRect"),
-        ("FloatRect", "Gfx::FloatRect"),
-        ("Color", "Gfx::Color"),
-        ("AffineTransform", "Gfx::AffineTransform"),
-        ("FloatMatrix4x4", "Gfx::FloatMatrix4x4"),
-        ("CornerRadius", "Gfx::CornerRadius"),
-        ("CornerRadii", "Gfx::CornerRadii"),
-        ("GradientInterpolationMethod", "Gfx::GradientInterpolationMethod"),
-        ("GradientInterpolationType", "Gfx::GradientInterpolationMethod::Type"),
-        ("RectangularColorSpace", "Gfx::RectangularColorSpace"),
-        ("PolarColorSpace", "Gfx::PolarColorSpace"),
-        ("HueInterpolationMethod", "Gfx::HueInterpolationMethod"),
-        ("InterpolationColorSpace", "Gfx::InterpolationColorSpace"),
-        ("WindingRule", "Gfx::WindingRule"),
-        ("LineStyle", "Gfx::LineStyle"),
-        ("CapStyle", "Gfx::CapStyle"),
-        ("JoinStyle", "Gfx::JoinStyle"),
-        ("ScalingMode", "Gfx::ScalingMode"),
-        ("CompositingAndBlendingOperator", "Gfx::CompositingAndBlendingOperator"),
-        ("ColorFilterType", "Gfx::ColorFilterType"),
-        ("Orientation", "Gfx::Orientation"),
-        ("GlyphRunOrientation", "Gfx::GlyphRunOrientation"),
-        ("MaskKind", "Gfx::MaskKind"),
-        ("ShouldAntiAlias", "Gfx::ShouldAntiAlias"),
         ("CssPixels", "Web::CSSPixels"),
         ("FfiCssPixelPoint", "Web::CSSPixelPoint"),
         ("FfiCssPixelRect", "Web::CSSPixelRect"),
         ("OptionalFloatRect", "Optional<Gfx::FloatRect>"),
         ("OptionalColor", "Optional<Gfx::Color>"),
         ("OptionalU32", "Optional<u32>"),
-        ("OptionalF32", "Optional<float>"),
         ("OptionalAffineTransform", "Optional<Gfx::AffineTransform>"),
         ("CompositorContextId", "Web::CompositorContextId"),
         ("UniqueNodeId", "Web::UniqueNodeID"),
         ("VideoSinkHandle", "Media::VideoSinkHandle"),
     ];
-    for (rust_name, cpp_name) in references_renamed_to_real_types {
+    for (rust_name, cpp_name) in references_renamed_to_real_types
+        .into_iter()
+        .chain(CPP_NAMES_OF_GFX_TYPES)
+    {
         commands_config
             .export
             .rename
@@ -661,7 +516,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         display_list_payload_alignment(&manifest_dir.join("src/display_list/builder.rs"))?
     ));
     commands_config.after_includes = Some(after_includes);
-    for name in display_list_command_names(&commands_source)? {
+    for name in &variants {
         commands_config.export.pre_body.insert(
             name.clone(),
             format!("    static constexpr DisplayListCommandType command_type = DisplayListCommandType::{name};"),

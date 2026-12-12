@@ -14,9 +14,10 @@ use ak::Utf16String;
 use libjs_rust::api::Trace;
 
 use super::speech_recognition_result_list::SpeechRecognitionResultList;
+use crate::bindings::WebIdlResult;
 use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::EventInit;
 
 pub(crate) struct SpeechRecognitionEventInit {
@@ -26,7 +27,6 @@ pub(crate) struct SpeechRecognitionEventInit {
 }
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct SpeechRecognitionEvent {
     event: CppEvent,
     result_index: u32,
@@ -45,7 +45,7 @@ impl Wrappable for SpeechRecognitionEvent {
 )]
 impl SpeechRecognitionEvent {
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: SpeechRecognitionEventInit,
     ) -> WebIdlResult<Ref<Self>> {
@@ -65,13 +65,17 @@ impl SpeechRecognitionEvent {
         Ok(object)
     }
 
+    pub(crate) fn event(&self) -> &CppEvent {
+        &self.event
+    }
+
     // https://wicg.github.io/speech-api/#dom-speechrecognitionevent-resultindex
-    pub(crate) fn result_index(&self, _: &mut CallContext) -> WebIdlResult<u32> {
+    pub(crate) fn result_index(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         Ok(self.result_index)
     }
 
     // https://wicg.github.io/speech-api/#dom-speechrecognitionevent-results
-    pub(crate) fn results(&self, _: &mut CallContext) -> WebIdlResult<Ref<SpeechRecognitionResultList>> {
+    pub(crate) fn results(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<SpeechRecognitionResultList>> {
         Ok(self.results)
     }
 }

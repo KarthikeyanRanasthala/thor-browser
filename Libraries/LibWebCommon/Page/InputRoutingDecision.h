@@ -64,10 +64,12 @@ namespace Web {
     X(PageCanceledWheelEvent, "page-canceled-wheel-event")                                         \
     X(ScrollKeptByOverscrollBehavior, "scroll-kept-by-overscroll-behavior")                        \
     X(ScrollbarDragDrivenByCompositor, "scrollbar-drag-driven-by-compositor")                      \
+    X(WheelStepZoomsTheBrowser, "wheel-step-zooms-the-browser")                                    \
     X(FinishedAccepted, "finished-accepted")                                                       \
     X(FinishedHandled, "finished-handled")                                                         \
     X(FinishedCancelled, "finished-cancelled")                                                     \
-    X(FinishedDropped, "finished-dropped")
+    X(FinishedDropped, "finished-dropped")                                                         \
+    X(FinishedNothingToScroll, "finished-nothing-to-scroll")
 
 enum class InputRoutingDecision : u8 {
 #define __ENUMERATE_INPUT_ROUTING_DECISION(name, string) name,

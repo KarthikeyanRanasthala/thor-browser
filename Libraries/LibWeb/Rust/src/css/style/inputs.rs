@@ -29,11 +29,13 @@ pub enum ReplacedContentInput {
     /// A `<textarea>`'s `cols` and `rows`: its natural size is that many `ch` by that many `lh`.
     TextArea { cols: u32, rows: u32 },
     /// An `<input>`'s preferred character count and whether its type makes it a text entry widget.
-    /// Number inputs with a range-derived or explicit count reserve space for their stepper too.
+    /// Number inputs with a range-derived or explicit count reserve space for their stepper too. A file input with
+    /// at most one selected file elides the text that doesn't fit in the middle of its line.
     Input {
         size: u32,
         is_text_entry: bool,
         include_number_stepper: bool,
+        applies_middle_ellipsis: bool,
     },
     /// An `<input>` in the Range state, a slider.
     RangeInput,
@@ -76,6 +78,7 @@ impl ReplacedContentInput {
                 size: values[0],
                 is_text_entry: kind == Kind::TextEntryInput as u8,
                 include_number_stepper: values[1] != 0,
+                applies_middle_ellipsis: values[2] != 0,
             },
             kind if kind == Kind::RangeInput as u8 => Self::RangeInput,
             kind if kind == Kind::Canvas as u8 => Self::Canvas {
@@ -906,11 +909,6 @@ impl RetainedState {
             .map_or(&[], |parent| self.projection.language_tag_of(parent))
     }
 
-    /// Record the text node's whitespace-only state, as its data now spells it.
-    pub fn set_text_is_ascii_whitespace(&mut self, node: StyleNodeID, value: bool) {
-        self.tree.set_text_is_ascii_whitespace(node, value);
-    }
-
     /// Record the unique node id the document names the element by. It arrives with the identity
     /// and never changes while the element holds it.
     pub fn set_element_unique_node_id(&mut self, node: StyleNodeID, unique_node_id: i64) {
@@ -1499,7 +1497,19 @@ impl RetainedState {
         // If the query container does not have a principal box, or the principal box is not a layout containment box,
         // or the query container does not support container size queries on the relevant axes,
         // then the result of evaluating the size feature is unknown.
+        // NB: Containment does not apply to the boxes SVG lays out inside an svg element, foreignObject included, so
+        //     they do not support size queries.
+        let is_svg_internal_box = matches!(
+            box_kind,
+            ElementBoxKind::SvgGraphics
+                | ElementBoxKind::SvgText
+                | ElementBoxKind::SvgTextPath
+                | ElementBoxKind::SvgForeignObject
+                | ElementBoxKind::SvgImage
+                | ElementBoxKind::SvgGeometry
+        );
         let size_queries_available = box_kind != ElementBoxKind::NoBox
+            && !is_svg_internal_box
             && !display.is_none()
             && !display.is_contents()
             && !display.is_table_inside()
@@ -1708,6 +1718,7 @@ impl StyleEngine {
                 html_element_namespace: StyleAtomID::NONE,
                 sibling_positions: crate::fork::ForkReset::default(),
                 containers_counted_by_style_queries: Default::default(),
+                containers_whose_attributes_style_queries_read: Default::default(),
                 live_style: None,
                 live_style_may_start: crate::fork::ForkReset::original(),
                 live_counters: Default::default(),
@@ -1855,7 +1866,7 @@ impl StyleEngine {
             };
             let font = crate::css::computed_value_views::ComputedValuesView::of(payloads).font();
             *answers.entry(std::ptr::from_ref(font)).or_insert_with(|| {
-                font_lists.contains(&(font.font_cascade_list.as_raw() as u64)) || names_changed_family(font)
+                font_lists.contains(&(font.frozen_font_list.as_raw() as u64)) || names_changed_family(font)
             })
         };
         let users: Vec<StyleNodeID> = self
@@ -1900,7 +1911,7 @@ impl StyleEngine {
         let uses_filled_font = |style_record: u64| {
             sets.style_record_payloads(style_record).is_some_and(|payloads| {
                 let font = crate::css::computed_value_views::ComputedValuesView::of(payloads).font();
-                font_lists.contains(&(font.font_cascade_list.as_raw() as u64))
+                font_lists.contains(&(font.frozen_font_list.as_raw() as u64))
             })
         };
         let element_uses_filled_font = |node: StyleNodeID| {
@@ -2135,7 +2146,7 @@ impl StyleEngine {
     /// layout. This is deliberately a proof of independence rather than a list of properties which
     /// usually avoid layout: anything not explicitly known to preserve geometry remains observable.
     #[must_use]
-    pub fn pending_transaction_may_affect_layout_geometry(&self) -> bool {
+    pub fn pending_transaction_may_affect_layout_geometry(&mut self) -> bool {
         self.host.element_inputs.moves_environment()
             || self.retained.projection.has_written_links()
             || self.host.program_staging.is_dirty()
@@ -2612,6 +2623,8 @@ impl RetainedState {
             sibling_positions: _,
             // Too many only walk more, and an element's identity is used again.
             containers_counted_by_style_queries: _,
+            // Too many only restyle more, and an element's identity is used again.
+            containers_whose_attributes_style_queries_read: _,
             // Dropped in `forget_departed_elements` when a relation holds a departed element.
             // Scratch of one transaction.
             // Not keyed by style node.

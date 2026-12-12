@@ -18,6 +18,7 @@
 #include <core/SkRect.h>
 #include <core/SkSurface.h>
 #include <core/SkSurfaceProps.h>
+#include <effects/SkRuntimeEffect.h>
 #include <gpu/ganesh/GrBackendSurface.h>
 #include <gpu/ganesh/GrDirectContext.h>
 #include <gpu/ganesh/SkSurfaceGanesh.h>
@@ -45,11 +46,40 @@ struct PaintingSurface::Impl {
     RefPtr<Bitmap> bitmap;
     bool wraps_shared_image { false };
     Function<void(PaintingSurface&)> on_flush {};
+    PixelRange pixel_range { PixelRange::Standard };
+    bool holds_unpremultiplied_pixels { false };
+    // The snapshot of the unpremultiplied pixels with its colors multiplied by their alpha, and the ID of the snapshot
+    // that it was made from.
+    sk_sp<SkImage> premultiplied_snapshot {};
+    u32 premultiplied_snapshot_source_id { 0 };
 };
 
 Bitmap* PaintingSurface::backing_bitmap() const
 {
     return impl().bitmap.ptr();
+}
+
+static sk_sp<SkImage> image_with_colors_multiplied_by_alpha(SkImage& image, SkiaBackendContext* context)
+{
+    static constexpr auto effect_source = R"(
+        half4 main(half4 color) {
+            return half4(color.rgb * color.a, color.a);
+        }
+    )";
+    static auto effect = SkRuntimeEffect::MakeForColorFilter(SkString(effect_source)).effect;
+
+    auto image_info = image.imageInfo().makeAlphaType(kPremul_SkAlphaType);
+    auto surface = context
+        ? SkSurfaces::RenderTarget(context->sk_context(), skgpu::Budgeted::kYes, image_info)
+        : SkSurfaces::Raster(image_info);
+    if (!surface)
+        return nullptr;
+
+    SkPaint paint;
+    paint.setBlendMode(SkBlendMode::kSrc);
+    paint.setColorFilter(effect->makeColorFilter(nullptr));
+    surface->getCanvas()->drawImage(&image, 0, 0, SkSamplingOptions {}, &paint);
+    return surface->makeImageSnapshot();
 }
 
 void PaintingSurface::destroy_impl(void* impl)
@@ -63,7 +93,8 @@ void PaintingSurface::destroy_impl(void* impl)
 NonnullRefPtr<PaintingSurface> PaintingSurface::adopt_impl(IntSize size, NonnullOwnPtr<Impl> impl)
 {
     auto const* gpu_backend_context = impl->context.ptr();
-    return adopt_ref(const_cast<PaintingSurface&>(*Compositor::RustFFI::compositor_painting_surface_create(size, gpu_backend_context, impl.leak_ptr(), destroy_impl)));
+    auto pixel_range = static_cast<Compositor::RustFFI::PixelRange>(impl->pixel_range);
+    return adopt_ref(const_cast<PaintingSurface&>(*Compositor::RustFFI::compositor_painting_surface_create(size, gpu_backend_context, pixel_range, impl.leak_ptr(), destroy_impl)));
 }
 
 PaintingSurface::Impl& PaintingSurface::impl() const
@@ -173,6 +204,27 @@ ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::create_from_d3d_texture
         return Error::from_string_literal("Failed to wrap shared Direct3D texture in a Skia surface");
     return adopt_impl(size, make<Impl>(context, surface, nullptr, true));
 }
+
+ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::create_over_swap_chain_buffer(NonnullRefPtr<SkiaBackendContext> context, void* buffer, IntSize size)
+{
+    GrD3DTextureResourceInfo info(nullptr, nullptr, D3D12_RESOURCE_STATE_PRESENT, DXGI_FORMAT_R8G8B8A8_UNORM,
+        /* sampleCount */ 1, /* levelCount */ 1, /* sampleQualityLevel */ 0);
+    // NOTE: The positional resource argument of GrD3DTextureResourceInfo would adopt our reference, so attach it with retain() instead.
+    info.fResource.retain(static_cast<ID3D12Resource*>(buffer));
+    auto render_target = GrBackendRenderTargets::MakeD3D(size.width(), size.height(), info);
+    sk_sp<SkSurface> surface = SkSurfaces::WrapBackendRenderTarget(context->sk_context(), render_target, kTopLeft_GrSurfaceOrigin,
+        kRGBA_8888_SkColorType, SkColorSpace::MakeSRGB(), nullptr);
+    if (!surface)
+        return Error::from_string_literal("Failed to wrap a buffer of a swap chain in a Skia surface");
+    return adopt_impl(size, make<Impl>(context, surface, nullptr, false));
+}
+
+void PaintingSurface::flush_for_presentation()
+{
+    auto& context = *impl().context->sk_context();
+    context.flush(impl().surface.get(), SkSurfaces::BackendSurfaceAccess::kPresent, GrFlushInfo {});
+    context.submit(GrSyncCpu::kNo);
+}
 #endif
 
 // The Skia color space of pixels in the color space, where sRGB is explicit.
@@ -188,9 +240,9 @@ NonnullRefPtr<PaintingSurface> PaintingSurface::create_with_size(IntSize size, B
     return MUST(try_create_with_size(size, color_type, alpha_type, move(context), color_space, text_antialiasing));
 }
 
-ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::try_create_with_size(IntSize size, BitmapFormat color_type, AlphaType alpha_type, RefPtr<SkiaBackendContext> context, ColorSpace const& color_space, TextAntialiasing text_antialiasing)
+ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::try_create_with_size(IntSize size, BitmapFormat color_type, AlphaType alpha_type, RefPtr<SkiaBackendContext> context, ColorSpace const& color_space, TextAntialiasing text_antialiasing, PixelRange pixel_range)
 {
-    auto sk_color_type = to_skia_color_type(color_type);
+    auto sk_color_type = pixel_range == PixelRange::Extended ? kRGBA_F16_SkColorType : to_skia_color_type(color_type);
     auto sk_alpha_type = to_skia_alpha_type(color_type, alpha_type);
     auto image_info = SkImageInfo::Make(size.width(), size.height(), sk_color_type, sk_alpha_type, skia_color_space_of_pixels(color_space));
 
@@ -199,8 +251,16 @@ ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::try_create_with_size(In
         //     rasterizing coverage masks on the CPU and uploading them as textures.
         auto properties = Compositor::skia_text_surface_properties(SkSurfaceProps::kDynamicMSAA_Flag, text_antialiasing == TextAntialiasing::LCD);
         auto surface = SkSurfaces::RenderTarget(context->sk_context(), skgpu::Budgeted::kNo, image_info, 0, &properties);
-        if (surface)
-            return adopt_impl(size, make<Impl>(context, surface, nullptr));
+        if (surface) {
+            auto impl = make<Impl>(context, surface, nullptr);
+            impl->pixel_range = pixel_range;
+            return adopt_impl(size, move(impl));
+        }
+    }
+
+    if (pixel_range == PixelRange::Extended)
+        return Error::from_string_literal("An extended-range painting surface requires GPU storage");
+    if (context) {
         dbgln("Unable to create GPU surface for size {}x{}, falling back to CPU", size.width(), size.height());
         context = nullptr;
     }
@@ -225,19 +285,32 @@ NonnullRefPtr<PaintingSurface> PaintingSurface::wrap_bitmap(Bitmap& bitmap, Text
 }
 
 #ifdef AK_OS_MACOS
-NonnullRefPtr<PaintingSurface> PaintingSurface::create_from_shared_image_buffer(SharedImageBuffer& shared_image_buffer, NonnullRefPtr<SkiaBackendContext> context, Origin origin)
+ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::create_from_shared_image_buffer(SharedImageBuffer& shared_image_buffer, NonnullRefPtr<SkiaBackendContext> context, Origin origin)
 {
     auto const& iosurface_handle = shared_image_buffer.iosurface_handle();
-    auto metal_texture = context->metal_context().create_texture_from_iosurface(iosurface_handle, MetalTextureFormat::BGRA8, 0);
+    bool extended_range = shared_image_buffer.pixel_range() == PixelRange::Extended;
+    auto texture_format = extended_range ? MetalTextureFormat::RGBA16Float : MetalTextureFormat::BGRA8;
+    auto metal_texture = context->metal_context().create_texture_from_iosurface(iosurface_handle, texture_format, 0);
+    if (!metal_texture)
+        return Error::from_string_literal("Unable to create a Metal texture from an IOSurface");
     IntSize const size { metal_texture->width(), metal_texture->height() };
-    auto image_info = SkImageInfo::Make(size.width(), size.height(), kBGRA_8888_SkColorType, kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
+    auto color_type = extended_range ? kRGBA_F16_SkColorType : kBGRA_8888_SkColorType;
     GrMtlTextureInfo mtl_info;
     mtl_info.fTexture = sk_ret_cfp(metal_texture->texture());
     auto backend_render_target = GrBackendRenderTargets::MakeMtl(metal_texture->width(), metal_texture->height(), mtl_info);
-    auto surface = SkSurfaces::WrapBackendRenderTarget(context->sk_context(), backend_render_target, origin_to_sk_origin(origin), kBGRA_8888_SkColorType, SkColorSpace::MakeSRGB(), nullptr);
-    return adopt_impl(size, make<Impl>(context, surface, nullptr, true));
+    auto surface = SkSurfaces::WrapBackendRenderTarget(context->sk_context(), backend_render_target, origin_to_sk_origin(origin), color_type, SkColorSpace::MakeSRGB(), nullptr);
+    if (!surface)
+        return Error::from_string_literal("Unable to use an IOSurface as a Skia render target");
+    auto impl = make<Impl>(context, surface, nullptr, true);
+    impl->pixel_range = shared_image_buffer.pixel_range();
+    return adopt_impl(size, move(impl));
 }
 #endif
+
+PixelRange PaintingSurface::pixel_range() const
+{
+    return impl().pixel_range;
+}
 
 void PaintingSurface::read_into_bitmap(Bitmap& bitmap, IntPoint source_position, ColorSpace const& color_space) const
 {
@@ -245,6 +318,23 @@ void PaintingSurface::read_into_bitmap(Bitmap& bitmap, IntPoint source_position,
     auto alpha_type = to_skia_alpha_type(bitmap.format(), bitmap.alpha_type());
     auto image_info = SkImageInfo::Make(bitmap.width(), bitmap.height(), color_type, alpha_type, skia_color_space_of_pixels(color_space));
     SkPixmap const pixmap(image_info, bitmap.begin(), bitmap.pitch());
+
+    if (impl().holds_unpremultiplied_pixels) {
+        // NB: The surface hands out its pixels as they are when asked for premultiplied ones in its own color space.
+        //     Told that they are unpremultiplied, Skia converts them to what the bitmap asks for.
+        if (bitmap.width() <= 0 || bitmap.height() <= 0)
+            return;
+        auto surface_pixels_info = impl().surface->imageInfo().makeWH(bitmap.width(), bitmap.height());
+        auto surface_pixels = ByteBuffer::create_uninitialized(surface_pixels_info.computeMinByteSize());
+        if (surface_pixels.is_error())
+            return;
+        SkPixmap const surface_pixmap(surface_pixels_info, surface_pixels.value().data(), surface_pixels_info.minRowBytes());
+        if (!impl().surface->readPixels(surface_pixmap, source_position.x(), source_position.y()))
+            return;
+        SkPixmap const unpremultiplied_pixmap(surface_pixels_info.makeAlphaType(kUnpremul_SkAlphaType), surface_pixels.value().data(), surface_pixels_info.minRowBytes());
+        unpremultiplied_pixmap.readPixels(pixmap);
+        return;
+    }
 
     auto surface_color_space = impl().surface->imageInfo().refColorSpace();
     if (SkColorSpace::Equals(surface_color_space.get(), image_info.colorSpace())) {
@@ -290,6 +380,9 @@ void PaintingSurface::write_from_bitmap(Bitmap const& bitmap, IntPoint destinati
     impl().surface->writePixels(pixmap, destination_position.x(), destination_position.y());
 }
 
+template<>
+sk_sp<SkImage> PaintingSurface::sk_image_snapshot() const;
+
 void PaintingSurface::copy_from_surface(PaintingSurface& source)
 {
     source.flush();
@@ -303,7 +396,7 @@ void PaintingSurface::copy_from_surface(PaintingSurface& source)
         return;
     }
 
-    auto image = source.impl().surface->makeImageSnapshot();
+    auto image = source.sk_image_snapshot<sk_sp<SkImage>>();
     if (!image)
         return;
 
@@ -369,7 +462,23 @@ void PaintingSurface::notify_content_will_change()
 template<>
 sk_sp<SkImage> PaintingSurface::sk_image_snapshot() const
 {
-    return impl().surface->makeImageSnapshot();
+    auto snapshot = impl().surface->makeImageSnapshot();
+    if (!impl().holds_unpremultiplied_pixels || !snapshot)
+        return snapshot;
+
+    // OPTIMIZATION: Skia hands out the same snapshot until the content of the surface changes, so the premultiplied
+    //               image made from it stays good for as long.
+    auto& surface_impl = impl();
+    if (!surface_impl.premultiplied_snapshot || surface_impl.premultiplied_snapshot_source_id != snapshot->uniqueID()) {
+        surface_impl.premultiplied_snapshot = image_with_colors_multiplied_by_alpha(*snapshot, surface_impl.context);
+        surface_impl.premultiplied_snapshot_source_id = snapshot->uniqueID();
+    }
+    return surface_impl.premultiplied_snapshot;
+}
+
+void PaintingSurface::set_holds_unpremultiplied_pixels()
+{
+    impl().holds_unpremultiplied_pixels = true;
 }
 
 RefPtr<SkiaBackendContext> PaintingSurface::skia_backend_context() const

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -61,7 +61,7 @@ fn this_bigint_value(vm: &Vm, value: Value) -> ThrowCompletionOr<Gc<BigInt>> {
 
 impl BigIntPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<BigIntPrototype> {
-        realm.create_object(vm, |_| BigIntPrototype {
+        realm.create_prototype_object(vm, |_| BigIntPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,

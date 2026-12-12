@@ -16,6 +16,7 @@
 #include <AK/RefPtr.h>
 #include <AK/Vector.h>
 #include <LibCore/AnonymousBuffer.h>
+#include <LibCore/ImmutableBytes.h>
 #include <LibGC/Forward.h>
 #include <LibIPC/Encoder.h>
 #include <LibIPC/File.h>
@@ -143,11 +144,7 @@ private:
 //         long as this or a copy of it in any process is open. It gives no access to the stores, whose bytes never leave
 //         their process. See shared_backing_store.rs in LibJS.
 struct WEBCOMMON_API SharedStoreLifeline {
-    static SharedStoreLifeline adopting_fd(int fd);
-
-    int fd() const;
-
-    Optional<IPC::File> file;
+    Core::Handle handle;
 };
 
 struct SerializedTransferRecord {
@@ -157,6 +154,9 @@ struct SerializedTransferRecord {
     Vector<TransferDataEncoder> transfer_data_holders;
     // AD-HOC: Shared memory that hands the pixels of transferred ImageBitmaps over, by index from the data holders.
     Vector<Core::AnonymousBuffer> shared_buffers;
+    // AD-HOC: The bytes of Blobs, by index from the record. Agents in this process share them, and another process
+    //         receives a copy.
+    Vector<Core::ImmutableBytes> shared_blob_bytes;
     SharedStoreLifeline shared_store_lifeline;
 };
 
@@ -197,3 +197,4 @@ WEBCOMMON_API ErrorOr<Web::HTML::SerializedTransferRecord> decode(Decoder&);
 }
 
 GC_UNTRACED_CAPTURE(Web::HTML::TransferDataEncoder);
+GC_UNTRACED_CAPTURE(Web::HTML::SerializedTransferRecord);

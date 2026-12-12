@@ -6,7 +6,7 @@
 
 use core::cell::Cell;
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::heap_function::create_heap_function;
@@ -740,7 +740,7 @@ impl PromiseConstructor {
             realm,
             new_target,
             |intrinsics, vm| intrinsics.promise_prototype(vm),
-            |defer_gc, prototype| Promise::new(defer_gc, vm, realm, Promise::CLASS, prototype),
+            |defer_gc, prototype| Promise::new(defer_gc, vm, realm, prototype),
         )?;
 
         // 8. Let resolvingFunctions be CreateResolvingFunctions(promise).

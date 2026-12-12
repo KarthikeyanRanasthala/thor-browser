@@ -126,9 +126,9 @@ void EventLoop::unregister_notifier(Badge<Notifier>, Notifier& notifier)
     EventLoopManager::the().unregister_notifier(notifier);
 }
 
-void EventLoop::register_process(pid_t pid, ESCAPING Function<void(pid_t)> exit_handler)
+ErrorOr<void> EventLoop::register_process(Process const& process, ESCAPING Function<void(pid_t, Optional<int> exit_code)> exit_handler)
 {
-    EventLoopManager::the().register_process(pid, move(exit_handler));
+    return EventLoopManager::the().register_process(process, move(exit_handler));
 }
 
 void EventLoop::unregister_process(pid_t pid)
@@ -165,6 +165,15 @@ void WeakEventLoopReference::revoke()
 StrongEventLoopReference WeakEventLoopReference::take()
 {
     return StrongEventLoopReference(*this);
+}
+
+bool WeakEventLoopReference::deferred_invoke(Function<void()> invokee)
+{
+    auto event_loop = take();
+    if (!event_loop.is_alive())
+        return false;
+    event_loop->deferred_invoke(move(invokee));
+    return true;
 }
 
 StrongEventLoopReference::StrongEventLoopReference(WeakEventLoopReference& event_loop_weak)

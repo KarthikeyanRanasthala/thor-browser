@@ -11,9 +11,11 @@
 #include <LibCore/AnonymousBuffer.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ShareableBitmap.h>
+#include <LibWebView/AuthenticatorManager.h>
 #include <LibWebView/NotificationManager.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/RecordingNotificationBackend.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/WebContentPage.h>
 
 namespace TestWeb {
@@ -21,7 +23,7 @@ namespace TestWeb {
 NonnullOwnPtr<TestWebView> TestWebView::create(Core::AnonymousBuffer theme, Web::DevicePixelSize window_size)
 {
     auto view = adopt_own(*new TestWebView(move(theme), window_size));
-    view->initialize_tab(Web::HTML::VisibilityState::Visible);
+    MUST(view->initialize_tab(Web::HTML::VisibilityState::Visible));
 
     return view;
 }
@@ -69,6 +71,13 @@ void TestWebView::reset_permissions()
     reset_permission_prompts_for_testing();
 }
 
+// A test's virtual authenticators live in the UI process, and would otherwise answer the ceremonies of the next test in
+// this view.
+void TestWebView::reset_virtual_authenticators()
+{
+    WebView::AuthenticatorManager::the().remove_virtual_authenticators_of_view(view_id());
+}
+
 // A test's notifications live in the UI process, keyed by a page id the next test in this view gets too, so they may
 // not reach the next test.
 void TestWebView::reset_notifications()
@@ -76,6 +85,13 @@ void TestWebView::reset_notifications()
     WebView::NotificationManager::the().reset_page_for_testing(page());
     if (auto* recording_backend = WebView::NotificationManager::the().backend().as_recording_backend())
         recording_backend->forget_page(page().id());
+}
+
+// Tests run concurrently, each with an origin of its own, so only the registrations of this test's top-level origin are
+// cleared.
+void TestWebView::reset_service_workers()
+{
+    session().service_worker_registry->clear_registrations_for_testing(url().origin());
 }
 
 NonnullRefPtr<Core::Promise<Empty>> TestWebView::reset_state_for_next_test()
@@ -88,12 +104,13 @@ NonnullRefPtr<Core::Promise<RefPtr<Gfx::Bitmap const>>> TestWebView::take_screen
     VERIFY(!m_pending_screenshot);
 
     m_pending_screenshot = Core::Promise<RefPtr<Gfx::Bitmap const>>::construct();
-    page().async_take_document_screenshot();
+    // A scrolled test's screenshot starts at the viewport, as the screenshots its references were made from did.
+    page().async_take_document_screenshot(request_screenshot_of_page(), true);
 
     return *m_pending_screenshot;
 }
 
-void TestWebView::did_receive_screenshot(Badge<WebView::WebContentPage>, Gfx::ShareableBitmap const& screenshot)
+void TestWebView::did_receive_screenshot(Badge<WebView::ViewImplementation>, Gfx::ShareableBitmap const& screenshot)
 {
     // NOTE: The screenshot may arrive after a timeout already completed the test and cleared m_pending_screenshot.
     if (!m_pending_screenshot)

@@ -1,5 +1,5 @@
 {
-  "builtin-baseline": "8f363bdc11359ede4bc51e5eb32a2617538049c8",
+  "builtin-baseline": "50148a28eff131ab790ec49383ac5d27ebb2ea59",
   "dependencies": [
     {
       "name": "angle",
@@ -47,8 +47,13 @@
         "swresample",
         "dav1d",
         "opus",
+        "vpx",
         "zlib",
         "ladybird-components",
+        {
+          "name": "vaapi",
+          "platform": "linux"
+        },
         {
           "name": "vulkan",
           "platform": "linux"
@@ -87,12 +92,6 @@
       "platform": "linux | windows | osx"
     },
     "libjpeg-turbo",
-    {
-      "name": "libpng",
-      "features": [
-        "apng"
-      ]
-    },
     "libpsl",
     {
       "name": "libedit",
@@ -106,11 +105,8 @@
         "simd"
       ]
     },
+    "libyuv",
     "llvm-libc",
-    {
-      "name": "mman",
-      "platform": "windows"
-    },
     {
       "name": "mimalloc",
       "features": [
@@ -119,10 +115,6 @@
     },
     "openssl",
     "pdfjs",
-    {
-      "name": "pthread",
-      "platform": "windows"
-    },
     {
       "name": "qtbase",
       "platform": "freebsd",
@@ -220,7 +212,6 @@
       "name": "vulkan-memory-allocator",
       "platform": "linux | bsd | android"
     },
-    "woff2",
     "wuffs",
     "zlib",
     "zmij"
@@ -340,7 +331,7 @@
     },
     {
       "name": "curl",
-      "version": "8.23.0#2"
+      "version": "8.24.0#0"
     },
     {
       "name": "dav1d",
@@ -360,7 +351,12 @@
     },
     {
       "name": "ffmpeg",
-      "version": "9.0.2#1"
+      "version": "9.1#0"
+    },
+    {
+      "name": "ffmpeg-bin2c",
+      "version": "9.1#0",
+      "$comment": "ffmpeg-bin2c is a host tool built from the FFmpeg sources, so keep it on the same version as ffmpeg."
     },
     {
       "name": "fontconfig",
@@ -370,6 +366,11 @@
       "name": "freetype",
       "version": "2.13.3#0",
       "$comment": "freetype is not updated yet to avoid major font rendering differences. See: https://github.com/LadybirdBrowser/ladybird/pull/10165#issuecomment-4747336594"
+    },
+    {
+      "name": "glslang",
+      "version": "16.4.0#0",
+      "$comment": "glslang is a host dependency of shaderc (used by ffmpeg's vulkan feature). Pinned to keep it from moving along with unrelated baseline bumps."
     },
     {
       "name": "harfbuzz",
@@ -409,6 +410,10 @@
       "version": "1.6.0#3"
     },
     {
+      "name": "libyuv",
+      "version": "1916#0"
+    },
+    {
       "name": "llvm-libc",
       "version": "e54169423e7ee5d8b41c2f1b6f7a59000c901ee0#0"
     },
@@ -419,11 +424,7 @@
     },
     {
       "name": "mimalloc",
-      "version": "2.2.7#1"
-    },
-    {
-      "name": "mman",
-      "version": "git-f5ff813#5"
+      "version": "2.2.7#2"
     },
     {
       "name": "nghttp2",
@@ -436,10 +437,6 @@
     {
       "name": "pdfjs",
       "version": "6.5.438#0"
-    },
-    {
-      "name": "pthread",
-      "version": "3.0.0#2"
     },
     {
       "name": "qtbase",
@@ -467,11 +464,11 @@
     },
     {
       "name": "simdutf",
-      "version": "9.3.3#0"
+      "version": "9.5.0#0"
     },
     {
       "name": "skia",
-      "version": "148#0"
+      "version": "148#3"
     },
     {
       "name": "sparkle",
@@ -501,10 +498,6 @@
     {
       "name": "vulkan-memory-allocator",
       "version": "3.5.0#0"
-    },
-    {
-      "name": "woff2",
-      "version": "1.0.2#5"
     },
     {
       "name": "wuffs",

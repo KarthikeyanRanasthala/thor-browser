@@ -1,0 +1,172 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! Where placing a list puts each of its parts, and why it gives a part no layer of its own.
+
+use crate::display_list::commands::{EffectNodeIndex, SpatialNodeIndex};
+use crate::display_list::layers::{LayerPlacement, WhyCompositorCannotCompositeEffect, media_name};
+use crate::display_list::reach::Reach;
+use crate::display_list::storage::{DisplayListStorage, ListChunk, ListSpan, RunIndexInChunk, RunIndexInList};
+use crate::display_list::summary::LiveContent;
+use libgfx_rust::IntRect;
+
+/// A node whose values the compositor animates: a spatial node it transforms, or an effect node whose opacity or
+/// filter it changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnimatedNode {
+    Transform(SpatialNodeIndex),
+    Effect(EffectNodeIndex),
+}
+
+/// Why what the compositor animates stays in the tiles of the layers around it, which it keys anew as it changes,
+/// rather than getting layers of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhyAnimationHasNoLayer {
+    InsideAnEffectTheCompositorCannotComposite(WhyCompositorCannotCompositeEffect),
+    ItsFilterSpreadsWhatItFilters,
+    ItReadsWhatIsBelowIt,
+    ItHoldsAnEffectThatReadsWhatIsBelowIt,
+    SortedByDepthInA3DSortingContext,
+    NothingBoundsWhereItMoves,
+    MoreAnimationsThanLayersFor,
+}
+
+impl std::fmt::Display for WhyAnimationHasNoLayer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            WhyAnimationHasNoLayer::InsideAnEffectTheCompositorCannotComposite(why) => {
+                return write!(formatter, "inside a {why}");
+            }
+            WhyAnimationHasNoLayer::ItsFilterSpreadsWhatItFilters => "its filter spreads what it filters",
+            WhyAnimationHasNoLayer::ItReadsWhatIsBelowIt => "it reads what is below it",
+            WhyAnimationHasNoLayer::ItHoldsAnEffectThatReadsWhatIsBelowIt => {
+                "it holds an effect that reads what is below it"
+            }
+            WhyAnimationHasNoLayer::SortedByDepthInA3DSortingContext => "sorted by depth in a 3D sorting context",
+            WhyAnimationHasNoLayer::NothingBoundsWhereItMoves => "nothing bounds where it moves",
+            WhyAnimationHasNoLayer::MoreAnimationsThanLayersFor => "past the most animations that get layers",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhyMediaHasNoLayer {
+    DrawnInsideAnotherCommand,
+    ReplayedWithBackdrop,
+    UnderTransformThatIsNot2DAffine,
+    DrawsNothingVisible,
+    MoreMediaThanLayersFor,
+    SortedByDepthInA3DSortingContext,
+    InsideAnEffectTheCompositorCannotComposite(WhyCompositorCannotCompositeEffect),
+    InsideAnEffectThatPushesALayerAtReplay,
+    MovesWithinItsSpace,
+    CanvasIsStill,
+}
+
+impl std::fmt::Display for WhyMediaHasNoLayer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            WhyMediaHasNoLayer::ReplayedWithBackdrop => "replayed with content that reads its backdrop",
+            WhyMediaHasNoLayer::DrawnInsideAnotherCommand => "drawn inside another command",
+            WhyMediaHasNoLayer::UnderTransformThatIsNot2DAffine => "under a transform that is not 2D affine",
+            WhyMediaHasNoLayer::DrawsNothingVisible => "draws nothing visible",
+            WhyMediaHasNoLayer::MoreMediaThanLayersFor => "past the most media that get layers",
+            WhyMediaHasNoLayer::SortedByDepthInA3DSortingContext => "sorted by depth in a 3D sorting context",
+            WhyMediaHasNoLayer::InsideAnEffectTheCompositorCannotComposite(why) => {
+                return write!(formatter, "inside a {why}");
+            }
+            WhyMediaHasNoLayer::InsideAnEffectThatPushesALayerAtReplay => {
+                "inside an effect that pushes a layer at replay"
+            }
+            WhyMediaHasNoLayer::MovesWithinItsSpace => "moves within its space",
+            WhyMediaHasNoLayer::CanvasIsStill => "a canvas that has shown the same content for a while",
+        })
+    }
+}
+
+/// Why the compositor composites the layers of an effect's content inside the effect, as a replay of the list
+/// composites the effect, rather than tiles holding the effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhyEffectIsComposited {
+    ItReadsWhatItsOwnLayerDoesNotHold,
+    ItsBackdropFilterReadsPastTheEdgeOfTheFrame,
+    ItFiltersThePageBelowIt,
+    ItHoldsAnEffectTheCompositorComposites,
+    ItHoldsMedia(LiveContent),
+    TheCompositorAnimatesIt,
+    ItHoldsContentInAnotherSpace,
+    ItsContentHasDifferentCompositeClips,
+}
+
+impl std::fmt::Display for WhyEffectIsComposited {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            WhyEffectIsComposited::ItReadsWhatItsOwnLayerDoesNotHold => "it reads what its own layer does not hold",
+            WhyEffectIsComposited::ItsBackdropFilterReadsPastTheEdgeOfTheFrame => {
+                "its backdrop filter reads past the edge of the frame"
+            }
+            WhyEffectIsComposited::ItFiltersThePageBelowIt => "it filters the page below it",
+            WhyEffectIsComposited::ItHoldsAnEffectTheCompositorComposites => {
+                "it holds an effect the compositor composites"
+            }
+            WhyEffectIsComposited::ItHoldsMedia(content) => {
+                return write!(formatter, "it holds a {} with a layer of its own", media_name(*content));
+            }
+            WhyEffectIsComposited::TheCompositorAnimatesIt => "the compositor animates it",
+            WhyEffectIsComposited::ItsContentHasDifferentCompositeClips => "its content has different composite clips",
+            WhyEffectIsComposited::ItHoldsContentInAnotherSpace => "it holds content in another raster space",
+        })
+    }
+}
+
+/// Raster coordinates, clips and bounds of one display-list run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacedRun {
+    pub location: LayerPlacement,
+    /// Where it can show in the space's raster coordinates, under the values the frame shows, except that content
+    /// that moves on its own is taken to be anywhere its fixed clips let it show.
+    pub reach: IntRect,
+    pub moves_within_space: bool,
+    /// Whether this run contributes to the backdrop inside the root isolation effect.
+    pub paints_within_root_group: bool,
+}
+
+/// The index of a content in `ListPlacement::placed_media`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PlacedMediaIndex(pub usize);
+
+/// Live content that is a layer of its own, alone in its run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacedMedia {
+    pub content: LiveContent,
+    /// How many drawings of the same content are painted before it.
+    pub ordinal: u32,
+    pub record_span: ListSpan,
+    pub run_index: RunIndexInList,
+    /// Where it can show, in the raster coordinates of its run's space.
+    pub reach: IntRect,
+}
+
+impl PlacedMedia {
+    pub(crate) fn chunk_and_run<'a>(&self, list: &'a DisplayListStorage) -> (&'a ListChunk, RunIndexInChunk) {
+        list.run_in_known_chunk(self.record_span.begin.chunk_index, self.run_index)
+    }
+}
+
+/// Where each part of a list is placed at the spaces a tree offers, under the values a frame shows. What it decides
+/// holds for every sample of the animations of the tree.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ListPlacement {
+    pub runs: Vec<PlacedRun>,
+    /// In paint order.
+    pub placed_media: Vec<PlacedMedia>,
+    pub media_without_layers: Vec<(LiveContent, WhyMediaHasNoLayer)>,
+    pub animations_without_layers: Vec<(AnimatedNode, WhyAnimationHasNoLayer)>,
+    /// The reason and backdrop-read bounds for each group. Group zero is the root and has no effect.
+    pub composited_effects_by_group_index: Vec<Option<(WhyEffectIsComposited, Reach<IntRect>)>>,
+    /// The nodes that read the backdrop of a backdrop filter or a blend mode, in paint order.
+    pub backdrop_readers_in_paint_order: Vec<EffectNodeIndex>,
+}

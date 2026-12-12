@@ -23,10 +23,11 @@ public:
     static GC::Ref<RTCRtpSender> create(GC::Ref<RTCPeerConnection>, u64 sender_id, u32 ssrc);
     virtual ~RTCRtpSender() override;
 
+    static Optional<RTCRtpCapabilities> get_capabilities(Utf16View kind);
+
     GC::Ptr<MediaCapture::MediaStreamTrack> track() const { return m_track; }
     void set_track(GC::Ptr<MediaCapture::MediaStreamTrack> track);
 
-    Vector<Utf16String> const& associated_media_stream_ids() const { return m_associated_media_stream_ids; }
     void set_associated_media_stream_ids(Vector<Utf16String> ids) { m_associated_media_stream_ids = move(ids); }
 
     RTCRtpSenderTransform transform() const;
@@ -44,9 +45,7 @@ public:
 
 private:
     explicit RTCRtpSender(GC::Ref<RTCPeerConnection>, u64 sender_id, u32 ssrc);
-    virtual void visit_edges(JS::Cell::Visitor&) override;
-
-    JS::Realm& relevant_realm() const;
+    virtual void visit_edges(Cell::Visitor&) override;
 
     GC::Ref<RTCPeerConnection> m_connection;
     u64 m_sender_id { 0 };
@@ -61,7 +60,7 @@ private:
     Vector<RTCRtpEncodingParameters> m_send_encodings;
     // [[LastReturnedParameters]]
     Optional<RTCRtpSendParameters> m_last_returned_parameters;
-    GC::Ptr<Bindings::Wrappable> m_transform;
+    RTCRtpSenderTransform m_transform { Empty {} };
 };
 
 }

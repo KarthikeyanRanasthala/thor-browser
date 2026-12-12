@@ -20,6 +20,7 @@
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/XHR/FormDataEntry.h>
+#include <LibWebCommon/HTML/FocusTrigger.h>
 #include <LibWebCommon/PixelUnits.h>
 #include <LibWebCommon/WebIDL/Types.h>
 
@@ -32,120 +33,48 @@ enum class SelectionDirection : u8 {
     None,
 };
 
-using SelectionMode = Bindings::SelectionMode;
-
-using ValidityStateFlags = Bindings::ValidityStateFlags;
-
+// OPTIMIZATION: HTMLElement is the only subclass, which declares the virtual functions of form-associated elements that
+//               its subclasses override, and which this reaches with a static cast. So this has no virtual functions,
+//               and adds no vtable pointer to every HTML element.
 class WEB_API FormAssociatedElement {
 public:
     // NB: FACE stands for form-associated custom element.
     using FACESubmissionValue = Variant<GC::Ref<FileAPI::File>, Utf16String, GC::RootVector<XHR::FormDataEntry>, Empty>;
 
-    virtual bool is_form_associated_element() const;
-
     HTMLFormElement* form();
     HTMLFormElement const* form() const;
 
-    void set_form(HTMLFormElement*);
-
-    void element_id_changed(Badge<DOM::Document>);
-    void element_with_id_was_added_or_removed(Badge<DOM::Document>);
-
     bool enabled() const;
-
-    void set_parser_inserted(Badge<HTMLParser>);
 
     static void reposition_associated_elements_after_move(Badge<DOM::Element>, DOM::Node& moved_subtree_root);
 
-    // https://html.spec.whatwg.org/multipage/forms.html#category-listed
-    virtual bool is_listed() const;
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-submit
-    virtual bool is_submittable() const;
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-reset
-    virtual bool is_resettable() const;
-
-    // https://html.spec.whatwg.org/multipage/forms.html#category-autocapitalize
-    virtual bool is_autocapitalize_and_autocorrect_inheriting() const { return false; }
-
     // https://html.spec.whatwg.org/multipage/forms.html#concept-button
-    virtual bool is_button() const { return false; }
+    // NB: libweb_rust works out whether an element is a button, see Rust/src/html/button.rs.
+    bool is_button() const;
 
     // https://html.spec.whatwg.org/multipage/forms.html#concept-submit-button
-    virtual bool is_submit_button() const { return false; }
+    // NB: libweb_rust works out whether an element is a submit button, see Rust/src/html/form_controls.rs.
+    bool is_submit_button() const;
 
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#check-validity-steps
-    bool check_validity_steps();
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#report-validity-steps
-    bool report_validity_steps();
-
+    // NB: libweb_rust runs the constraint validation of submittable elements, see Rust/src/html/constraint_validation.rs.
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#candidate-for-constraint-validation
     bool is_candidate_for_constraint_validation() const;
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fv-valid
     bool satisfies_its_constraints() const;
 
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fs-novalidate
-    bool novalidate_state() const;
+    // NB: These call the virtual functions of the same names that HTMLElement declares.
+    Utf16String form_value() const;
+    Optional<Utf16String> optional_value() const;
+    void clear_algorithm();
+    bool is_mutable() const;
 
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure/#definitions
-    virtual bool suffering_from_being_missing() const;
-    virtual bool suffering_from_a_type_mismatch() const;
-    virtual bool suffering_from_a_pattern_mismatch() const;
-    virtual bool suffering_from_being_too_long() const;
-    virtual bool suffering_from_being_too_short() const;
-    virtual bool suffering_from_an_underflow() const;
-    virtual bool suffering_from_an_overflow() const;
-    virtual bool suffering_from_a_step_mismatch() const;
-    virtual bool suffering_from_bad_input() const;
-    bool suffering_from_a_custom_error() const;
+    Optional<Utf16String> optional_value_from_rust() const;
 
-    virtual Utf16String form_value() const { return {}; }
-    virtual Optional<Utf16String> optional_value() const { VERIFY_NOT_REACHED(); }
-
-    virtual HTMLElement& form_associated_element_to_html_element() = 0;
+    HTMLElement& form_associated_element_to_html_element();
     HTMLElement const& form_associated_element_to_html_element() const { return const_cast<FormAssociatedElement&>(*this).form_associated_element_to_html_element(); }
 
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-reset-control
-    virtual void reset_algorithm();
-
-    virtual void clear_algorithm();
-
-    Utf16String form_action() const;
-    void set_form_action(Utf16View);
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-cva-reportvalidity
-    bool report_validity();
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-cva-checkvalidity
-    bool check_validity();
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-cva-willvalidate
-    bool will_validate() const;
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-cva-validationmessage
-    Utf16String validation_message() const;
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-cva-validity
-    GC::Ref<ValidityState const> validity() const;
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-cva-setcustomvalidity
-    void set_custom_validity(Utf16String error);
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#mutability
-    virtual bool is_mutable() const { return true; }
-
-    void reset_form_owner();
-
-    void update_face_disabled_state();
-
-    ValidityStateFlags const& face_validity_flags() const;
-    void set_face_validity_flags(Badge<ElementInternals>, ValidityStateFlags const& value);
-
-    Utf16String const& face_validation_message() const;
-    void set_face_validation_message(Badge<ElementInternals>, Utf16View value);
+    bool show_validation_message();
 
     void set_face_validation_anchor(Badge<ElementInternals>, GC::Ptr<HTMLElement> value);
 
@@ -154,32 +83,17 @@ public:
 
     void set_face_state(Badge<ElementInternals>, FACESubmissionValue const& value);
 
-    void set_custom_validity_error_message(Badge<ElementInternals>, Utf16View value);
-
 protected:
     FormAssociatedElement() = default;
-    virtual ~FormAssociatedElement() = default;
+    ~FormAssociatedElement() = default;
 
-    virtual void form_associated_element_was_inserted();
-    virtual void form_associated_element_was_removed(DOM::Node*);
-    virtual void form_associated_element_was_moved(GC::Ptr<DOM::Node>);
-    virtual void form_associated_element_form_owner_changed();
-    virtual void form_associated_element_attribute_changed(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&);
-
-    void form_node_was_inserted();
-    void form_node_was_removed();
-    void form_node_was_moved();
-    void form_node_attribute_changed(Utf16FlyString const&, Optional<Utf16String> const&);
     void submit_button_state_changed();
 
     struct FACERareData {
         AK_ALLOC_WITH_KMALLOC;
 
-        ValidityStateFlags validity_flags {};
-
-        // https://html.spec.whatwg.org/multipage/custom-elements.html#face-validation-message
-        // Each form-associated custom element has a validation message string. It is the empty string initially.
-        Utf16String validation_message;
+        // NB: libweb_rust keeps the validity flags and the validation message, see
+        //     Rust/src/html/constraint_validation.rs.
 
         // https://html.spec.whatwg.org/multipage/custom-elements.html#face-validation-anchor
         // Each form-associated custom element has a validation anchor element. It is null initially.
@@ -194,97 +108,65 @@ protected:
         // Each form-associated custom element has state. The initial value is null, and it can be null, a string, a File,
         // or a list of entries.
         FACESubmissionValue state;
-
-        // AD-HOC: Cache the disabled state to detect changes and enqueue formDisabledCallback.
-        bool disabled_state { false };
     };
 
+    // NB: libweb_rust keeps the form owner, the parser inserted flag and the custom validity error message, see
+    //     Rust/src/html/form_owner.rs and Rust/src/html/constraint_validation.rs.
     struct RareData {
-        void visit_edges(JS::Cell::Visitor&);
-
-        GC::Weak<HTMLFormElement> form;
-
-        // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#parser-inserted-flag
-        bool parser_inserted { false };
-
-        bool in_associated_elements_list { false };
+        void visit_edges(GC::Cell::Visitor&);
 
         // State used only by form-associated custom elements.
         OwnPtr<FACERareData> face_rare_data;
-
-        // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#custom-validity-error-message
-        Utf16String custom_validity_error_message;
     };
-
-    virtual RareData* form_associated_rare_data() = 0;
-    virtual RareData const* form_associated_rare_data() const = 0;
-    virtual RareData& ensure_form_associated_rare_data() = 0;
 
 private:
     FACERareData const& face_rare_data() const;
     FACERareData& ensure_face_rare_data();
 };
 
-enum class SelectionSource {
+// NB: libweb_rust has these in the same order, see Rust/src/html/text_control.rs.
+enum class SelectionSource : u8 {
     UI,
     DOM,
     // The selection moved because the value changed, as when an edit or the value setter moves the cursor.
     ValueChange,
 };
 
+// NB: libweb_rust keeps the selection of a text control and runs the APIs of the selection, see
+//     Rust/src/html/text_control.rs. C++ keeps the user interface of the selection: its cursor movement, its rendering
+//     and its events.
 class WEB_API FormAssociatedTextControlElement
     : public InputEventsTarget {
 public:
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-textarea/input-relevant-value
-    virtual Utf16String relevant_value() const = 0;
-    virtual WebIDL::ExceptionOr<void> set_relevant_value(Utf16View) = 0;
-    virtual Optional<Utf16String> selected_text_for_stringifier() const;
+    Utf16String relevant_value() const;
+    Optional<Utf16String> selected_text_for_stringifier() const;
 
-    virtual void set_dirty_value_flag(bool flag) = 0;
+    // NB: Whether the selectionStart and selectionEnd IDL attributes apply to the element.
+    bool selection_applies() const;
 
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-select
-    WebIDL::ExceptionOr<void> select();
+    WebIDL::UnsignedLong selection_start() const { return min(m_text_control_core.selection_start, m_text_control_core.selection_end); }
+    WebIDL::UnsignedLong selection_end() const { return max(m_text_control_core.selection_start, m_text_control_core.selection_end); }
+    WebIDL::UnsignedLong selection_focus_offset() const { return m_text_control_core.selection_end; }
+    SelectionDirection selection_direction_state() const { return static_cast<SelectionDirection>(m_text_control_core.selection_direction); }
 
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionstart
-    Optional<WebIDL::UnsignedLong> selection_start_binding() const;
-    WebIDL::ExceptionOr<void> set_selection_start_binding(Optional<WebIDL::UnsignedLong> const&);
-    WebIDL::UnsignedLong selection_start() const;
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectionend
-    Optional<WebIDL::UnsignedLong> selection_end_binding() const;
-    WebIDL::ExceptionOr<void> set_selection_end_binding(Optional<WebIDL::UnsignedLong> const&);
-    WebIDL::UnsignedLong selection_end() const;
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-selectiondirection
-    Optional<Utf16FlyString> selection_direction() const;
-    void set_selection_direction(Optional<Utf16String> const& direction);
-    WebIDL::ExceptionOr<void> set_selection_direction_binding(Utf16View direction);
-    WebIDL::ExceptionOr<void> set_selection_direction_binding(Optional<Utf16String> const& direction);
-    SelectionDirection selection_direction_state() const { return m_selection_direction; }
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setrangetext
-    WebIDL::ExceptionOr<void> set_range_text_binding(Utf16View replacement);
-    WebIDL::ExceptionOr<void> set_range_text_binding(Utf16View replacement, WebIDL::UnsignedLong start, WebIDL::UnsignedLong end, Bindings::SelectionMode = Bindings::SelectionMode::Preserve);
-    WebIDL::ExceptionOr<void> set_range_text(Utf16String const& replacement);
-    WebIDL::ExceptionOr<void> set_range_text(Utf16View replacement, WebIDL::UnsignedLong start, WebIDL::UnsignedLong end, Bindings::SelectionMode = Bindings::SelectionMode::Preserve, SelectionSource = SelectionSource::DOM);
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setselectionrange
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#set-the-selection-range
     void set_the_selection_range(Optional<WebIDL::UnsignedLong> start, Optional<WebIDL::UnsignedLong> end, SelectionDirection direction = SelectionDirection::None, SelectionSource source = SelectionSource::DOM);
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setselectionrange
     WebIDL::ExceptionOr<void> set_selection_range(Optional<WebIDL::UnsignedLong> start, Optional<WebIDL::UnsignedLong> end, Optional<Utf16String> const& direction);
 
     // https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
-    bool has_scheduled_selectionchange_event() const { return m_has_scheduled_selectionchange_event; }
-    void set_scheduled_selectionchange_event(bool value) { m_has_scheduled_selectionchange_event = value; }
+    bool has_scheduled_selectionchange_event() const { return has_text_control_flag(DOM::RustFFI::TEXT_CONTROL_HAS_SCHEDULED_SELECTIONCHANGE_EVENT); }
+    void set_scheduled_selectionchange_event(bool value) { set_text_control_flag(DOM::RustFFI::TEXT_CONTROL_HAS_SCHEDULED_SELECTIONCHANGE_EVENT, value); }
 
     virtual HTMLElement& text_control_to_html_element() = 0;
     HTMLElement const& text_control_to_html_element() const { return const_cast<FormAssociatedTextControlElement&>(*this).text_control_to_html_element(); }
 
-    virtual void did_edit_text_node(Utf16FlyString const& input_type, Optional<Utf16String> const& data, Utf16View previous_value) = 0;
-
-    virtual GC::Ptr<DOM::Text> form_associated_element_to_text_node() = 0;
-    virtual GC::Ptr<DOM::Text const> form_associated_element_to_text_node() const { return const_cast<FormAssociatedTextControlElement&>(*this).form_associated_element_to_text_node(); }
+    GC::Ptr<DOM::Text> form_associated_element_to_text_node() { return m_text_node; }
+    // The text node that shows the value, which a control that makes it only when it is needed makes here.
+    virtual GC::Ptr<DOM::Text> ensure_text_node() { return m_text_node; }
+    GC::Ptr<DOM::Text const> form_associated_element_to_text_node() const { return m_text_node; }
 
     virtual GC::Ptr<DOM::Element> text_control_scroll_container() = 0;
 
@@ -316,45 +198,67 @@ public:
     // NB: Edits that script makes with execCommand() reveal the cursor in the next rendering update instead of right
     //     away, so that a run of them lays out the text control once instead of after each edit. A pending reveal is
     //     made right away if the control loses focus or script moves its selection before that rendering update.
-    enum class CursorRevealAfterEdit : u8 {
-        Immediately,
-        InNextRenderingUpdate,
-    };
-    void set_cursor_reveal_after_edit(CursorRevealAfterEdit reveal) { m_cursor_reveal_after_edit = reveal; }
     void reveal_cursor_if_pending();
+
+    // NB: libweb_rust runs these for the element, see Rust/src/dom/hooks.rs.
+    void run_text_control_step(DOM::RustFFI::TextControlStep, bool flag, SelectionSource);
+    static void will_fire_user_edit_input_event(DOM::Node* control, bool data_changed);
+    static void did_fire_user_edit_input_event(DOM::Node* control);
+
+    // https://w3c.github.io/webauthn/#GetAssn-ConditionalMediation-Interact-FormControl
+    // NB: The browser process holds the request with conditional mediation, if the document has one, and offers the
+    //     credentials for it when the user interacts with a form control that has the "webauthn" token.
+    void user_interacted_with_web_authentication_field();
+    void web_authentication_field_received_focus(FocusTrigger);
+    void conditional_web_authentication_request_started();
 
 protected:
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-textarea/input-relevant-value
     void relevant_value_was_changed();
 
+    // NB: libweb_rust keeps the value, the selection and the flags of a text control in its core, see
+    //     Rust/src/html/text_control.rs.
+    bool has_text_control_flag(u16 flag) const { return m_text_control_core.flags & flag; }
+    void set_text_control_flag(u16 flag, bool value)
+    {
+        if (value)
+            m_text_control_core.flags |= flag;
+        else
+            m_text_control_core.flags &= ~flag;
+    }
+
+    // NB: This is the first member, so that it starts right after the pointer to the table of virtual functions, where
+    //     libweb_rust finds it.
+    DOM::RustFFI::TextControlCore m_text_control_core {
+        .value = {},
+        .flags = 0,
+        .selection_direction = DOM::RustFFI::SELECTION_DIRECTION_NONE,
+        .selection_end_affinity = DOM::RustFFI::TEXT_AFFINITY_DOWNSTREAM,
+        .selection_start = 0,
+        .selection_end = 0,
+        .line_move_inline_coordinate = 0,
+    };
+
+    void visit_edges(GC::Cell::Visitor&);
+
+    // NB: libweb_rust finds this right after the core, see Rust/src/html/text_control.rs.
+    GC::Ptr<DOM::Text> m_text_node;
+
 private:
-    virtual GC::Ref<JS::Cell> as_cell() override;
+    virtual GC::Ref<GC::Cell> as_cell() override;
+
+    TextAffinity selection_end_affinity() const { return static_cast<TextAffinity>(m_text_control_core.selection_end_affinity); }
+    Optional<CSSPixels> line_move_inline_coordinate() const;
+    void set_line_move_inline_coordinate(Optional<CSSPixels>);
 
     void collapse_selection_to_offset(size_t, TextAffinity = TextAffinity::Downstream);
     void move_selection_end_to(size_t offset, TextAffinity, CollapseSelection);
+    void move_cursor(DOM::RustFFI::TextControlCaretMovement, CollapseSelection);
     void move_cursor_by_page(bool forward, CollapseSelection);
     void move_cursor_on_lines(Layout::RustFFI::FfiTextCaretMovement, CollapseSelection, CSSPixels page_distance = 0);
     void scroll_cursor_into_view();
     void reveal_cursor_after_edit();
     void selection_was_changed(SelectionSource);
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-textarea/input-selection
-    WebIDL::UnsignedLong m_selection_start { 0 };
-    WebIDL::UnsignedLong m_selection_end { 0 };
-    SelectionDirection m_selection_direction { SelectionDirection::None };
-
-    // Disambiguates which visual line the selection end renders on when it sits at a soft wrap boundary.
-    TextAffinity m_selection_end_affinity { TextAffinity::Downstream };
-
-    // The inline coordinate that consecutive moves of the selection end to other lines keep, until the selection changes
-    // another way.
-    Optional<CSSPixels> m_line_move_inline_coordinate;
-
-    // https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
-    bool m_has_scheduled_selectionchange_event { false };
-
-    CursorRevealAfterEdit m_cursor_reveal_after_edit { CursorRevealAfterEdit::Immediately };
-    bool m_has_pending_cursor_reveal { false };
 };
 
 }

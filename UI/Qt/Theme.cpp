@@ -18,10 +18,21 @@
 namespace Ladybird::Theme {
 
 static WebView::ThemePreference s_interface_theme { WebView::ThemePreference::System };
+static Optional<bool> s_desktop_prefers_dark;
 
 void set_interface_theme(WebView::ThemePreference theme)
 {
     s_interface_theme = theme;
+}
+
+void set_desktop_prefers_dark(Optional<bool> prefers_dark)
+{
+    s_desktop_prefers_dark = prefers_dark;
+}
+
+Optional<bool> desktop_prefers_dark()
+{
+    return s_desktop_prefers_dark;
 }
 
 bool is_dark()
@@ -38,6 +49,8 @@ bool is_dark()
     auto color_scheme = QGuiApplication::styleHints()->colorScheme();
     if (color_scheme != Qt::ColorScheme::Unknown)
         return color_scheme == Qt::ColorScheme::Dark;
+    if (s_desktop_prefers_dark.has_value())
+        return *s_desktop_prefers_dark;
     return QGuiApplication::palette().color(QPalette::Window).lightness() < 128;
 }
 
@@ -200,6 +213,25 @@ static PanelColors const dark_panel {
     .edge = rgba(255, 255, 255, 0.12),
     .link = rgb(0x6aa8ff),
     .warning = rgb(0xf2a33a),
+    .badge_background = rgba(150, 110, 255, 0.22),
+    .badge_text = rgb(0xc9b5ff),
+    .information = rgba(10, 122, 255, 0.22),
+};
+
+static PanelColors const private_panel {
+    .surface = private_chrome.field_focused,
+    .text = private_chrome.text,
+    .body = private_chrome.icon,
+    .muted = private_chrome.muted,
+    .shortcut = private_chrome.muted,
+    .separator = rgb(0x54476d),
+    .separator_soft = rgb(0x4a3d63),
+    .control = rgba(255, 255, 255, 0.10),
+    .pressed = rgba(255, 255, 255, 0.14),
+    .page = private_chrome.toolbar,
+    .edge = rgba(255, 255, 255, 0.12),
+    .link = rgb(0x6aa8ff),
+    .warning = private_chrome.warning,
     .badge_background = rgba(150, 110, 255, 0.22),
     .badge_text = rgb(0xc9b5ff),
     .information = rgba(10, 122, 255, 0.22),
@@ -415,6 +447,16 @@ PanelColors const& panel()
     return is_dark() ? s_dark_panel : s_light_panel;
 }
 
+PanelColors const& panel(QPalette const& palette)
+{
+    return is_private(palette) ? private_panel : panel();
+}
+
+PanelColors const& panel(QWidget const& widget)
+{
+    return panel(chrome_palette(widget));
+}
+
 struct AccentColor {
     int hue;
     QColor light;
@@ -558,15 +600,32 @@ QColor selected_row()
     return is_dark() ? rgb(0x2463b8) : primary();
 }
 
-// A tinted theme's logomark clears 4.5:1 on both the strip and the toolbar, as the Ladybird button sits on either,
-// depending on where the tabs are.
-QColor logomark()
+// The logomark clears 3:1 on both the strip and the toolbar, and 4.5:1 in a tinted theme, as the Ladybird button sits
+// on either, depending on where the tabs are.
+LogomarkColors logomark()
 {
-    if (!s_color_theme.accent.has_value())
-        return is_dark() ? rgb(0xa684ff) : rgb(0x4b22ad);
     auto adjustment = is_dark() ? Adjustment::Lighten : Adjustment::Darken;
-    auto color = with_contrast(*s_color_theme.accent, chrome().strip, 4.5f, adjustment);
-    return with_contrast(color, chrome().toolbar, 4.5f, adjustment);
+    auto with_contrast_on_chrome = [&](QColor color, float minimum_ratio) {
+        color = with_contrast(color, chrome().strip, minimum_ratio, adjustment);
+        return with_contrast(color, chrome().toolbar, minimum_ratio, adjustment);
+    };
+    if (!s_color_theme.accent.has_value()) {
+        if (is_dark())
+            return { with_contrast_on_chrome(rgb(0x8fa8ff), 3), with_contrast_on_chrome(rgb(0xb68cff), 3) };
+        return { with_contrast_on_chrome(rgb(0x301c7b), 3), with_contrast_on_chrome(rgb(0x8966e4), 3) };
+    }
+    auto color = with_contrast_on_chrome(*s_color_theme.accent, 4.5f);
+    return { color, color };
+}
+
+// A favicon in a single color takes the color of the chrome's icons, and clears 3:1 on both the strip and the toolbar,
+// as a tab sits on either.
+QColor single_color_favicon(QWidget const& widget)
+{
+    auto const& colors = chrome(widget);
+    auto adjustment = colors.toolbar.lightnessF() < 0.5f ? Adjustment::Lighten : Adjustment::Darken;
+    auto color = with_contrast(colors.icon, colors.strip, 3, adjustment);
+    return with_contrast(color, colors.toolbar, 3, adjustment);
 }
 
 }

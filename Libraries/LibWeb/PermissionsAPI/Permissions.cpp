@@ -5,8 +5,6 @@
  */
 
 #include <LibGC/Heap.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -19,6 +17,8 @@ namespace Web::PermissionsAPI {
 
 Optional<Web::Permissions::PermissionName> permission_name_from(Utf16View name)
 {
+    if (name == "camera"_utf16)
+        return Web::Permissions::PermissionName::Camera;
     if (name == "geolocation"_utf16)
         return Web::Permissions::PermissionName::Geolocation;
     if (name == "microphone"_utf16)
@@ -31,6 +31,8 @@ Optional<Web::Permissions::PermissionName> permission_name_from(Utf16View name)
 static Optional<PermissionsPolicy::PolicyControlledFeature> policy_controlled_feature_for(Web::Permissions::PermissionName name)
 {
     switch (name) {
+    case Web::Permissions::PermissionName::Camera:
+        return PermissionsPolicy::PolicyControlledFeature::Camera;
     case Web::Permissions::PermissionName::Geolocation:
         return PermissionsPolicy::PolicyControlledFeature::Geolocation;
     case Web::Permissions::PermissionName::Microphone:
@@ -67,13 +69,13 @@ static void store_permission_decision(Web::Permissions::PermissionName name, HTM
     PermissionStore::the().set_permission_store_entry(name, key, current_state);
 
     // 7. Queue a task on the current settings object's responsible event loop to set a permission store entry with descriptor, key, and current state.
-    HTML::queue_global_task(HTML::Task::Source::Permissions, settings.global_object(), GC::create_function(GC::Heap::the(), GC::captures(name, key, current_state), [](auto& name, auto& key, auto& current_state) {
+    HTML::queue_global_task(HTML::Task::Source::Permissions, settings, GC::create_function(GC::Heap::the(), GC::captures(name, key, current_state), [](auto& name, auto& key, auto& current_state) {
         PermissionStore::the().set_permission_store_entry(name, key, current_state);
     }));
 }
 
 // https://w3c.github.io/permissions/#dfn-request-permission-to-use
-void request_permission_with_user_prompt(Web::Permissions::PermissionName name, HTML::EnvironmentSettingsObject& settings, PermissionDecisionCallback on_decided)
+void request_permission_with_user_prompt(Web::Permissions::PermissionName name, HTML::EnvironmentSettingsObject& settings, PermissionDecisionCallback on_decided, DeviceIsNamed device_is_named)
 {
     // 1. Let current state be the descriptor's permission state.
     auto current_state = permission_state(name, settings);
@@ -86,7 +88,7 @@ void request_permission_with_user_prompt(Web::Permissions::PermissionName name, 
 
     // 3. Ask the user for express permission for the calling algorithm to use the powerful feature described by descriptor.
     // NB: Only windows have a page to ask through; a worker's request is denied.
-    auto* window = HTML::window_from_global_object(settings.global_object());
+    auto* window = as_if<HTML::Window>(settings.global_object_impl());
     if (!window) {
         on_decided->function()(PermissionState::Denied);
         return;
@@ -113,7 +115,7 @@ void request_permission_with_user_prompt(Web::Permissions::PermissionName name, 
         on_decided->function()(current_state);
     });
 
-    window->page().request_permission(window->associated_document().id(), Utf16String::from_utf8(Web::Permissions::to_string(name)), settle);
+    window->page().request_permission(window->associated_document().id(), Utf16String::from_utf8(Web::Permissions::to_string(name)), device_is_named == DeviceIsNamed::Yes, settle);
 }
 
 // https://w3c.github.io/permissions/#dfn-permission-state
@@ -131,7 +133,7 @@ PermissionState permission_state(Web::Permissions::PermissionName name, Optional
 
     // 4. If there exists a policy-controlled feature for feature and settings' relevant global object has an associated Document run the following step:
     auto policy_controlled_feature = policy_controlled_feature_for(feature);
-    if (auto* window = HTML::window_from_global_object(settings_object.global_object()); policy_controlled_feature.has_value() && window) {
+    if (auto* window = as_if<HTML::Window>(settings_object.global_object_impl()); policy_controlled_feature.has_value() && window) {
         // 1. Let document be settings' relevant global object's associated Document.
         auto& document = window->associated_document();
 
@@ -152,26 +154,27 @@ PermissionState permission_state(Web::Permissions::PermissionName name, Optional
         return entry.release_value().state;
 
     // 8. Return the PermissionState enum value that represents the permission state of feature, taking into account any permission state constraints for descriptor's name.
-    auto& page = Bindings::principal_host_defined_page(settings_object.realm());
+    auto& page = settings_object.page();
     return permission_state_from(PermissionStore::the().state_for(feature, key, page));
 }
 
 extern "C" {
-Permissions* web_rust_permissions_api_create_permissions(JSVM*);
+Permissions* web_rust_permissions_api_create_permissions();
 u8 web_permissions_api_permission_state(HTML::EnvironmentSettingsObject*, u8 name);
-void web_permissions_api_request_permission_to_use(HTML::EnvironmentSettingsObject*, u8 name, GC::Cell* cell, void (*steps)(JSVM*, void*, u8));
+void web_permissions_api_request_permission_to_use(HTML::EnvironmentSettingsObject*, u8 name, GC::Cell* cell, void (*steps)(void*, u8));
 }
 
-static_assert(to_underlying(Web::Permissions::PermissionName::Geolocation) == 0);
-static_assert(to_underlying(Web::Permissions::PermissionName::Microphone) == 1);
-static_assert(to_underlying(Web::Permissions::PermissionName::Notifications) == 2);
+static_assert(to_underlying(Web::Permissions::PermissionName::Camera) == 0);
+static_assert(to_underlying(Web::Permissions::PermissionName::Geolocation) == 1);
+static_assert(to_underlying(Web::Permissions::PermissionName::Microphone) == 2);
+static_assert(to_underlying(Web::Permissions::PermissionName::Notifications) == 3);
 static_assert(to_underlying(PermissionState::Granted) == 0);
 static_assert(to_underlying(PermissionState::Denied) == 1);
 static_assert(to_underlying(PermissionState::Prompt) == 2);
 
 GC::Ref<Permissions> Permissions::create()
 {
-    return *web_rust_permissions_api_create_permissions(JS::HostABI::vm_to_abi(JS::VM::the()));
+    return *web_rust_permissions_api_create_permissions();
 }
 
 u8 web_permissions_api_permission_state(HTML::EnvironmentSettingsObject* settings, u8 name)
@@ -179,10 +182,10 @@ u8 web_permissions_api_permission_state(HTML::EnvironmentSettingsObject* setting
     return to_underlying(permission_state(static_cast<Web::Permissions::PermissionName>(name), *settings));
 }
 
-void web_permissions_api_request_permission_to_use(HTML::EnvironmentSettingsObject* settings, u8 name, GC::Cell* cell, void (*steps)(JSVM*, void*, u8))
+void web_permissions_api_request_permission_to_use(HTML::EnvironmentSettingsObject* settings, u8 name, GC::Cell* cell, void (*steps)(void*, u8))
 {
     request_permission_with_user_prompt(static_cast<Web::Permissions::PermissionName>(name), *settings, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *cell }, steps), [](auto& cell, auto& steps, PermissionState state) {
-        steps(JS::HostABI::vm_to_abi(JS::VM::the()), cell.ptr(), to_underlying(state));
+        steps(cell.ptr(), to_underlying(state));
     }));
 }
 

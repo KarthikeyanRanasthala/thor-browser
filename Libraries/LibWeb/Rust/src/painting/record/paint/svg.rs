@@ -159,6 +159,24 @@ fn gradient_paint_transform(
     transform.values[4] = -mapped_bounding_box.x;
     transform.values[5] = -mapped_bounding_box.y;
     transform = multiply_affine(transform, paint_context.paint_transform);
+    // https://svgwg.org/svg2-draft/pservers.html#LinearGradientElementGradientUnitsAttribute
+    // If gradientUnits="objectBoundingBox", the user coordinate system for attributes 'x1', 'y1', 'x2' and 'y2' is
+    // established using the bounding box of the element to which the gradient is applied (see Object bounding box
+    // units) and then applying the transform specified by attribute 'gradientTransform'.
+    if gradient.description.units_are_object_bounding_box {
+        let bounding_box = paint_context.object_bounding_box;
+        transform = multiply_affine(
+            transform,
+            affine([
+                bounding_box.width,
+                0.0,
+                0.0,
+                bounding_box.height,
+                bounding_box.x,
+                bounding_box.y,
+            ]),
+        );
+    }
     if gradient.description.gradient_transform.has_value {
         transform = multiply_affine(transform, gradient.description.gradient_transform.value);
     }
@@ -168,14 +186,18 @@ fn gradient_paint_transform(
     }
 }
 
-fn gradient_paint_style(gradient: &PublishedSvgGradient, paint_context: &SvgPaintContext) -> PaintStyle {
+fn gradient_paint_style(gradient: &PublishedSvgGradient, paint_context: &SvgPaintContext) -> Option<PaintStyle> {
     let description = &gradient.description;
+    // https://svgwg.org/svg2-draft/coords.html#ObjectBoundingBoxUnits
+    // When the geometry of the applicable element has no width or height and objectBoundingBox is specified, then the
+    // given effect (e.g., a gradient or a filter) will be ignored.
     let bounding_box = paint_context.object_bounding_box;
+    if description.units_are_object_bounding_box && (bounding_box.width <= 0.0 || bounding_box.height <= 0.0) {
+        return None;
+    }
     let viewport = paint_context.viewport;
-    let point_in_bounding_box = |x: f32, y: f32| libgfx_rust::FloatPoint {
-        x: bounding_box.x + x * bounding_box.width,
-        y: bounding_box.y + y * bounding_box.height,
-    };
+    // NB: In bounding box units, the points and radii stay in the unit square, which the transform maps onto the box.
+    let point_in_bounding_box = |x: f32, y: f32| libgfx_rust::FloatPoint { x, y };
     let point_in_user_space =
         |x: crate::layout::svg_formatting_context::FfiSvgNumberPercentage,
          y: crate::layout::svg_formatting_context::FfiSvgNumberPercentage| {
@@ -197,9 +219,9 @@ fn gradient_paint_style(gradient: &PublishedSvgGradient, paint_context: &SvgPain
             let (start_center, start_radius, end_center, end_radius) = if description.units_are_object_bounding_box {
                 (
                     point_in_bounding_box(description.fx.value, description.fy.value),
-                    description.fr.value * bounding_box.width,
+                    description.fr.value,
                     point_in_bounding_box(description.cx.value, description.cy.value),
-                    description.r.value * bounding_box.width,
+                    description.r.value,
                 )
             } else {
                 (
@@ -209,7 +231,7 @@ fn gradient_paint_style(gradient: &PublishedSvgGradient, paint_context: &SvgPain
                     description.r.resolve_relative_to(viewport.width),
                 )
             };
-            PaintStyle::RadialGradient {
+            Some(PaintStyle::RadialGradient {
                 gradient_transform,
                 spread_method,
                 color_space,
@@ -218,7 +240,7 @@ fn gradient_paint_style(gradient: &PublishedSvgGradient, paint_context: &SvgPain
                 start_radius,
                 end_center,
                 end_radius,
-            }
+            })
         }
         FfiSvgGradientKind::Linear => {
             let (start_point, end_point) = if description.units_are_object_bounding_box {
@@ -232,14 +254,14 @@ fn gradient_paint_style(gradient: &PublishedSvgGradient, paint_context: &SvgPain
                     point_in_user_space(description.x2, description.y2),
                 )
             };
-            PaintStyle::LinearGradient {
+            Some(PaintStyle::LinearGradient {
                 gradient_transform,
                 spread_method,
                 color_space,
                 color_stops,
                 start_point,
                 end_point,
-            }
+            })
         }
     }
 }
@@ -250,11 +272,11 @@ pub(crate) struct SvgPaintContext {
     pub path_bounding_box: FloatRect,
     pub object_bounding_box: FloatRect,
     pub paint_transform: AffineTransform,
-    pub content_scale: libgfx_rust::FloatSize,
 }
 
 fn pattern_paint_style<O: Observer>(
     recorder: &mut PaintRecorder<'_, O>,
+    paintable: NodeSlotId,
     pattern: &PublishedSvgPattern,
     paint_context: &SvgPaintContext,
 ) -> Option<PaintStyle> {
@@ -290,26 +312,18 @@ fn pattern_paint_style<O: Observer>(
     if tile_rect.is_empty() {
         return None;
     }
-    let mut content_scale = paint_context.content_scale;
+    // Only a pattern needs the scale to size its tile. Reading it for every path would make even
+    // solid fills and gradients depend on the scales of their ancestors.
+    let mut content_scale = recorder.own_accumulated_2d_scale(paintable);
     if !(content_scale.width > 0.0 && content_scale.height > 0.0) {
         content_scale = libgfx_rust::FloatSize {
             width: 1.0,
             height: 1.0,
         };
     }
-    let device_scale = recorder.inputs.device_pixels_per_css_pixel as f32;
     let mut recorded_to_surface = AffineTransform::identity().scaled(content_scale.width, content_scale.height);
-    if !description.has_view_box {
-        let mut content_to_tile_transform = AffineTransform::identity();
-        if description.content_units_are_object_bounding_box {
-            content_to_tile_transform = AffineTransform::identity()
-                .translated(bounding_box.x * device_scale, bounding_box.y * device_scale)
-                .scaled(bounding_box.width, bounding_box.height);
-        }
-        recorded_to_surface = multiply_affine(
-            recorded_to_surface.translated(-tile_rect.x, -tile_rect.y),
-            content_to_tile_transform,
-        );
+    if !description.has_view_box && description.content_units_are_object_bounding_box {
+        recorded_to_surface = recorded_to_surface.scaled(bounding_box.width, bounding_box.height);
     }
     let tile_content_transform = affine_to_matrix(recorded_to_surface);
     let mut pattern_transform = crate::painting::display_list::commands::OptionalAffineTransform::default();
@@ -374,8 +388,8 @@ fn paint_server_style<O: Observer>(
     };
     let published = recorder.source.published_svg_paint_server(paintable, kind)?;
     match &*published {
-        PublishedSvgPaintServer::Gradient(gradient) => Some(gradient_paint_style(gradient, paint_context)),
-        PublishedSvgPaintServer::Pattern(pattern) => pattern_paint_style(recorder, pattern, paint_context),
+        PublishedSvgPaintServer::Gradient(gradient) => gradient_paint_style(gradient, paint_context),
+        PublishedSvgPaintServer::Pattern(pattern) => pattern_paint_style(recorder, paintable, pattern, paint_context),
         PublishedSvgPaintServer::None => None,
     }
 }
@@ -572,51 +586,46 @@ fn paint_path_parts<O: Observer>(
     let device_scale = recorder.inputs.device_pixels_per_css_pixel as f32;
     let paint_transform = [device_scale, 0.0, 0.0, device_scale, 0.0, 0.0];
     let segments = crate::painting::paintable_geometry::committed_svg_text_segments(recorder.source, paintable);
-    // Each part of the path to paint, with its bounding box in user units, and the glyphs of color fonts that paint
-    // along with it.
-    type Part<'a> = (
-        libgfx_rust::path::Path,
-        FloatRect,
-        &'a [crate::layout::fragment_tree::SvgColorGlyphRun],
-    );
-    let parts: Vec<Part<'_>> = match &segments {
-        Some(segments) => {
-            let range = match path_parts {
-                PathParts::BeforeChildren => {
-                    0..segments
-                        .iter()
-                        .take_while(|segment| segment.after_child.is_invalid())
-                        .count()
-                }
-                PathParts::Range(range) => range,
-            };
-            segments[range]
+    let text_parts = segments.as_ref().map_or(&[][..], |segments| {
+        let range = match path_parts {
+            PathParts::BeforeChildren => {
+                0..segments
+                    .iter()
+                    .take_while(|segment| segment.after_child.is_invalid())
+                    .count()
+            }
+            PathParts::Range(range) => range,
+        };
+        &segments[range]
+    });
+    // At unit scale the committed path already has device coordinates. Borrow it instead of
+    // copying every contour through an identity transform.
+    let whole_path = segments.is_none().then_some((&computed_path.path, &[][..]));
+    let parts = whole_path
+        .into_iter()
+        .chain(
+            text_parts
                 .iter()
-                .map(|segment| {
-                    (
-                        segment.path.copy_transformed(paint_transform),
-                        FloatRect::from_array(segment.path.bounding_box()),
-                        segment.color_glyph_runs.as_slice(),
-                    )
-                })
-                .collect()
-        }
-        None => vec![(
-            computed_path.copy_transformed(paint_transform),
-            FloatRect::from_array(computed_path.bounding_box()),
-            &[][..],
-        )],
-    };
+                .map(|segment| (&segment.path, segment.color_glyph_runs.as_slice())),
+        )
+        .map(|(path, runs)| {
+            let device_path = if device_scale == 1.0 {
+                std::borrow::Cow::Borrowed(path)
+            } else {
+                std::borrow::Cow::Owned(path.copy_transformed(paint_transform))
+            };
+            (device_path, path, runs)
+        });
     let anti_alias = should_anti_alias(facts.should_anti_alias);
 
     if recorder.draws_clip_path_geometry() {
         // https://drafts.fxtf.org/css-masking/#ClipPathElement: the raw geometry of each child
         // element, exclusive of rendering properties, defines a 1-bit mask.
         // AD-HOC: The glyphs of a color font have no outlines, so they're left out of the clipping path.
-        for (path, _, _) in &parts {
+        for (path, _, _) in parts {
             recorder.recorder.fill_path(FillPathParams {
                 force_dark_role: ForceDarkRole::Svg,
-                path,
+                path: &path,
                 opacity: 1.0,
                 paint_style_or_color: PaintStyleOrColor::Color(Color::from_rgb(0, 0, 0)),
                 winding_rule: WindingRule::from_raw(facts.clip_rule_winding),
@@ -630,15 +639,15 @@ fn paint_path_parts<O: Observer>(
     let geometry =
         crate::painting::paintable_geometry::committed_svg_geometry(recorder.source, paintable).unwrap_or_default();
     let object_bounding_box = paint_server_object_bounding_box(recorder.source, paintable, &geometry);
-    for (path, path_bounding_box, color_glyph_runs) in &parts {
+    for (device_path, user_path, color_glyph_runs) in parts {
+        let path = device_path.as_ref();
         // NB: A paint server is placed from the bounding box of the path it paints, so each part is painted with its
         //     own.
         let paint_context = SvgPaintContext {
             viewport: geometry.viewport_user_rect,
-            path_bounding_box: *path_bounding_box,
+            path_bounding_box: FloatRect::from_array(user_path.bounding_box()),
             object_bounding_box,
             paint_transform: affine(paint_transform),
-            content_scale: recorder.own_accumulated_2d_scale(paintable),
         };
         for index in 0..facts.paint_order_count as usize {
             match facts.paint_order[index] {

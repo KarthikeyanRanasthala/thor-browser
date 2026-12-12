@@ -4,7 +4,7 @@
 Launches Ladybird on the roles.html fixture exactly the way the test harness does, then records (from outside the app)
 everything needed to tell *why* an AXWebArea did or did not appear:
 
-  1. whether the helper processes (WebContent, RequestServer, ImageDecoder, ...) spawn, and when;
+  1. whether the helper processes (ladybird-render, ladybird-net, ladybird-image, ...) spawn, and when;
   2. what the process family logs (captured stderr/stdout, the unified log, and crash reports);
   3. whether a real window exists at the window-server level (CGWindowList), independent of the AX bridge;
   4. whether the app activates and finishes launching (NSRunningApplication);
@@ -85,10 +85,10 @@ except Exception:
     HAVE_SCREEN_PREFLIGHT = False
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
-DEFAULT_BINARY = REPO_ROOT / "Build" / "release" / "bin" / "Ladybird.app" / "Contents" / "MacOS" / "Ladybird"
+DEFAULT_BINARY = REPO_ROOT / "Build" / "release" / "bin" / "Ladybird.app" / "Contents" / "MacOS" / "ladybird"
 FIXTURE = pathlib.Path(__file__).resolve().parents[1] / "AccessibilityBridge" / "input" / "roles.html"
 
-HELPER_NAMES = ("WebContent", "RequestServer", "ImageDecoder", "Compositor", "WebDriver")
+HELPER_NAMES = ("ladybird-render", "ladybird-net", "ladybird-image", "ladybird-gpu", "ladybird-driver")
 
 AX_ERROR_NAMES = {
     0: "success",
@@ -492,9 +492,7 @@ class Probe:
     # -- Phase 1+2: launch and watch ----------------------------------------------------------------------------
 
     def launch(self):
-        # A profile of its own, marked past its first run, as the harness passes one: a plain launch would hand its URL
-        # to a browser already running on the default profile and exit, a fresh profile would open about:welcome ahead
-        # of the fixture, and the probe has to launch exactly the way the tests do.
+        # Match the harness by using a separate profile with first-run setup marked complete.
         profile = tempfile.mkdtemp(prefix="ladybird-ax-diagnose-profile-")
         os.makedirs(os.path.join(profile, "config"), mode=0o700)
         with open(os.path.join(profile, "config", "Settings.json"), "w", encoding="utf-8") as f:
@@ -617,9 +615,9 @@ class Probe:
                 % (pid, row["ppid"], row["state"], row["cpu"], row["rss"], row["command"][:120])
             )
         names = sorted({short_name(table[p]["command"]) for p in family if p in table})
-        for expected in ("WebContent", "RequestServer", "ImageDecoder"):
+        for expected in ("ladybird-render", "ladybird-net", "ladybird-image"):
             note_summary("helper %-13s: %s" % (expected, "spawned" if expected in names else "NEVER SPAWNED"))
-        extras = [n for n in names if n not in ("WebContent", "RequestServer", "ImageDecoder")]
+        extras = [n for n in names if n not in ("ladybird-render", "ladybird-net", "ladybird-image")]
         if extras:
             note_summary("other helpers      : %s" % ",".join(extras))
 
@@ -754,7 +752,7 @@ class Probe:
         table, family = ladybird_family(self.proc.pid) if self.proc else ({}, [])
         for child in family:
             name = short_name(table.get(child, {}).get("command", ""))
-            if name == "WebContent":
+            if name == "ladybird-render":
                 targets.append((name, child))
                 break
         if not targets:
@@ -993,7 +991,7 @@ class Probe:
             except Exception:
                 continue
             for entry in entries:
-                if not re.match(r"(Ladybird|WebContent|RequestServer|ImageDecoder|Compositor)", entry.name):
+                if not re.match(r"(Ladybird|ladybird-)", entry.name):
                     continue
                 try:
                     if entry.stat().st_mtime < cutoff:

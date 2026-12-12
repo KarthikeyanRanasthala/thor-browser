@@ -14,17 +14,14 @@
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGScriptElement);
-
-SVGScriptElement::SVGScriptElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGElement(document, move(qualified_name))
+SVGScriptElement::SVGScriptElement(DOM::RustMadePrefix prefix)
+    : SVGElement(prefix)
 {
 }
 
 void SVGScriptElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    SVGURIReferenceMixin::visit_edges(visitor);
     visit_script_element_edges(visitor);
 }
 
@@ -71,7 +68,11 @@ bool SVGScriptElement::has_source_attribute() const
 
 Utf16String SVGScriptElement::source_attribute_value()
 {
-    return href()->base_val();
+    // NB: This is the base value of the href IDL attribute, which reflects the href attribute and additionally the
+    //     deprecated xlink:href attribute.
+    if (auto href = get_attribute_ns(Optional<Utf16FlyString> {}, AttributeNames::href); href.has_value())
+        return href.release_value();
+    return get_attribute_ns(Namespace::XLink, AttributeNames::href).value_or({});
 }
 
 HTML::ScriptElementFetchAttributes SVGScriptElement::fetch_attributes() const

@@ -14,20 +14,25 @@
 //! specification gives it: "[[BufferObject]] : an ArrayBuffer whose Data Block is identified with the above memory
 //! address".
 
-use core::ffi::c_void;
 use core::ptr::NonNull;
+use std::sync::Arc;
+
+use ak::Utf16String;
 
 use libjs_rust::api::{
     ArrayBuffer, ArrayBufferShared, DataBlock, DataBlockStorage, ExternalPrimitiveStorage, ForeignCellSlot, Gc,
-    GcRefCell, IntegrityLevel, MarkedVec, Must, PrimitiveString, RawNativeFunctionResult, Realm, ThrowCompletionOr,
-    Trace, Value, Vm, detach_array_buffer, same_value,
+    GcRefCell, HandledByHost, IntegrityLevel, MarkedVec, Must, PrimitiveString, Realm, ThrowCompletionOr, Trace, Value,
+    Vm, default_host_grow_shared_array_buffer, default_host_resize_array_buffer, detach_array_buffer, same_value,
 };
 use libwasm_engine::runtime::MemoryAddress;
-use libwasm_engine::runtime::memory::MemoryInstance;
+use libwasm_engine::runtime::memory::{MemoryInstance, SharedMemory};
 use libwasm_engine::types::{AddressType, Limits, MemoryType};
 
 use crate::bindings::interface::{Ref, Wrappable, allocate, cell_if_abi};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::with_call_context;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::web_assembly::{Agent, EntityRef, PAGE_SIZE, host_object, set_host_object};
 
 /// https://webassembly.github.io/spec/js-api/#dictdef-memorydescriptor
@@ -38,7 +43,6 @@ pub(crate) struct MemoryDescriptor {
 }
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Memory {
     // [[Memory]]
     address: EntityRef<MemoryInstance>,
@@ -56,7 +60,7 @@ fn detach_key(vm: &Vm) -> Value {
 
 impl Memory {
     // https://webassembly.github.io/spec/js-api/#dom-memory-memory
-    pub(crate) fn construct(cx: &mut CallContext, descriptor: MemoryDescriptor) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>, descriptor: MemoryDescriptor) -> WebIdlResult<Ref<Self>> {
         // https://webassembly.github.io/threads/js-api/index.html#dom-memory-memory
         // 1. Let initial be descriptor["initial"].
         let initial = descriptor.initial;
@@ -128,6 +132,13 @@ impl Memory {
 
     pub(crate) fn address(&self) -> MemoryAddress {
         self.address.0
+    }
+
+    /// A new Memory object of the surrounding agent for a shared memory, which another agent may have created. The
+    /// agents share the bytes of the memory and its size, and each of them has Memory objects of its own for it.
+    fn sharing(vm: &Vm, shared: Arc<SharedMemory>) -> Ref<Self> {
+        let memory = Agent::the(vm).store().allocate_memory_sharing(shared);
+        Self::initialize(vm, memory)
     }
 
     fn size(&self, vm: &Vm) -> usize {
@@ -241,7 +252,13 @@ impl Memory {
             .copied()
             .find(|buffer| buffer.shape().realm() == realm);
         if let Some(buffer) = buffer {
-            return buffer;
+            // AD-HOC: Any agent with a shared memory can grow it, and nothing refreshes the memory buffers of the
+            //         other agents then. So this is where an agent finds out that the size changed. A fixed-length
+            //         buffer keeps its length, and a new one takes its place, as refreshing the memory buffer does.
+            let is_stale = this.shared && buffer.is_fixed_length() && buffer.byte_length() != this.size(vm);
+            if !is_stale {
+                return buffer;
+            }
         }
         let buffer = Self::create_a_fixed_length_memory_buffer(this, vm, realm);
         this.set_buffer_object(vm, buffer);
@@ -261,7 +278,7 @@ impl Memory {
     }
 
     // https://webassembly.github.io/spec/js-api/#dom-memory-grow
-    pub(crate) fn grow(this: &Ref<Self>, cx: &mut CallContext, delta: u32) -> WebIdlResult<u32> {
+    pub(crate) fn grow(this: &Ref<Self>, cx: &BrandedCallContext<'_>, delta: u32) -> WebIdlResult<u32> {
         // 1. Let memaddr be this.[[Memory]].
         Self::grow_the_memory_buffer(*this, cx.vm(), u64::from(delta))
     }
@@ -284,7 +301,10 @@ impl Memory {
     }
 
     // https://webassembly.github.io/threads/js-api/index.html#dom-memory-tofixedlengthbuffer
-    pub(crate) fn to_fixed_length_buffer(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<Gc<ArrayBuffer>> {
+    pub(crate) fn to_fixed_length_buffer(
+        this: &Ref<Self>,
+        cx: &BrandedCallContext<'_>,
+    ) -> WebIdlResult<Gc<ArrayBuffer>> {
         let vm = cx.vm();
         let realm = cx.realm();
 
@@ -330,7 +350,7 @@ impl Memory {
     }
 
     // https://webassembly.github.io/spec/js-api/#dom-memory-toresizablebuffer
-    pub(crate) fn to_resizable_buffer(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<Gc<ArrayBuffer>> {
+    pub(crate) fn to_resizable_buffer(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<Gc<ArrayBuffer>> {
         let vm = cx.vm();
         let realm = cx.realm();
 
@@ -351,7 +371,7 @@ impl Memory {
         //        1. Let maxsize be the max value in memtype.
         // 7. Otherwise,
         //        1. Let maxsize be 65536 x 65536.
-        let max_size = maximum.unwrap_or(65536) * PAGE_SIZE;
+        let max_size = max_size_of_memory_buffer(maximum);
 
         // 8. Let resizableBuffer be the result of creating a resizable memory buffer from memaddr and maxsize.
         let resizable_buffer = Self::create_a_resizable_memory_buffer(*this, vm, realm, max_size)?;
@@ -371,7 +391,7 @@ impl Memory {
     }
 
     // https://webassembly.github.io/threads/js-api/#dom-memory-buffer
-    pub(crate) fn buffer(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<Gc<ArrayBuffer>> {
+    pub(crate) fn buffer(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<Gc<ArrayBuffer>> {
         let vm = cx.vm();
         let realm = cx.realm();
 
@@ -486,104 +506,211 @@ fn grow_memory_of_buffer(vm: &Vm, buffer: Gc<ArrayBuffer>, new_length: usize) ->
     // 4. Let delta be lengthDelta ÷ 65536.
     let delta = (new_length - byte_length) as u64 / PAGE_SIZE;
 
+    let realm = buffer.shape().realm();
+
+    // AD-HOC: Another agent can grow a shared memory after the byte length was read above, and delta pages more would
+    //         then give more than newLength. So a shared memory grows to newLength. If it has more than that by now,
+    //         newLength is less than its length, which is an error as above.
+    let shared = Agent::the(vm).store().memory(memory.address()).shared().cloned();
+    if let Some(shared) = shared {
+        if !shared.grow_to(new_length as u64 / PAGE_SIZE) {
+            return Err(with_call_context(vm, realm, |cx| {
+                Exception::range_error("Cannot grow the buffer of the WebAssembly.Memory to this length").throw(cx)
+            }));
+        }
+        refresh_the_memory_buffer(vm, memory);
+        return Ok(true);
+    }
+
     // 5. Grow the memory buffer associated with memaddr by delta.
-    let cx = CallContext::new(vm, buffer.shape().realm());
-    Memory::grow_the_memory_buffer(memory, vm, delta).map_err(|exception| exception.throw(&cx))?;
+    Memory::grow_the_memory_buffer(memory, vm, delta)
+        .map_err(|exception| with_call_context(vm, realm, |cx| exception.throw(cx)))?;
     Ok(true)
 }
 
-/// HostResizeArrayBuffer(buffer, newLength), https://webassembly.github.io/spec/js-api/#HostResizeArrayBuffer, which
-/// writes whether it handled the buffer.
-///
-/// # Safety
-///
-/// The pointers must be the VM, a live ArrayBuffer, and a writable bool.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_web_assembly_host_resize_array_buffer(
-    vm: *mut c_void,
-    buffer: *mut c_void,
+/// HostResizeArrayBuffer(buffer, newLength), https://webassembly.github.io/spec/js-api/#HostResizeArrayBuffer, with
+/// the runtime's own for a buffer that it does not handle.
+pub(crate) fn host_resize_array_buffer(
+    vm: &Vm,
+    buffer: &ArrayBuffer,
     new_length: usize,
-    handled: *mut bool,
-) -> RawNativeFunctionResult {
-    // SAFETY: The caller passes the VM and a live buffer.
-    let (vm, buffer) = unsafe {
-        (
-            &*vm.cast::<Vm>(),
-            Gc::from_non_null(NonNull::new_unchecked(buffer.cast())),
-        )
-    };
+) -> ThrowCompletionOr<HandledByHost> {
     // 1. If buffer.[[ArrayBufferDetachKey]] is "WebAssembly.Memory",
     //     4. Return handled.
-    // 2. Otherwise, return unhandled.
-    let result = grow_memory_of_buffer(vm, buffer, new_length);
-    if let Ok(was_handled) = result {
-        // SAFETY: The caller passes a writable bool.
-        unsafe { *handled = was_handled };
+    if grow_memory_of_buffer(vm, Gc::from_ref(buffer), new_length)? {
+        return Ok(HandledByHost::Handled);
     }
-    RawNativeFunctionResult::from_completion(result.map(|_| Value::UNDEFINED))
+
+    // 2. Otherwise, return unhandled.
+    // NB: The runtime's own resizes the buffer then.
+    default_host_resize_array_buffer(vm, buffer, new_length)
 }
 
 /// HostGrowSharedArrayBuffer(buffer, newLength), https://webassembly.github.io/threads/js-api/#abstract-operation-hostgrowsharedarraybuffer,
-/// which writes whether it handled the buffer.
-///
-/// # Safety
-///
-/// The pointers must be the VM, a live SharedArrayBuffer, and a writable bool.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_web_assembly_host_grow_shared_array_buffer(
-    vm: *mut c_void,
-    buffer: *mut c_void,
+/// with the runtime's own for a buffer that it does not handle.
+pub(crate) fn host_grow_shared_array_buffer(
+    vm: &Vm,
+    buffer: &ArrayBuffer,
     new_length: usize,
-    handled: *mut bool,
-) -> RawNativeFunctionResult {
-    // SAFETY: The caller passes the VM and a live buffer.
-    let (vm, buffer) = unsafe {
-        (
-            &*vm.cast::<Vm>(),
-            Gc::from_non_null(NonNull::new_unchecked(buffer.cast::<ArrayBuffer>())),
-        )
-    };
+) -> ThrowCompletionOr<HandledByHost> {
     // AD-HOC: If buffer.[[ArrayBufferDetachKey]] is "WebAssembly.Memory",
     let current_byte_length = buffer.byte_length();
-    let result = grow_memory_of_buffer(vm, buffer, new_length).and_then(|was_handled| {
-        if !was_handled {
-            // AD-HOC: Otherwise, return unhandled.
-            return Ok(false);
-        }
-
-        // 4. If newLength < buffer.[[ArrayBufferByteLength]] or newLength > buffer.[[ArrayBufferMaxByteLength]], throw a RangeError exception.
-        // NB: The step cannot throw. Step 3.1.3 threw for a newLength below the byte length, and the buffer's
-        //     [[ArrayBufferMaxByteLength]] is the memory's maximum, past which step 3.1.5 failed to grow.
-        if new_length < current_byte_length {
-            return vm.throw_completion(
-                libjs_rust::api::ErrorKind::RangeError,
-                libjs_rust::api::ErrorType::ByteLengthLessThanPreviousByteLength,
-                &[&new_length, &current_byte_length],
-            );
-        }
-        if new_length > buffer.max_byte_length() {
-            return vm.throw_completion(
-                libjs_rust::api::ErrorKind::RangeError,
-                libjs_rust::api::ErrorType::ByteLengthExceedsMaxByteLength,
-                &[&new_length, &buffer.max_byte_length()],
-            );
-        }
-
-        // FIXME: 5. Let agentRecord be the surrounding agent’s Agent Record.
-        // FIXME: 6. Let isLittleEndian be agentRecord.[[LittleEndian]] .
-        // FIXME: 7. Let event be an implementation defined ReadModifyWriteSharedMemory event, whose [[Order]] is "SeqCst", [[Payload]] is NumericToRawBytes(Bigint, newLength, isLittleEndian), [[Block]] is buffer.[[ArrayBufferByteLengthData]], [[ByteIndex]] is 0, and [[ElementSize]] is 8.
-        // FIXME: 8. Let eventsRecord be the EventsRecord in agentRecord.[[CandidateExecution]].[[EventsRecords]] that corresponds to the surrounding agent’s signifier agentRecord.[[Signifier]].
-        // FIXME: 9. Append event to eventsRecord.[[EventsList]].
-        assert_eq!(buffer.byte_length(), new_length);
-
-        // 10. Return handled.
-        Ok(true)
-    });
-    if let Ok(was_handled) = result {
-        // SAFETY: The caller passes a writable bool.
-        unsafe { *handled = was_handled };
+    if !grow_memory_of_buffer(vm, Gc::from_ref(buffer), new_length)? {
+        // AD-HOC: Otherwise, return unhandled.
+        // NB: The runtime's own returns unhandled.
+        return default_host_grow_shared_array_buffer(vm, buffer, new_length);
     }
-    RawNativeFunctionResult::from_completion(result.map(|_| Value::UNDEFINED))
+
+    // 4. If newLength < buffer.[[ArrayBufferByteLength]] or newLength > buffer.[[ArrayBufferMaxByteLength]], throw a RangeError exception.
+    // NB: The step cannot throw. Step 3.1.3 threw for a newLength below the byte length, and the buffer's
+    //     [[ArrayBufferMaxByteLength]] is the memory's maximum, past which step 3.1.5 failed to grow.
+    if new_length < current_byte_length {
+        return vm.throw_completion(
+            libjs_rust::api::ErrorKind::RangeError,
+            libjs_rust::api::ErrorType::ByteLengthLessThanPreviousByteLength,
+            &[&new_length, &current_byte_length],
+        );
+    }
+    if new_length > buffer.max_byte_length() {
+        return vm.throw_completion(
+            libjs_rust::api::ErrorKind::RangeError,
+            libjs_rust::api::ErrorType::ByteLengthExceedsMaxByteLength,
+            &[&new_length, &buffer.max_byte_length()],
+        );
+    }
+
+    // FIXME: 5. Let agentRecord be the surrounding agent’s Agent Record.
+    // FIXME: 6. Let isLittleEndian be agentRecord.[[LittleEndian]] .
+    // FIXME: 7. Let event be an implementation defined ReadModifyWriteSharedMemory event, whose [[Order]] is "SeqCst", [[Payload]] is NumericToRawBytes(Bigint, newLength, isLittleEndian), [[Block]] is buffer.[[ArrayBufferByteLengthData]], [[ByteIndex]] is 0, and [[ElementSize]] is 8.
+    // FIXME: 8. Let eventsRecord be the EventsRecord in agentRecord.[[CandidateExecution]].[[EventsRecords]] that corresponds to the surrounding agent’s signifier agentRecord.[[Signifier]].
+    // FIXME: 9. Append event to eventsRecord.[[EventsList]].
+    // NB: Another agent with the memory may have grown it further by now.
+    assert!(buffer.byte_length() >= new_length);
+
+    // 10. Return handled.
+    Ok(HandledByHost::Handled)
+}
+
+/// The maxsize of a memory buffer: that of a memory type with the maximum, or 65536 × 65536 without one.
+fn max_size_of_memory_buffer(maximum: Option<u64>) -> u64 {
+    maximum.unwrap_or(65536).saturating_mul(PAGE_SIZE)
+}
+
+/// The shared memory that the SharedArrayBuffer is a buffer of, if it is one of a memory. That is so for the
+/// [[BufferObject]] of a Memory object, and for every clone of one that shares its Data Block.
+pub(crate) fn shared_memory_of_buffer(buffer: Gc<ArrayBuffer>) -> Option<Arc<SharedMemory>> {
+    if !buffer.is_shared_array_buffer() {
+        return None;
+    }
+    let handle = buffer.with_data_block(|block| match &block.byte_buffer {
+        DataBlockStorage::External(storage) => Some(storage.handle()),
+        _ => None,
+    })?;
+    SharedMemory::with_primitive_storage_handle(handle)
+}
+
+/// A new SharedArrayBuffer of the realm for the shared memory that `id` names, which the message of another agent
+/// carries. A fixed-length buffer has the byte length that the buffer of the sender had, and a growable one has the size
+/// of the memory, which it grows. Returns None for a memory that is out of reach, as that of another process is, or one
+/// that is smaller than the buffer.
+pub(crate) fn buffer_of_shared_memory(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    id: u64,
+    fixed_byte_length: Option<usize>,
+) -> Option<Gc<ArrayBuffer>> {
+    let shared = SharedMemory::with_id(id)?;
+    let maximum = shared.ty().limits.max;
+    // NB: The Memory object owns the storage of the buffer, and is how the agent grows the memory of a growable one.
+    let memory = Memory::sharing(vm, shared);
+    let Some(byte_length) = fixed_byte_length else {
+        let max_size = max_size_of_memory_buffer(maximum);
+        if max_size > 65536 * PAGE_SIZE {
+            return None;
+        }
+        // NB: The buffer is the [[BufferObject]] of the Memory object, as a resizable memory buffer is, so that the
+        //     agent grows the memory through it. Unlike one, it is not frozen: a deserialization creates an ordinary
+        //     SharedArrayBuffer.
+        let block = DataBlock::external(Memory::external_storage(memory, vm, false), ArrayBufferShared::Yes);
+        let buffer = ArrayBuffer::create_from_data_block(vm, realm, block);
+        buffer.set_max_byte_length(max_size as usize);
+        buffer.set_detach_key(detach_key(vm));
+        memory.set_buffer_object(vm, buffer);
+        return Some(buffer);
+    };
+    // NB: A memory only grows, so it holds every byte of a buffer that an agent had of it.
+    if byte_length > memory.size(vm) {
+        return None;
+    }
+    let owner = ForeignCellSlot::empty();
+    // SAFETY: The memory object is a live cell of the heap, which the slot then keeps alive.
+    unsafe { owner.set(Some(NonNull::new_unchecked(memory.as_ptr().cast()))) };
+    let handle = Agent::the(vm)
+        .store()
+        .memory(memory.address())
+        .primitive_storage_handle();
+    let storage = ExternalPrimitiveStorage::new(owner, handle, Some(byte_length));
+    Some(ArrayBuffer::create_from_data_block(
+        vm,
+        realm,
+        DataBlock::external(storage, ArrayBufferShared::Yes),
+    ))
+}
+
+impl Serializable for Memory {
+    // INTEROP: No specification has steps to serialize a Memory object yet, but all engines serialize a shared one, and
+    //          web-platform-tests cover it. A shared memory serializes as a record that names it, which keeps the
+    //          memory within its agent cluster and requires the cross-origin isolated capability, as the record of a
+    //          SharedArrayBuffer does. A memory that is not shared cannot be serialized.
+    fn serialization_steps(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        serialized: &mut SerializationWriter,
+        for_storage: bool,
+    ) -> WebIdlResult<()> {
+        let vm = cx.vm();
+        let Some(shared) = Agent::the(vm).store().memory(self.address()).shared().cloned() else {
+            return Err(Exception::Dom(
+                "DataCloneError",
+                Utf16String::from_utf8("Cannot serialize a WebAssembly.Memory that is not shared"),
+            ));
+        };
+        if for_storage {
+            return Err(Exception::Dom(
+                "DataCloneError",
+                Utf16String::from_utf8("WebAssembly.Memory instances may not be serialized for storage"),
+            ));
+        }
+        let this: Ref<Self> = host_object(self.address().cell()).expect("the memory has a Memory object");
+        let buffer = Self::buffer_object(this, vm, cx.realm());
+        serialized.write_shared_web_assembly_memory(shared.id(), buffer)?;
+        // NB: The buffer of the new Memory object is of the kind that the buffer of this one is.
+        serialized.write_bool(buffer.is_fixed_length());
+        Ok(())
+    }
+
+    // INTEROP: See the serialization steps. Each deserialization creates a new Memory object for the memory.
+    fn deserialization_steps(
+        cx: &BrandedCallContext<'_>,
+        serialized: &mut SerializationReader,
+    ) -> WebIdlResult<Ref<Self>> {
+        let id = serialized.read_shared_web_assembly_memory_id()?;
+        let has_fixed_length_buffer = serialized.read_bool()?;
+        // NB: The memory of another process is out of reach, as its bytes do not leave that process.
+        let Some(shared) = SharedMemory::with_id(id) else {
+            return Err(Exception::Dom(
+                "DataCloneError",
+                Utf16String::from_utf8("WebAssembly.Memory is out of reach"),
+            ));
+        };
+        let max_size = max_size_of_memory_buffer(shared.ty().limits.max);
+        let memory = Self::sharing(cx.vm(), shared);
+        if !has_fixed_length_buffer {
+            let buffer = Self::create_a_resizable_memory_buffer(memory, cx.vm(), cx.realm(), max_size)?;
+            memory.set_buffer_object(cx.vm(), buffer);
+        }
+        Ok(memory)
+    }
 }
 
 impl Memory {

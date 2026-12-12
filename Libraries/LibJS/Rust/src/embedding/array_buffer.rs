@@ -14,11 +14,12 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
+use libgc_api::capi::GC_PRIMITIVE_STORAGE_NULL_HANDLE;
+
 use crate::embedding::abi_types::{
     JSRealm, cell_from_abi, completion_into_abi, completion_writing_result_to, object_into_abi,
     optional_object_into_abi, vm_from_abi,
 };
-use crate::gc::capi::GC_PRIMITIVE_STORAGE_NULL_HANDLE;
 use crate::gc::class::{Extends, GcCell};
 use crate::gc::foreign::ForeignCellSlot;
 use crate::layout::cell::Gc;
@@ -562,17 +563,6 @@ pub unsafe extern "C" fn js_array_buffer_clone(
 pub unsafe extern "C" fn js_array_buffer_detach_key(buffer: *mut JSObject) -> JSValue {
     // SAFETY: The caller passes a live buffer.
     unsafe { array_buffer_from_abi(buffer) }.detach_key().0
-}
-
-/// Sets [[ArrayBufferDetachKey]], which the buffer keeps alive. Main thread only.
-///
-/// # Safety
-///
-/// `buffer` must be a live ArrayBuffer, and `key` a value of the VM.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_array_buffer_set_detach_key(buffer: *mut JSObject, key: JSValue) {
-    // SAFETY: The caller passes a live buffer.
-    unsafe { array_buffer_from_abi(buffer) }.set_detach_key(Value::from_bits(key));
 }
 
 /// DataView::create(): a view of `buffer` from `byte_offset` on, of `byte_length` bytes, or of the rest of a resizable

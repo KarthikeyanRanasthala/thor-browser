@@ -9,15 +9,15 @@
 use super::css_grouping_rule::CSSGroupingRule;
 use super::css_rule::impl_rule_wrappable;
 use super::css_rule::{AnyCSSRule, CSSRule, RuleText};
+use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Inherits, Ref, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 use libweb_rust::NativeRule;
 use std::rc::Rc;
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct CSSLayerBlockRule {
     grouping_rule: CSSGroupingRule,
 }
@@ -50,7 +50,7 @@ impl CSSLayerBlockRule {
     }
 
     // https://drafts.csswg.org/css-cascade-5/#dom-csslayerblockrule-name
-    pub(crate) fn name(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn name(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.layer_name())
     }
 

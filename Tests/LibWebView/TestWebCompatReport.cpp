@@ -6,6 +6,7 @@
 
 #include "HeadlessTest.h"
 #include "ReportServer.h"
+#include <AK/AnyOf.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
@@ -76,13 +77,15 @@ void verify_diagnostics()
     VERIFY(!report.has_page_dumps());
 
     auto diagnostics = report.diagnostics(WebCompatReport::IncludePageDumps::Yes);
-    VERIFY(diagnostics.starts_with("Ladybird web compatibility report, format 1\n"sv));
+    VERIFY(diagnostics.starts_with(BROWSER_NAME " web compatibility report, format 1\n"sv));
+    VERIFY(diagnostics.contains("\nBrowser: " BROWSER_NAME "\n"sv));
     VERIFY(diagnostics.contains("\nURL: https://example.com/broken?query\n"sv));
     VERIFY(diagnostics.contains("\nUser agent: Mozilla/5.0 Ladybird/1.0\n"sv));
     VERIFY(diagnostics.contains("\nViewport size: 1280x720\n"sv));
     VERIFY(diagnostics.contains("\nDevice pixel ratio: 2\n"sv));
     VERIFY(diagnostics.contains("\nZoom level: 110%\n"sv));
     VERIFY(diagnostics.contains("\nGit commit: "sv));
+    VERIFY(diagnostics.contains("\nInstall method: "sv));
 
     // The platform features are only in a report whose sender chose to include them.
     constexpr auto platform_features = "Platform features: [{\"id\":\"gpu_painting\",\"state\":\"Enabled\"}]\nPlatform facts: {}\n"sv;
@@ -109,6 +112,7 @@ void verify_diagnostics()
     VERIFY(details[0].value == "https://example.com/broken?query"sv);
     VERIFY(details[1].label == "User agent"sv);
     VERIFY(details[1].is_code);
+    VERIFY(any_of(details, [](auto const& detail) { return detail.label == "Install method"sv && !detail.value.is_empty(); }));
 }
 
 }
@@ -157,6 +161,7 @@ TEST_CASE(web_compat_report)
     auto manifest = JsonValue::from_string(manifest_text).release_value().as_object();
     VERIFY(manifest.get_string("kind"sv) == "web_compat"sv);
     VERIFY(manifest.get_string("client_version"sv) == BROWSER_VERSION ""sv);
+    VERIFY(manifest_field(manifest, "browser_name"sv)->as_string() == BROWSER_NAME ""sv);
     VERIFY(manifest_field(manifest, "description"sv)->as_string() == "The menu does not open"sv);
     VERIFY(manifest_field(manifest, "url"sv)->as_string() == "https://example.com/broken?query"sv);
     VERIFY(manifest_field(manifest, "user_agent"sv)->as_string() == "Mozilla/5.0 Ladybird/1.0"sv);
@@ -165,6 +170,7 @@ TEST_CASE(web_compat_report)
     VERIFY(manifest_field(manifest, "zoom_level"sv)->get_double_with_precision_loss() == 1.1);
     VERIFY(manifest_field(manifest, "platform"sv).has_value());
     VERIFY(manifest_field(manifest, "git_commit"sv).has_value());
+    VERIFY(manifest_field(manifest, "install_method"sv).has_value());
     // The platform features are only sent when chosen.
     VERIFY(!manifest_field(manifest, "platform_features"sv).has_value());
 

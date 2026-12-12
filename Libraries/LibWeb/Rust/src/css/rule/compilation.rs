@@ -119,6 +119,7 @@ struct CompilationContext {
     conditions_hold: bool,
     in_a_layer: bool,
     gated_by_container_query: bool,
+    in_starting_style: bool,
 }
 
 impl Default for CompilationContext {
@@ -132,6 +133,7 @@ impl Default for CompilationContext {
             conditions_hold: true,
             in_a_layer: false,
             gated_by_container_query: false,
+            in_starting_style: false,
         }
     }
 }
@@ -190,6 +192,9 @@ impl CompilationContext {
         } else if rule.rule_type() == NativeRuleType::Import {
             context.containers.clear();
         }
+        if rule.rule_type() == NativeRuleType::StartingStyle {
+            context.in_starting_style = true;
+        }
         context
     }
 }
@@ -198,6 +203,7 @@ fn has_compiled_children(rule: RuleRef<'_>) -> bool {
     !matches!(
         rule.rule_type(),
         NativeRuleType::FontFeatureValues
+            | NativeRuleType::FontPaletteValues
             | NativeRuleType::CounterStyle
             | NativeRuleType::Function
             | NativeRuleType::LayerStatement
@@ -1413,7 +1419,7 @@ mod tests {
         }
         assert_eq!(compiled.get(), 1);
         use crate::css::rule::FfiRuleTraversalOrder;
-        use crate::css::rule::function::{CompiledFunction, rust_rule_view_compile_function};
+        use crate::css::rule::function::CompiledFunction;
         use crate::css::rule::read::{NativeRuleView, rust_rule_view_property, rust_rule_view_type};
         use std::sync::Arc;
         #[derive(Default)]
@@ -1430,7 +1436,7 @@ mod tests {
                 NativeRuleType::Function => definitions
                     .functions
                     .borrow_mut()
-                    .push(unsafe { Arc::from_raw(rust_rule_view_compile_function(rule)) }),
+                    .push(Arc::new(CompiledFunction::compile(rule))),
                 NativeRuleType::Keyframes => rule.for_each_keyframe(|keys, _| {
                     assert_eq!(keys.len(), 1);
                     definitions.keyframes.set(definitions.keyframes.get() + 1);

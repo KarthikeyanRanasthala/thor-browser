@@ -94,12 +94,24 @@ ErrorOr<void> ConnectionBase::post_sync_request(Message const& request)
 ErrorOr<void> ConnectionBase::post_sync_request(MessageBuffer& request)
 {
     auto result = post_message(request);
-    // NB: No response can come if the peer has closed the connection. If that peer owns this process, then shut down
-    // rather than hand the failure to a caller that may have no way to carry on — as WebKit's sendSyncMessage() does
-    // (thru didFailToSendSyncMessage) for a connection with setShouldExitOnSyncMessageSendFailure().
-    if (result.is_error() && m_peer_owns_this_process && !is_open())
-        did_lose_peer_during_sync_request();
+    // NB: No response can come if the peer has closed the connection, which is the peer going away just as when a wait
+    // for the response finds it gone. So, the connection learns of that, rather than hand the failure to a caller that
+    // may have no way to carry on.
+    if (result.is_error() && !is_open())
+        did_find_transport_closed_during_sync_request();
     return result;
+}
+
+void ConnectionBase::did_find_transport_closed_during_sync_request()
+{
+    if (m_peer_owns_this_process) {
+        did_lose_peer_during_sync_request();
+        return;
+    }
+    // NB: The caller of the request that failed may still use the connection, which dying could let go of. The event
+    // loop keeps it alive until then.
+    if (!m_died)
+        deferred_invoke([this] { did_lose_peer_during_sync_request(); });
 }
 
 bool ConnectionBase::send_raw_sync_request(MessageBuffer& request, u32 response_endpoint_magic, i32 response_message_id, Function<void(FfiRawMessage)> const& hand_over_response)
@@ -160,6 +172,7 @@ void ConnectionBase::shutdown()
     if (m_died)
         return;
     m_died = true;
+    m_dispatch_paused = false;
     m_transport->close();
 
     m_unprocessed_messages.clear();
@@ -181,6 +194,8 @@ Vector<NonnullOwnPtr<Message>> ConnectionBase::take_unprocessed_messages(u32 end
 {
     VERIFY(m_owner_thread_id.is_current_thread());
     Vector<NonnullOwnPtr<Message>> taken;
+    if (m_dispatch_paused && endpoint_magic == m_local_endpoint_magic)
+        return taken;
     // A handler can make a synchronous request while older messages still await dispatch
     // in its batch. Take those first, including batches suspended by nested event loops.
     for (auto batch : m_dispatching_message_batches) {
@@ -206,32 +221,68 @@ void ConnectionBase::dispatch_pending_messages()
     handle_messages();
 }
 
+void ConnectionBase::set_message_readiness_check(Function<bool(Message const&)> check)
+{
+    VERIFY(m_owner_thread_id.is_current_thread());
+    m_is_message_ready = move(check);
+}
+
+void ConnectionBase::resume_handling_messages()
+{
+    VERIFY(m_owner_thread_id.is_current_thread());
+    if (!m_dispatch_paused)
+        return;
+    NonnullRefPtr protect = *this;
+    m_dispatch_paused = false;
+    handle_messages();
+}
+
 void ConnectionBase::handle_messages()
 {
     VERIFY(m_owner_thread_id.is_current_thread());
-    if (m_died)
+    if (m_died || m_dispatch_paused)
         return;
+    if (m_is_message_ready && !m_dispatching_message_batches.is_empty()) {
+        // An older batch still owns the head of a connection whose dispatch may pause.
+        m_dispatch_deferred = true;
+        return;
+    }
     auto messages = move(m_unprocessed_messages);
     m_dispatching_message_batches.append(messages.span());
-    ScopeGuard remove_batch = [&] { m_dispatching_message_batches.take_last(); };
-    for (auto& message : messages) {
+    ScopeGuard remove_batch = [&] {
+        m_dispatching_message_batches.take_last();
+        if (exchange(m_dispatch_deferred, false) && !m_dispatch_paused && !m_died && !m_unprocessed_messages.is_empty())
+            deferred_invoke([this] { handle_messages(); });
+    };
+    for (size_t index = 0; index < messages.size(); ++index) {
+        auto& message = messages[index];
         if (!message)
             continue;
-        auto current_message = message.release_nonnull();
-        if (current_message->endpoint_magic() != m_local_endpoint_magic)
+        if (message->endpoint_magic() != m_local_endpoint_magic) {
+            message.clear();
             continue;
-
-        if (!is_open()) {
-            // NB: A peer that owns this process has closed the connection, so there's nothing left to do here but shut
-            // down; see set_peer_owns_this_process().
-            if (m_peer_owns_this_process) {
-                shutdown();
-                return;
-            }
-            dbgln("Handling message while connection closed: {}", current_message->message_name());
         }
 
-        auto handler_result = m_local_stub.handle(move(current_message));
+        bool connection_is_open = is_open();
+        if (!connection_is_open && m_peer_owns_this_process) {
+            // NB: A peer that owns this process has closed the connection, so there's nothing left to do here but shut
+            // down; see set_peer_owns_this_process().
+            shutdown();
+            return;
+        }
+
+        if (m_is_message_ready && !m_is_message_ready(*message)) {
+            m_dispatch_paused = true;
+            messages.remove(0, index);
+            messages.remove_all_matching([](auto const& queued) { return !queued; });
+            messages.extend(move(m_unprocessed_messages));
+            m_unprocessed_messages = move(messages);
+            return;
+        }
+
+        if (!connection_is_open)
+            dbgln("Handling message while connection closed: {}", message->message_name());
+        auto handler_result = m_local_stub.handle(message.release_nonnull());
         if (handler_result.is_error()) {
             dbgln("IPC::ConnectionBase::handle_messages: {}", handler_result.error());
             continue;
@@ -285,7 +336,7 @@ ConnectionBase::PeerEOF ConnectionBase::drain_messages_from_peer()
         return PeerEOF::Yes;
     }
 
-    if (!m_unprocessed_messages.is_empty()) {
+    if (!m_dispatch_paused && !m_unprocessed_messages.is_empty()) {
         deferred_invoke([this] {
             handle_messages();
         });
@@ -304,6 +355,8 @@ ConnectionBase::PeerEOF ConnectionBase::drain_messages_from_peer()
 OwnPtr<IPC::Message> ConnectionBase::wait_for_specific_endpoint_message_impl(u32 endpoint_magic, int message_id, MayCancel may_cancel, Optional<MonotonicTime> deadline)
 {
     VERIFY(m_owner_thread_id.is_current_thread());
+    if (m_dispatch_paused && endpoint_magic == m_local_endpoint_magic)
+        return {};
     TemporaryChange waiting_for_sync_response { m_is_waiting_for_sync_response, true };
     bool peer_disconnected_during_wait = false;
 
@@ -318,6 +371,13 @@ OwnPtr<IPC::Message> ConnectionBase::wait_for_specific_endpoint_message_impl(u32
     };
 
     auto take_matching_message = [&]() -> OwnPtr<IPC::Message> {
+        // A handler can wait while older messages still await dispatch in its batch, which they're taken out of here.
+        for (auto batch : m_dispatching_message_batches) {
+            for (auto& message : batch) {
+                if (message && message->endpoint_magic() == endpoint_magic && message->message_id() == message_id)
+                    return message.release_nonnull();
+            }
+        }
         for (size_t i = 0; i < m_unprocessed_messages.size(); ++i) {
             auto& message = m_unprocessed_messages[i];
             if (message->endpoint_magic() != endpoint_magic)
@@ -340,8 +400,18 @@ OwnPtr<IPC::Message> ConnectionBase::wait_for_specific_endpoint_message_impl(u32
         if (auto message = take_matching_message())
             return message;
 
-        if (!is_open())
+        // NB: A transport no longer counts as open once its peer is gone or a send has failed, which can be before it has
+        //     taken in everything the peer sent, the response among it.
+        if (!is_open()) {
+            m_transport->wait_until_incoming_is_current();
+            if (drain_messages_from_peer() == PeerEOF::Yes)
+                peer_disconnected_during_wait = true;
+            if (canceller && canceller->is_cancelled())
+                return {};
+            if (auto message = take_matching_message())
+                return message;
             break;
+        }
         if (deadline.has_value() && MonotonicTime::now() >= *deadline)
             return {};
 
@@ -377,10 +447,11 @@ OwnPtr<IPC::Message> ConnectionBase::wait_for_specific_endpoint_message_impl(u32
         // assigned.) Re-entering arbitrary handlers from here can hit uninitialized state and crash. shutdown() closes
         // the transport and calls die(). That exits processes cleanly — the same as queued close_server message would.
         did_lose_peer_during_sync_request();
-    } else if (m_peer_owns_this_process && !is_open()) {
-        // NB: A peer that owns this process may also have been found gone before the wait began — e.g. by the
-        // transport's IO thread, right after the request was posted; see set_peer_owns_this_process().
-        did_lose_peer_during_sync_request();
+    } else if (!is_open()) {
+        // NB: The peer may also have been found gone before the wait began — e.g. by the transport's IO thread, right
+        // after the request was posted; see set_peer_owns_this_process(). A transport whose send failed is closed as
+        // well, even while the peer keeps writing, and no response can come then either.
+        did_find_transport_closed_during_sync_request();
     }
 
     return {};

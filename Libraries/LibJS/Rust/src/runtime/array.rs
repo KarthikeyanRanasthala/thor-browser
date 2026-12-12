@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{Class, GcCell, cast_ref, define_cell};
 use crate::gc::root::MarkedVec;
@@ -27,6 +27,8 @@ use crate::runtime::property_attributes::DEFAULT_ATTRIBUTES;
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
+use crate::runtime::realm_watchpoints;
+use crate::runtime::shape::Shape;
 use crate::runtime::value::{TriState, is_less_than};
 use crate::utf16::Utf16View;
 
@@ -40,6 +42,19 @@ pub struct Array {
 
 const _: () = assert!(size_of::<Array>() == 32);
 
+/// The named properties the arrays of create_with_premade_shape() hold in their cell, in its size classes.
+const ARRAY_INLINE_NAMED_CAPACITIES: [u32; 1] = [3];
+const ARRAY_CELL_SIZES: [u32; ARRAY_INLINE_NAMED_CAPACITIES.len()] = {
+    let mut cell_sizes = [0; ARRAY_INLINE_NAMED_CAPACITIES.len()];
+    let mut index = 0;
+    while index < cell_sizes.len() {
+        cell_sizes[index] =
+            size_of::<Array>() as u32 + ARRAY_INLINE_NAMED_CAPACITIES[index] * size_of::<Value>() as u32;
+        index += 1;
+    }
+    cell_sizes
+};
+
 pub static ARRAY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     internal_get_own_property: Array::internal_get_own_property,
     is_cacheable_for_absence_of: |_, vm, property_key| !property_key.is_number() && *property_key != vm.names.length,
@@ -52,6 +67,9 @@ pub static ARRAY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
 };
 
 define_cell!(Array, Object, extends: [Object], methods: ARRAY_OBJECT_METHODS);
+
+// NB: The sweep frees dead arrays by their allocated bits alone, without reading them, see Object.
+const _: () = assert!(!core::mem::needs_drop::<Array>());
 
 impl core::ops::Deref for Array {
     type Target = Object;
@@ -129,6 +147,32 @@ impl Array {
 
         // 7. Return A.
         Ok(array)
+    }
+
+    /// ArrayCreate(0) for an array that gets the named properties of `shape`, a shape of %Array.prototype% objects,
+    /// right away, all of them undefined.
+    /// OPTIMIZATION: The array has room for the properties in its cell, so they need no storage of their own.
+    pub fn create_with_premade_shape(vm: &Vm, realm: Gc<Realm>, shape: Gc<Shape>) -> Gc<Array> {
+        let property_count = shape.property_count();
+        let Some(size_class) = ARRAY_INLINE_NAMED_CAPACITIES
+            .iter()
+            .position(|&capacity| property_count <= capacity)
+        else {
+            let array = Self::create(vm, realm, 0, None).must();
+            array.unsafe_set_shape(shape);
+            return array;
+        };
+        let base = Object::new_with_shape(Self::CLASS, shape, MayInterfereWithIndexedPropertyAccess::No);
+        base.inline_named_capacity
+            .set(ARRAY_INLINE_NAMED_CAPACITIES[size_class] as u8);
+        let array = Self { base };
+        array.base.set_has_magical_length_property();
+        let size_class_allocator = vm.heap().size_classes(Self::CLASS, &ARRAY_CELL_SIZES)[size_class];
+        let cell = vm
+            .heap()
+            .allocate_with_size_class(size_class_allocator, |_| array, Value::UNDEFINED);
+        cell.base.named_properties.set(cell.base.inline_named_storage_pointer());
+        cell
     }
 
     // 7.3.18 CreateArrayFromList ( elements ), https://tc39.es/ecma262/#sec-createarrayfromlist
@@ -284,31 +328,9 @@ impl Array {
 
     pub fn default_prototype_chain_intact(&self) -> bool {
         let realm = self.realm();
-        let Some(array_prototype) = self.shape().prototype() else {
-            return false;
-        };
-        if array_prototype != realm.array_prototype() {
-            return false;
-        }
-        if array_prototype.indexed_array_like_size() != 0
-            || array_prototype.may_interfere_with_indexed_property_access()
-        {
-            return false;
-        }
-
-        let Some(object_prototype) = array_prototype.shape().prototype() else {
-            return false;
-        };
-        if object_prototype != realm.object_prototype() {
-            return false;
-        }
-        if object_prototype.indexed_array_like_size() != 0
-            || object_prototype.may_interfere_with_indexed_property_access()
-        {
-            return false;
-        }
-
-        object_prototype.shape().prototype().is_none()
+        // OPTIMIZATION: The realm watches whether the rest of the chain has indexed properties.
+        self.shape().prototype() == Some(realm.array_prototype())
+            && realm_watchpoints::default_array_prototype_chain_has_no_indexed_properties(realm)
     }
 
     // NON-STANDARD: Used to return the value of the ephemeral length property
@@ -434,8 +456,9 @@ impl Array {
             // h. Let succeeded be ! OrdinaryDefineOwnProperty(A, P, Desc).
             let mut succeeded = true;
             let attributes = property_descriptor.attributes();
-            // OPTIMIZATION: Fast path for arrays with non-Dictionary indexed storage and default attributes.
-            if property_descriptor.is_data_descriptor()
+            // OPTIMIZATION: Fast path for arrays with non-Dictionary indexed storage, given a value with default
+            //               attributes.
+            if let Some(value) = property_descriptor.value
                 && attributes == DEFAULT_ATTRIBUTES
                 && array.indexed_storage_kind() != IndexedStorageKind::Dictionary
             {
@@ -446,13 +469,7 @@ impl Array {
                     }
                 }
 
-                array.indexed_put(
-                    property_key.as_number(),
-                    property_descriptor
-                        .value
-                        .expect("a data descriptor with default attributes has a value"),
-                    DEFAULT_ATTRIBUTES,
-                );
+                array.indexed_put(property_key.as_number(), value, DEFAULT_ATTRIBUTES);
             } else {
                 succeeded = array
                     .ordinary_define_own_property(vm, property_key, property_descriptor, precomputed_get_own_property)

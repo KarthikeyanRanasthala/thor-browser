@@ -11,6 +11,7 @@
 
 use super::BranchCondition;
 use super::ElementsKind;
+use super::Float64Function;
 use super::Locations;
 use super::Op;
 use crate::code::ExitKind;
@@ -122,8 +123,8 @@ impl Inputs {
     /// Any number of tagged values.
     const TAGGED_ANY: Self = Self::AtLeast(&[], Repr::Tagged);
     /// An object and a key, and if the key is the key of a for-in loop's property iterator cache at an index, that
-    /// cache and the index.
-    const OBJECT_KEY: Self = Self::WithOptional(&[Repr::Tagged, Repr::Tagged], &[Repr::Tagged, Repr::Int32]);
+    /// cache’s address and the index.
+    const OBJECT_KEY: Self = Self::WithOptional(&[Repr::Tagged, Repr::Tagged], &[Repr::Pointer, Repr::Int32]);
 
     /// The representations of `count` inputs, if they are of this signature, or `None` if `count` is wrong. A
     /// `HelperCall` of an intrinsic without one, and `Unchecked`, accept anything.
@@ -243,6 +244,12 @@ impl OpInfo {
 
 impl Op<'_> {
     /// What the compiler knows about the op.
+    ///
+    /// OPTIMIZATION: Marked `#[inline(always)]` so each narrow accessor (`properties`, `exit_kind`,
+    /// `refined_input`, `is_control`, `never_empty`) lets LLVM discard unused fields (especially the
+    /// large `Inputs` enum, which only the IR verifier reads) and lower each query to a compact
+    /// lookup table or small branch.
+    #[inline(always)]
     pub fn info(&self) -> OpInfo {
         use Inputs as I;
         use NodeProperties as P;
@@ -317,11 +324,9 @@ impl Op<'_> {
                 };
                 OpInfo::pure(inputs).with_properties(P::RUNS_ANYTHING)
             }
-            Op::ArgumentCount => OpInfo::pure(I::NONE)
-                .with_properties(P::reading(Locations::FRAME))
-                .never_empty(),
+            Op::ArgumentCount => OpInfo::pure(I::NONE).with_properties(P::reading(Locations::FRAME)),
             Op::LoadFrameField { .. } => OpInfo::pure(I::NONE).with_properties(P::reading(Locations::FRAME)),
-            Op::LoadArgument { .. } => OpInfo::pure(I::TAGGED)
+            Op::LoadArgument { .. } => OpInfo::pure(I::INT32)
                 .with_properties(P::reading(Locations::FRAME))
                 .exiting(ExitKind::ArgumentsIndex)
                 .never_empty(),
@@ -351,18 +356,30 @@ impl Op<'_> {
             Op::CheckArray => OpInfo::check(ExitKind::BadType, I::TAGGED),
             Op::CheckPropertyAbsenceCacheable => OpInfo::check(ExitKind::BadShape, I::TAGGED),
             Op::CheckNonNegativeInt32 => OpInfo::check(ExitKind::Overflow, I::INT32),
+            Op::CheckUint32IsInt32 => OpInfo::check(ExitKind::NotInt32, I::INT32),
             Op::LoadTypedArrayLength | Op::LoadTypedArrayDataOffset => {
                 OpInfo::pure(I::POINTER).with_properties(P::reading(Locations::ELEMENT_COUNTS))
             }
             Op::TypedArrayDataAddress => OpInfo::pure(I::POINTER),
             Op::CheckTypedArrayStorage => OpInfo::check(ExitKind::OutOfBounds, I::POINTER),
             Op::CheckBounds => OpInfo::check(ExitKind::OutOfBounds, I::INT32_2),
-            Op::LoadElementAt { .. } => OpInfo::pure(I::POINTER_INT32).with_properties(P::reading(Locations::ELEMENTS)),
+            // NB: Typed array accesses take the address of the typed array last, which keeps it alive.
+            Op::LoadElementAt { kind } => {
+                let inputs = match kind {
+                    ElementsKind::TypedArray(_) => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Pointer]),
+                    _ => I::POINTER_INT32,
+                };
+                OpInfo::pure(inputs).with_properties(P::reading(Locations::ELEMENTS))
+            }
             // NB: Stores within the bounds change no element count.
             Op::StoreElementAt { kind } => {
-                let inputs = match kind.stored_repr() {
-                    Repr::Float64 => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Float64]),
-                    Repr::Int32 => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32]),
+                let inputs = match (kind, kind.stored_repr()) {
+                    (ElementsKind::TypedArray(_), Repr::Float64) => {
+                        I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Float64, Repr::Pointer])
+                    }
+                    (ElementsKind::TypedArray(_), _) => {
+                        I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32, Repr::Pointer])
+                    }
                     _ => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Tagged]),
                 };
                 OpInfo::pure(inputs).with_properties(P::writing(Locations::ELEMENTS))
@@ -516,11 +533,20 @@ impl Op<'_> {
                 OpInfo::pure(I::FLOAT64_2)
             }
             Op::CallFloat64Function { function } => {
-                let inputs = match function.argument_count() {
-                    1 => I::FLOAT64,
-                    _ => I::FLOAT64_2,
+                let inputs = match function {
+                    Float64Function::Random => I::POINTER,
+                    Float64Function::Pow => I::FLOAT64_2,
+                    _ => I::FLOAT64,
                 };
-                OpInfo::pure(inputs).with_properties(P::CALL)
+                let properties = match function {
+                    Float64Function::Random => P {
+                        reads: Locations::RANDOM_GENERATOR,
+                        writes: Locations::RANDOM_GENERATOR,
+                        ..P::CALL
+                    },
+                    _ => P::CALL,
+                };
+                OpInfo::pure(inputs).with_properties(properties)
             }
             Op::CheckFloat64Int32 => OpInfo::pure(I::FLOAT64).exiting(ExitKind::NotInt32),
             Op::Uint32ToFloat64 => OpInfo::pure(I::INT32),
@@ -582,9 +608,10 @@ impl Op<'_> {
                 OpInfo::pure(I::POINTER_INT32).with_properties(P::writing(Locations::ITERATORS))
             }
             Op::FinishArrayIterator => OpInfo::pure(I::POINTER).with_properties(P::writing(Locations::ITERATORS)),
+            Op::OpenPropertyIteration => OpInfo::pure(I::TAGGED).with_properties(P::reading(Locations::ALL)),
             // NB: The keys of a cache never change.
-            Op::LoadPropertyIteratorKeyCount => OpInfo::pure(I::TAGGED),
-            Op::LoadPropertyIteratorKey => OpInfo::pure(I::Exactly(&[Repr::Tagged, Repr::Int32])),
+            Op::LoadPropertyIteratorKeyCount => OpInfo::pure(I::POINTER),
+            Op::LoadPropertyIteratorKey => OpInfo::pure(I::POINTER_INT32),
             // NB: The slow path call leaves its outputs where the node reads
             //     them, so it stays right after the call (which the verifier
             //     checks). Its input, the call, ties it there.
@@ -619,6 +646,7 @@ impl Op<'_> {
 
     /// Whether the node may exit to the interpreter before its side effects,
     /// resuming at the current bytecode: whether it has an exit kind.
+    #[inline]
     pub fn can_eager_exit(&self) -> bool {
         self.exit_kind().is_some()
     }
@@ -631,6 +659,10 @@ impl Op<'_> {
 
     pub fn is_control(&self) -> bool {
         self.info().is_control
+    }
+
+    pub fn never_empty(&self) -> bool {
+        self.info().never_empty
     }
 }
 
@@ -652,20 +684,20 @@ impl BranchCondition {
             BranchCondition::IndexInBounds | BranchCondition::Int32(_) => &[Repr::Int32, Repr::Int32],
             BranchCondition::MagicalLength
             | BranchCondition::Extensible
+            | BranchCondition::HtmlDdaObject
             | BranchCondition::HoleFillableArray
             | BranchCondition::ArrayIterator
             | BranchCondition::GeneratorObject
+            | BranchCondition::ProxyObject
             | BranchCondition::PlainArrayPrototypeChain
             | BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties
             | BranchCondition::HoldsValidWatchpointSet
             | BranchCondition::ResolvedString
             | BranchCondition::BindingMutable { .. }
             | BranchCondition::NextBindingOfShape { .. } => &[Repr::Pointer],
-            BranchCondition::Shape(_) => &[Repr::Tagged, Repr::Pointer],
+            BranchCondition::Shape(_) | BranchCondition::PropertyIteratorCacheValid => &[Repr::Tagged, Repr::Pointer],
             BranchCondition::Float64(_) => &[Repr::Float64, Repr::Float64],
-            BranchCondition::TaggedEquals { .. } | BranchCondition::PropertyIteratorCacheValid => {
-                &[Repr::Tagged, Repr::Tagged]
-            }
+            BranchCondition::TaggedEquals { .. } | BranchCondition::IdentityComparable => &[Repr::Tagged, Repr::Tagged],
         }
     }
 }

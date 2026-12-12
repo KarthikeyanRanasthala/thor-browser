@@ -26,12 +26,11 @@
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/StaticRange.h>
 #include <LibWeb/DOM/Text.h>
-#include <LibWeb/Editing/SpellingMarkers.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
-#include <LibWeb/Layout/Box.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Selection/Selection.h>
@@ -53,14 +52,36 @@ Document::HighlightStyleObservability& Document::highlight_style_observability(C
     }
 }
 
+Document::HighlightStyleObservability const& Document::highlight_style_observability(CSS::PseudoElement pseudo_element) const
+{
+    return const_cast<Document&>(*this).highlight_style_observability(pseudo_element);
+}
+
 void Document::set_needs_highlight_style_update(CSS::PseudoElement pseudo_element)
 {
     highlight_style_observability(pseudo_element).needs_update = true;
 }
 
+// NB: Inserted or moved content can enter a selection without moving its boundary points, so a change to the tree,
+//     which moves its version, leaves every highlight style needing an update. Rather than every change marking them,
+//     they are marked here, once the version moved since they last were.
+void Document::mark_highlight_styles_for_dom_tree_changes()
+{
+    auto current_dom_tree_version = dom_tree_version();
+    if (m_highlight_style_observability_dom_tree_version == current_dom_tree_version)
+        return;
+    m_highlight_style_observability_dom_tree_version = current_dom_tree_version;
+    for (auto& state : m_highlight_style_observability)
+        state.needs_update = true;
+}
+
 bool Document::needs_highlight_style_update() const
 {
-    return any_of(m_highlight_style_observability, [](auto const& state) { return state.needs_update; })
+    // NB: An editing command's action leaves the selection's highlight style for after it, so no read in the action
+    //     waits for it.
+    auto const& selection_state = highlight_style_observability(CSS::PseudoElement::Selection);
+    return m_highlight_style_observability_dom_tree_version != dom_tree_version()
+        || any_of(m_highlight_style_observability, [&](auto const& state) { return state.needs_update && !(&state == &selection_state && is_running_editing_command_action()); })
         || custom_highlight_static_ranges_may_have_changed();
 }
 
@@ -193,12 +214,17 @@ static GC::RootVector<HighlightStyleInput, 2> spelling_error_style_inputs(Docume
     GC::RootVector<HighlightStyleInput, 2> inputs;
     if (!document.has_spelling_markers())
         return inputs;
-    GC::RootHashTable<Node*> roots;
-    document.spelling_markers().for_each_marked_text([&](Text& text, auto) {
-        auto* parent = text.parent();
-        if (parent && roots.set(parent) == HashSetResult::InsertedNewEntry)
-            inputs.append({ *parent, nullptr });
+    struct Context {
+        GC::RootVector<HighlightStyleInput, 2>& inputs;
+        GC::RootHashTable<Node*> roots;
+    } context { inputs, {} };
+    RustFFI::rust_editing_for_each_spelling_marked_text(&document, &context, [](void* raw_context, Node* text, ReadonlySpan<RustFFI::SpellingMarker>) {
+        auto& context = *static_cast<Context*>(raw_context);
+        auto* parent = text->parent();
+        if (parent && context.roots.set(parent) == HashSetResult::InsertedNewEntry)
+            context.inputs.append({ *parent, nullptr });
     });
+    auto& roots = context.roots;
     // A root inside another root's subtree adds nothing, since the outer root's walk visits all of it.
     inputs.remove_all_matching([&](auto const& input) {
         for (auto* ancestor = input.root->parent_or_shadow_host(); ancestor; ancestor = ancestor->parent_or_shadow_host()) {
@@ -272,24 +298,28 @@ void Document::update_highlight_style_observability(CSS::PseudoElement pseudo_el
     //     during the action must not activate selection styles throughout the document for these
     //     intermediate ranges. Observe the final selection after the action, including in input
     //     event handlers. Explicit ::selection queries can still compute their style on demand.
-    if (pseudo_element == CSS::PseudoElement::Selection && m_running_editing_command_action)
+    if (pseudo_element == CSS::PseudoElement::Selection && is_running_editing_command_action())
         return;
 
     // OPTIMIZATION: Whatever moves what shows a highlight notes that it needs an update, so one that needs none has
     //               nothing to collect.
+    mark_highlight_styles_for_dom_tree_changes();
     auto& state = highlight_style_observability(pseudo_element);
     if (pseudo_element == CSS::PseudoElement::Highlight && custom_highlight_static_ranges_may_have_changed())
         state.needs_update = true;
     if (!state.needs_update)
         return;
 
+    bool was_observable = state.observable;
     if (pseudo_element == CSS::PseudoElement::Highlight) {
         Vector<CSS::StyleNodeID> style_nodes;
         Vector<CSS::StyleAtomID> names;
         m_custom_highlight_observers_read_static_ranges = collect_custom_highlight_observing_elements(*this, style_nodes, names);
         m_custom_highlight_observers_character_data_version = character_data_version();
-        state = { .observable = !style_nodes.is_empty(), .needs_update = false };
-        style_computer().style_engine().set_custom_highlight_observing_elements(style_nodes, names);
+        bool observable = !style_nodes.is_empty();
+        state = { .observable = observable, .needs_update = false };
+        if (was_observable || observable)
+            style_computer().style_engine().set_custom_highlight_observing_elements(style_nodes, names);
         return;
     }
 
@@ -305,6 +335,8 @@ void Document::update_highlight_style_observability(CSS::PseudoElement pseudo_el
     }();
     bool observable = !inputs.is_empty();
     state = { .observable = observable, .needs_update = false };
+    if (!was_observable && !observable)
+        return;
     // NB: The style engine restyles the elements that start or stop showing the highlight, which
     //     are the only ones whose highlight styles a style update keeps.
     Vector<CSS::StyleNodeID> style_nodes;

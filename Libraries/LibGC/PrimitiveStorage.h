@@ -56,7 +56,6 @@ public:
     size_t offset(PrimitiveStorageHandle) const;
     size_t size(PrimitiveStorageHandle) const;
     size_t capacity(PrimitiveStorageHandle) const;
-    size_t committed_size(PrimitiveStorageHandle) const;
 
     struct Layout {
         size_t offset { invalid_offset };
@@ -145,6 +144,8 @@ private:
         Vector<Slab> m_small_slabs[13];
         // The indices of the slabs of each size class that have a free slot, so that allocation never visits a full one.
         Vector<u16> m_small_slabs_with_free_slots[13];
+        // Indices of empty slabs that were decommitted and released, ready to be reused by future slab allocations.
+        Vector<u16> m_reusable_small_slab_indices[13];
     };
 
     struct Entry {

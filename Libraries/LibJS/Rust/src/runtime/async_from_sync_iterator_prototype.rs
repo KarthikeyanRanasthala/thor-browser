@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -158,7 +158,7 @@ fn async_from_sync_iterator_continuation(
 
 impl AsyncFromSyncIteratorPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<AsyncFromSyncIteratorPrototype> {
-        realm.create_object(vm, |_| AsyncFromSyncIteratorPrototype {
+        realm.create_prototype_object(vm, |_| AsyncFromSyncIteratorPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,

@@ -4,26 +4,28 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibGC/Heap.h>
+#include <LibWeb/Bindings/RustEventTarget.h>
 #include <LibWeb/HTML/BeforeUnloadEvent.h>
-#include <LibWeb/HighResolutionTime/TimeOrigin.h>
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(BeforeUnloadEvent);
-
-GC::Ref<BeforeUnloadEvent> BeforeUnloadEvent::create(Utf16FlyString const& event_name, DOM::EventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp time_stamp)
-{
-    auto event = GC::Heap::the().allocate<BeforeUnloadEvent>(event_name, event_init, time_stamp);
-    event->set_is_trusted(true);
-    return event;
+extern "C" {
+// Defined in Bindings/Rust/src/html/before_unload_event.rs.
+DOM::Event* web_rust_before_unload_event_create(HighResolutionTime::DOMHighResTimeStamp time_stamp, FlatPtr type, bool bubbles, bool cancelable, bool composed);
+FlatPtr web_rust_before_unload_event_return_value(Bindings::RustInterfaceCell* event);
 }
 
-BeforeUnloadEvent::BeforeUnloadEvent(Utf16FlyString const& event_name, DOM::EventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp time_stamp)
-    : DOM::Event(event_name, event_init, time_stamp)
+GC::Ref<DOM::Event> create_before_unload_event(HighResolutionTime::DOMHighResTimeStamp time_stamp, Utf16FlyString const& type, DOM::EventInit const& event_init)
 {
+    return *web_rust_before_unload_event_create(time_stamp, type.raw_identity(), event_init.bubbles, event_init.cancelable, event_init.composed);
 }
 
-BeforeUnloadEvent::~BeforeUnloadEvent() = default;
+Optional<Utf16String> before_unload_event_return_value(DOM::Event const& event)
+{
+    auto* owner = event.rust_event_owner(Bindings::InterfaceName::BeforeUnloadEvent);
+    if (!owner)
+        return {};
+    return Utf16String::adopt_raw(web_rust_before_unload_event_return_value(owner));
+}
 
 }

@@ -13,17 +13,18 @@ use core::ptr::NonNull;
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Value, Vm};
+use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{
-    Ref, Wrappable, allocate, cell_from_abi, cell_into_abi, with_temporary_execution_context, wrap,
+    InterfaceCell, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi, with_temporary_execution_context,
 };
 use crate::bindings::promise::{TaskSource, deferred_invoke, queue_a_task};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::document::{CppDocument, WeakCppDocument};
 use crate::geolocation::geolocation_coordinates::{CoordinatesData, GeolocationCoordinates};
 use crate::geolocation::geolocation_position::GeolocationPosition;
@@ -56,7 +57,6 @@ thread_local! {
 
 // https://w3c.github.io/geolocation/#dom-positionoptions
 #[derive(Clone, Copy, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct PositionOptions {
     pub(crate) enable_high_accuracy: bool,
     pub(crate) timeout: u32,
@@ -64,7 +64,6 @@ pub(crate) struct PositionOptions {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct PositionRequestArguments {
     success_callback: CallbackFunction,
     error_callback: Option<CallbackFunction>,
@@ -73,7 +72,6 @@ struct PositionRequestArguments {
 }
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 struct WatchPositionData {
     success_callback: CallbackFunction,
     error_callback: Option<CallbackFunction>,
@@ -107,7 +105,6 @@ pub(crate) struct GeolocationPositionResultAbi {
 
 // https://w3c.github.io/geolocation/#geolocation_interface
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Geolocation {
     window: CppWindow,
 
@@ -131,7 +128,6 @@ pub(crate) struct Geolocation {
 impl Wrappable for Geolocation {}
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 struct PositionRequest {
     geolocation: Ref<Geolocation>,
     arguments: PositionRequestArguments,
@@ -153,7 +149,6 @@ impl EmbedderValue for PositionRequest {
 type PositionRequestRef = Gc<EmbedderCell<PositionRequest>>;
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 struct VisibilityWait {
     geolocation: Ref<Geolocation>,
     arguments: PositionRequestArguments,
@@ -179,15 +174,11 @@ fn timeout_milliseconds(timeout: u32) -> u64 {
 }
 
 fn invoke_position_callback(vm: &Vm, callback: &CallbackFunction, position: Ref<GeolocationPosition>) {
-    let callback_realm = callback.callback_realm();
-    let position = wrap(&CallContext::new(vm, callback_realm), position);
-    callback.invoke_and_report(&[Value::from_object(position)]);
+    callback.invoke_and_report(vm, (), (position,));
 }
 
 fn invoke_position_error_callback(vm: &Vm, callback: &CallbackFunction, error: Ref<GeolocationPositionError>) {
-    let callback_realm = callback.callback_realm();
-    let error = wrap(&CallContext::new(vm, callback_realm), error);
-    callback.invoke_and_report(&[Value::from_object(error)]);
+    callback.invoke_and_report(vm, (), (error,));
 }
 
 impl Geolocation {
@@ -233,7 +224,7 @@ impl Geolocation {
     // https://w3c.github.io/geolocation/#dom-geolocation-getcurrentposition
     pub(crate) fn get_current_position(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         success_callback: CallbackFunction,
         error_callback: Option<CallbackFunction>,
         options: PositionOptions,
@@ -266,7 +257,7 @@ impl Geolocation {
     // https://w3c.github.io/geolocation/#watchposition-method
     pub(crate) fn watch_position(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         success_callback: CallbackFunction,
         error_callback: Option<CallbackFunction>,
         options: PositionOptions,
@@ -319,7 +310,7 @@ impl Geolocation {
     }
 
     // https://w3c.github.io/geolocation/#clearwatch-method
-    pub(crate) fn clear_watch(&self, cx: &mut CallContext, watch_id: i32) -> WebIdlResult<()> {
+    pub(crate) fn clear_watch(&self, cx: &BrandedCallContext<'_>, watch_id: i32) -> WebIdlResult<()> {
         let watch_id = watch_id.cast_unsigned();
 
         // 1. Remove watchId from this's [[watchIDs]].
@@ -1032,14 +1023,10 @@ impl VisibilityWait {
 }
 
 /// A new Geolocation of the window.
-///
-/// # Safety
-///
-/// `vm` must be the live VM, and `window` a live Window.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_geolocation_create_geolocation(vm: *mut c_void, window: *mut c_void) -> *mut c_void {
-    // SAFETY: The caller passes the live VM and a live Window.
-    let (vm, window) = unsafe { (&*vm.cast::<Vm>(), CppWindow::from_raw(window)) };
+pub extern "C" fn web_rust_geolocation_create_geolocation(window: &LentCppCell<cpp_class::Window>) -> *mut c_void {
+    let vm = window.vm();
+    let window = CppWindow::from_lent(window);
     cell_into_abi(allocate(vm, |_| Geolocation {
         window,
         watch_ids: RefCell::new(HashSet::new()),
@@ -1056,38 +1043,27 @@ pub unsafe extern "C" fn web_rust_geolocation_create_geolocation(vm: *mut c_void
 ///
 /// # Safety
 ///
-/// `vm` must be the live VM, `request` the live cell that the request was made with, and `result` lent for the call.
+/// `request` must be the live cell that the request was made with, and `result` lent for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_geolocation_receive_position(
-    vm: *mut c_void,
     request: *mut c_void,
     result: &GeolocationPositionResultAbi,
 ) {
-    // SAFETY: The caller passes the live VM and the live cell of a request.
-    let (vm, request) = unsafe {
-        (
-            &*vm.cast::<Vm>(),
-            POSITION_REQUEST_CLASS
-                .downcast(NonNull::new(request).expect("LibWeb passes the request"))
-                .expect("LibWeb passes a GeolocationPositionRequest"),
-        )
+    let vm = Vm::of_this_thread();
+    // SAFETY: The caller passes the live cell of a request.
+    let request = unsafe {
+        POSITION_REQUEST_CLASS
+            .downcast(NonNull::new(request).expect("LibWeb passes the request"))
+            .expect("LibWeb passes a GeolocationPositionRequest")
     };
     PositionRequest::receive_position(request, vm, result);
 }
 
 /// The page's emulated position data changed, which a watch observes.
-///
-/// # Safety
-///
-/// `vm` must be the live VM, and `geolocation` the live cell of a Geolocation.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_geolocation_emulated_position_data_changed(
-    vm: *mut c_void,
-    geolocation: *mut c_void,
-    watch_id: u32,
-) {
-    // SAFETY: The caller passes the live VM and a live cell.
-    let (vm, geolocation) = unsafe { (&*vm.cast::<Vm>(), cell_from_abi::<Geolocation>(geolocation)) };
+pub extern "C" fn web_rust_geolocation_emulated_position_data_changed(geolocation: &InterfaceCell, watch_id: u32) {
+    let vm = geolocation.vm();
+    let geolocation = geolocation.object::<Geolocation>();
     Geolocation::emulated_position_data_changed(geolocation, vm, watch_id);
 }
 
@@ -1095,21 +1071,15 @@ pub unsafe extern "C" fn web_rust_geolocation_emulated_position_data_changed(
 ///
 /// # Safety
 ///
-/// `vm` must be the live VM, and `wait` the live cell that the observer was made with.
+/// and `wait` the live cell that the observer was made with.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_geolocation_document_visibility_changed(
-    vm: *mut c_void,
-    wait: *mut c_void,
-    is_visible: bool,
-) {
-    // SAFETY: The caller passes the live VM and the live cell of a wait.
-    let (vm, wait) = unsafe {
-        (
-            &*vm.cast::<Vm>(),
-            VISIBILITY_WAIT_CLASS
-                .downcast(NonNull::new(wait).expect("LibWeb passes the wait"))
-                .expect("LibWeb passes a GeolocationVisibilityWait"),
-        )
+pub unsafe extern "C" fn web_rust_geolocation_document_visibility_changed(wait: *mut c_void, is_visible: bool) {
+    let vm = Vm::of_this_thread();
+    // SAFETY: The caller passes the live cell of a wait.
+    let wait = unsafe {
+        VISIBILITY_WAIT_CLASS
+            .downcast(NonNull::new(wait).expect("LibWeb passes the wait"))
+            .expect("LibWeb passes a GeolocationVisibilityWait")
     };
     VisibilityWait::document_visibility_changed(wait, vm, is_visible);
 }

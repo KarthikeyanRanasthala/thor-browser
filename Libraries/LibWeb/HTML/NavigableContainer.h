@@ -47,8 +47,6 @@ public:
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#potentially-delays-the-load-event
     bool currently_delays_the_load_event() const;
 
-    bool content_navigable_has_session_history_entry_and_ready_for_navigation() const;
-
     ReplicatedContainerState replicated_container_state();
     bool suppresses_viewport_scrolling() const { return m_suppresses_viewport_scrolling; }
 
@@ -65,7 +63,7 @@ public:
     bool stats_displayed() const { return m_reported_stats_displayed.value_or(false); }
 
 protected:
-    NavigableContainer(DOM::Document&, DOM::QualifiedName);
+    explicit NavigableContainer(DOM::RustMadePrefix);
 
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void attribute_changed(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&) override;
@@ -83,11 +81,9 @@ protected:
 
     void set_potentially_delays_the_load_event(bool value);
 
-private:
-    virtual bool is_navigable_container() const override { return true; }
-
     virtual void finalize() override;
 
+private:
     static void finish_destroying_the_child_navigable(Navigable&);
 
     void report_stats_displayed(bool);
@@ -95,6 +91,7 @@ private:
 
     bool m_suppresses_viewport_scrolling { false };
     bool m_potentially_delays_the_load_event { true };
+    bool m_content_navigable_may_be_restored { false };
 
     struct ReportedContentNavigableViewport {
         DevicePixelRect rect;
@@ -106,12 +103,5 @@ private:
     void report_used_color_scheme(CSS::PreferredColorScheme);
     CSS::PreferredColorScheme m_used_color_scheme { CSS::PreferredColorScheme::Light };
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<HTML::NavigableContainer>() const { return is_navigable_container(); }
 
 }

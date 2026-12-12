@@ -154,15 +154,15 @@ TEST_CASE(sites_group_processes_by_privacy)
             names.append(row.child(i)->text(0));
         return names;
     };
-    EXPECT_EQ(child_names(*regular_site), (QStringList { "RequestServer", "WebContent" }));
-    EXPECT_EQ(child_names(*private_site), (QStringList { "ImageDecoder", "RequestServer", "WebContent" }));
+    EXPECT_EQ(child_names(*regular_site), (QStringList { "ladybird-net", "ladybird-render" }));
+    EXPECT_EQ(child_names(*private_site), (QStringList { "ladybird-image", "ladybird-net", "ladybird-render" }));
 
     private_site->setExpanded(true);
     processes->setCurrentItem(private_site);
     EXPECT(QMetaObject::invokeMethod(window.findChild<QTimer*>(), "timeout", Qt::DirectConnection));
     regular_site = find_row("example.com");
     private_site = find_row("example.com (Private)");
-    auto* ungrouped_request_server = find_row("RequestServer (Private)");
+    auto* ungrouped_request_server = find_row("ladybird-net (Private)");
     EXPECT_EQ(processes->currentItem(), private_site);
     EXPECT(!regular_site->isExpanded());
     EXPECT(private_site->isExpanded());
@@ -187,7 +187,7 @@ TEST_CASE(browser_is_not_terminable_and_can_be_copied)
     EXPECT(!button->isEnabled());
     EXPECT_EQ(processes->topLevelItemCount(), 1);
     auto* browser = processes->topLevelItem(0);
-    EXPECT_EQ(browser->text(0), QString("Browser"));
+    EXPECT_EQ(browser->text(0), QString("ladybird"));
     processes->setCurrentItem(browser);
     EXPECT(!button->isEnabled());
     bool inspected_menu = false;
@@ -219,7 +219,8 @@ TEST_CASE(end_process_terminates_a_child_and_handles_disappearing_selection)
     Core::EventLoop event_loop;
     Core::ResourceImplementation::install(make<Core::ResourceImplementationFile>(MUST(String::from_utf8(TEST_RESOURCE_ROOT ""sv))));
     WebView::ProcessManager manager;
-    auto pipe = MUST(Core::System::pipe2(O_CLOEXEC));
+    auto pipe_ends = MUST(Core::System::pipe2(O_CLOEXEC));
+    Array<int, 2> pipe { pipe_ends[0].release(), pipe_ends[1].release() };
     auto child = MUST(Core::Process::spawn({
         .executable = "/bin/cat",
         .file_actions = { Core::FileAction::DupFd { pipe[0], STDIN_FILENO } },
@@ -305,7 +306,8 @@ TEST_CASE(helper_processes_are_listed_with_the_site_they_work_for)
     Core::EventLoop event_loop;
     Core::ResourceImplementation::install(make<Core::ResourceImplementationFile>(MUST(String::from_utf8(TEST_RESOURCE_ROOT ""sv))));
     WebView::ProcessManager manager;
-    auto pipe = MUST(Core::System::pipe2(O_CLOEXEC));
+    auto pipe_ends = MUST(Core::System::pipe2(O_CLOEXEC));
+    Array<int, 2> pipe { pipe_ends[0].release(), pipe_ends[1].release() };
     Vector<pid_t> pids;
     ScopeGuard cleanup = [&] {
         for (auto pid : pids) {

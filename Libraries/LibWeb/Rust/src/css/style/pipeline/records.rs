@@ -306,9 +306,9 @@ pub(crate) struct RareStyleFacts {
     /// The identity of the counter-style registry of its style scope, where the style reads it,
     /// or zero.
     pub(in super::super) counter_style_environment_identity: u64,
-    /// The scope the winning `animation-name` was declared in, where the `@keyframes` it names are
-    /// looked for first.
-    pub(in super::super) animation_name_scope: DeclarationScope,
+    /// The scopes the winning `animation-name` and `position-try-fallbacks` were declared in, where the names they
+    /// refer to are looked for first.
+    pub(in super::super) declaration_scopes: DeclarationScopes,
     /// The pseudo-elements of the element that generate a box, which a pass settles as it styles
     /// them beside the element.
     // NB: Records styled alike but for these hold the same style, so `same_as` leaves them out.
@@ -322,6 +322,50 @@ const _: () = assert!(std::mem::offset_of!(Record, header) == 56);
 const _: () = assert!(size_of::<RecordFacts>() == 4);
 const _: () = assert!(size_of::<GroupValueFacts>() == 40);
 const _: () = assert!(size_of::<RareStyleFacts>() == 128);
+
+/// The scopes an element's winning `animation-name` and `position-try-fallbacks` were declared in, packed into one
+/// word, since every record with a style of its own holds them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeclarationScopes {
+    /// The shadow root scope of the `animation-name`, or the document's for an unscoped one, which no shadow root's is.
+    animation_name: TreeScopeID,
+    /// The tree scope of the style sheet of the `position-try-fallbacks`, or `NO_SCOPE` where no style sheet
+    /// declared it.
+    position_try_fallbacks: u32,
+}
+
+impl DeclarationScopes {
+    const NO_SCOPE: u32 = u32::MAX;
+
+    pub(in super::super) fn new(animation_name: DeclarationScope, position_try_fallbacks: Option<TreeScopeID>) -> Self {
+        Self {
+            animation_name: match animation_name {
+                DeclarationScope::Shadow(scope) => scope,
+                DeclarationScope::Unscoped => TreeScopeID::DOCUMENT,
+            },
+            position_try_fallbacks: position_try_fallbacks.map_or(Self::NO_SCOPE, |scope| scope.0),
+        }
+    }
+
+    pub(crate) fn animation_name(self) -> DeclarationScope {
+        match self.animation_name {
+            TreeScopeID::DOCUMENT => DeclarationScope::Unscoped,
+            scope => DeclarationScope::Shadow(scope),
+        }
+    }
+
+    pub(crate) fn position_try_fallbacks(self) -> Option<TreeScopeID> {
+        (self.position_try_fallbacks != Self::NO_SCOPE).then_some(TreeScopeID(self.position_try_fallbacks))
+    }
+
+    /// Whether either declaration came from a sheet of a shadow tree, which the names it refers to are looked for in.
+    pub(in super::super) fn name_shadow_tree(self) -> bool {
+        self.animation_name != TreeScopeID::DOCUMENT
+            || self
+                .position_try_fallbacks()
+                .is_some_and(|scope| scope != TreeScopeID::DOCUMENT)
+    }
+}
 
 impl RareStyleFacts {
     /// These facts, with `inheritable` as the custom properties the element's children inherit.
@@ -358,7 +402,7 @@ impl RareStyleFacts {
         value_facts: GroupValueFacts,
         custom_property_reads: crate::css::style::custom_property_cascade::LonghandCustomPropertyReads,
         reads: ComputationReads,
-        animation_name_scope: DeclarationScope,
+        declaration_scopes: DeclarationScopes,
     ) -> Self {
         Self {
             inheritable_custom_properties,
@@ -368,7 +412,7 @@ impl RareStyleFacts {
             custom_property_reads,
             reads,
             counter_style_environment_identity,
-            animation_name_scope,
+            declaration_scopes,
             pseudo_element_styles: PseudoElementStyles::NONE,
         }
     }
@@ -389,7 +433,7 @@ impl RareStyleFacts {
             custom_property_reads: Default::default(),
             reads: ComputationReads::default(),
             counter_style_environment_identity,
-            animation_name_scope: DeclarationScope::Unscoped,
+            declaration_scopes: DeclarationScopes::new(DeclarationScope::Unscoped, None),
             pseudo_element_styles: PseudoElementStyles::NONE,
         }
     }
@@ -407,7 +451,7 @@ impl RareStyleFacts {
             && self.custom_property_reads == other.custom_property_reads
             && self.reads == other.reads
             && self.counter_style_environment_identity == other.counter_style_environment_identity
-            && self.animation_name_scope == other.animation_name_scope
+            && self.declaration_scopes == other.declaration_scopes
     }
 }
 
@@ -674,6 +718,11 @@ impl RetainedState {
 }
 
 impl Record {
+    /// The computed values the record holds.
+    pub(crate) fn computed_values(&self) -> crate::css::computed_value_views::ComputedValuesView<'_> {
+        crate::css::computed_value_views::ComputedValuesView::of(&self.payloads)
+    }
+
     /// What the element's computation recorded and read beyond its values, which most elements
     /// share with their siblings, and which the record's rare set holds beside its groups.
     pub(in super::super) fn rare(&self) -> &Arc<RareStyleFacts> {
@@ -862,10 +911,7 @@ impl Record {
     /// Settles whether the groups of the record hold images: on the thread that built them, which has them at hand, and
     /// among others, for the serial step that names the record's slot to read a flag.
     pub(in super::super) fn settle_holds_image_values(&self) {
-        // SAFETY: The record holds a reference to each of its groups.
-        let holds_image_values =
-            unsafe { crate::css::computed_values::style_group_payloads_hold_image_values(&self.payloads.pointers()) };
-        self.header.set_holds_image_values(holds_image_values);
+        self.header.set_holds_image_values(self.payloads.holds_image_values());
     }
 
     /// What a view of the record depends on, for a slot to take it.
@@ -946,7 +992,7 @@ impl Record {
             && self.rare().reads == other.rare().reads
             && self.rare().counter_style_environment_identity == other.rare().counter_style_environment_identity
             && self.holds_the_same_custom_declarations_as(other)
-            && self.rare().animation_name_scope == other.rare().animation_name_scope
+            && self.rare().declaration_scopes == other.rare().declaration_scopes
             && same_store(self.custom_properties(), other.custom_properties())
             && same_store(
                 self.inheritable_custom_properties(),
@@ -985,6 +1031,20 @@ impl Record {
                 .with_custom_properties(None),
             header: RecordHeader::new(facts),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of_test_sample(
+        base: &Arc<Record>,
+        animated_overlay: crate::css::animated_overlay::AnimatedOverlay,
+    ) -> Self {
+        Self::sample(
+            base,
+            &base.payloads,
+            Arc::new(animated_overlay),
+            0,
+            computed::FinalStyleRecordID::NONE,
+        )
     }
 
     /// The record of a style holding `value_of(property)` for each longhand, as a test makes one.
@@ -1140,15 +1200,13 @@ impl RetainedState {
         &self,
         node: StyleNodeID,
     ) -> Option<Option<&Arc<crate::css::custom_properties::CustomPropertyStore>>> {
-        let environment = self.computed_group_sets.custom_property_environment_identity(node);
-        let sampled = self
-            .element_custom_property_data
-            .get(&node)
-            .filter(|held| {
-                held.sampled_over.is_some() && (environment == Some(held.identity) || held.sampled_over == environment)
-            })?
-            .identity;
-        Some(self.custom_property_environments.store(sampled))
+        let held = self.element_custom_property_data.get(&node)?;
+        let sampled_over = held.sampled_over?;
+        let environment = self.computed_group_sets.custom_property_environment_identity(node)?;
+        if environment != held.identity && environment != sampled_over {
+            return None;
+        }
+        Some(self.custom_property_environments.store(held.identity))
     }
 
     /// Install the record of a style the host made holding `payloads`, whose computed values are
@@ -1615,6 +1673,40 @@ impl RetainedRecords {
         cells.release();
     }
 
+    /// Drop any held match list that references an entry flagged in `is_dead`, without copying
+    /// pages or interning tables when live entry numbers did not change.
+    pub(super) fn drop_dead_matches(&mut self, is_dead: &[bool]) {
+        // NB: Elements sharing a style hold one list, which is checked once. The lists dropped are
+        //     kept until the end, so that no other list takes the place of one of them.
+        let mut checked: HashMap<*const u32, bool> = HashMap::default();
+        let mut dropped: Vec<MatchList> = Vec::new();
+        let mut has_dead = |matches: &MatchList| {
+            *checked.entry(matches.as_ptr()).or_insert_with(|| {
+                matches
+                    .iter()
+                    .any(|&entry| is_dead.get(entry as usize).copied().unwrap_or(false))
+            })
+        };
+        for page_index in 0..self.pages.len() {
+            if !self.pages[page_index].iter().any(|slot| {
+                slot.held
+                    .as_ref()
+                    .and_then(|held| held.matches.as_ref())
+                    .is_some_and(&mut has_dead)
+            }) {
+                continue;
+            }
+            for held in Arc::make_mut(&mut self.pages[page_index])
+                .iter_mut()
+                .filter_map(|slot| slot.held.as_mut())
+            {
+                if held.matches.as_ref().is_some_and(&mut has_dead) {
+                    dropped.extend(held.matches.take());
+                }
+            }
+        }
+    }
+
     /// Renumber the matches the records hold for a rebuilt rule index, where `renumbering` has the
     /// entry standing for each one of the index before. An element that matched an entry the
     /// rebuilt index lost holds no matches, and is matched against the whole index when restyled.
@@ -1843,6 +1935,9 @@ pub(super) struct Records<'a> {
     /// it then hands its children the composition the host lays over the record it holds, as one
     /// a reference pass computed anew does, custom property stores of its own included.
     composes_over_equal_records: Option<fn(&Record, &Record) -> bool>,
+    /// Whether children inherit the after-change styles of their parents, as a starting style does: the compositions
+    /// that hold no values of transitions, and the records beneath the others.
+    inherits_after_change_styles: bool,
 }
 
 impl<'a> Records<'a> {
@@ -1858,6 +1953,17 @@ impl<'a> Records<'a> {
             cells,
             previous,
             composes_over_equal_records: None,
+            inherits_after_change_styles: false,
+        }
+    }
+
+    /// These records, handing children the after-change styles of their parents: what an element's starting style
+    /// inherits.
+    /// https://drafts.csswg.org/css-transitions-2/#starting-style
+    pub(super) fn inheriting_after_change_styles(self) -> Self {
+        Self {
+            inherits_after_change_styles: true,
+            ..self
         }
     }
 
@@ -1871,13 +1977,29 @@ impl<'a> Records<'a> {
     }
 
     /// The view of the composition of the animations of `node` over the record it holds, where the
-    /// host composes them over that record, values of running transitions included: a child
-    /// inherits them as it inherits any animated value.
+    /// host composes them over that record, values of running transitions included unless these
+    /// records hand down after-change styles: a child inherits them as it inherits any animated
+    /// value.
     ///
     /// NB: A transition of the child decides against the after-change style, which inherits the
     ///     parent's after-change style: the decision takes the value beneath the transitions of
     ///     the ancestor the child inherits it from, as the records mark the values they inherit.
     pub(super) fn composition(&self, node: StyleNodeID) -> Option<computed::StyleRecordView<'a>> {
+        let composition = self.composition_with_transitions(node)?;
+
+        // FIXME: A composition that holds values of both animations and transitions should hand down the values of its
+        //        animations alone, rather than none of them.
+        if self.inherits_after_change_styles
+            && composition
+                .animated_overlay
+                .is_some_and(|overlay| overlay.holds_values_of_transitions())
+        {
+            return None;
+        }
+        Some(composition)
+    }
+
+    fn composition_with_transitions(&self, node: StyleNodeID) -> Option<computed::StyleRecordView<'a>> {
         let sets = &self.state.computed_group_sets;
         let record = self.get_shared(node)?;
         if let Some(view) = sets.composition_over_record(node, record) {
@@ -1902,6 +2024,8 @@ impl<'a> Records<'a> {
         };
         // NB: Only an element whose animations sampled custom properties asks whether its record
         //     holds the ones they were sampled over, which compares the records.
+        // FIXME: Where these records hand down after-change styles, hand down the values the animations of `node`
+        //        sampled without those of its transitions.
         if let Some(sampled) = self.sampled_custom_properties(node)
             && self.samples_custom_properties_of(node, record)
         {

@@ -31,12 +31,6 @@ struct CanonicalNestedHistory {
     Vector<NonnullRefPtr<CanonicalSessionHistoryEntry>> entries;
 };
 
-struct PopulatedDocument {
-    NonnullRefPtr<CanonicalDocument> document;
-    // The origin of a document the hosting process creates for inline content in place of the response.
-    Optional<URL::Origin> inline_content_origin {};
-};
-
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state-2
 class WEBVIEW_API CanonicalDocumentState final : public RefCounted<CanonicalDocumentState> {
 public:
@@ -47,7 +41,6 @@ public:
     ~CanonicalDocumentState();
 
     Web::HTML::SessionHistoryDocumentStateDescriptor descriptor() const;
-    void save_the_state_of_the_populated_document();
 
     // NB: The identity the processes hosting the document state's documents give it.
     Web::HTML::CrossProcessId id;
@@ -58,7 +51,7 @@ public:
     // AD-HOC: The document populated for the document state becomes its document when its entry is activated. A reload
     //         populates the document state of the active session history entry, whose document stays the navigable's
     //         active document until then.
-    Optional<PopulatedDocument> populated_document;
+    RefPtr<CanonicalDocument> populated_document;
 
     Variant<Web::HTML::SerializedPolicyContainer, Web::HTML::DocumentStateClient> history_policy_container { Web::HTML::DocumentStateClient::Tag };
     Web::Fetch::Infrastructure::RequestReferrerType request_referrer { Web::Fetch::Infrastructure::RequestReferrer::Client };
@@ -75,9 +68,12 @@ public:
     Utf16String navigable_target_name;
     Vector<CanonicalNestedHistory> nested_histories;
 
-    // Saved root used when repopulating this document state.
-    // The renderer can report entry URLs, but cannot supply this root.
-    Optional<LocalFileRoot> local_file_root;
+    // Whether the UI process populated local file content for this document state.
+    bool held_local_file_content { false };
+    // The UUID of the WebExtension whose page the UI process populated for this document state, if any. Traversing
+    // back to the entry may load every file of that extension again.
+    // FIXME: Keep this in the session history that is saved and restored, as held_local_file_content is.
+    Optional<String> held_extension_uuid;
 
 private:
     explicit CanonicalDocumentState(Web::HTML::CrossProcessId);
@@ -101,8 +97,6 @@ public:
     static ErrorOr<NonnullRefPtr<CanonicalSessionHistoryEntry>> create_from_descriptor(Web::HTML::SessionHistoryEntryDescriptor const&, DocumentStates&, UpdateDocumentState = UpdateDocumentState::No);
 
     ~CanonicalSessionHistoryEntry();
-
-    ErrorOr<void> update_from_descriptor(Web::HTML::SessionHistoryEntryDescriptor const&);
 
     Web::HTML::SessionHistoryEntryDescriptor descriptor() const;
     Web::HTML::SessionHistoryEntryIdentity identity() const { return { document_state->id, navigation_api_id }; }

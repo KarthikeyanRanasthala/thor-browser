@@ -4,12 +4,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibURL/ExtensionScheme.h>
 #include <LibURL/Site.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalWindow.h>
+#include <LibWebView/Extension.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebUI.h>
@@ -42,11 +44,14 @@ CanonicalDocument::CanonicalDocument(Web::HTML::CrossProcessId id, URL::URL crea
     , m_relevant_global_object(move(relevant_global_object))
     , m_active_sandboxing_flag_set(active_sandboxing_flag_set)
     , m_is_initial_about_blank(is_initial_about_blank)
+    , m_extension_load_serial(Extension::last_load_serial())
 {
     if (m_creation_url.scheme() == "about"sv && m_creation_url.path_segment_count() == 1) {
         if (auto page = WebUI::page_for_host(m_creation_url.path_segments().first()); page.has_value() && page->type != WebUI::PageType::Static)
             m_web_ui_host = MUST(String::from_utf8(page->host));
     }
+    if (!m_origin.is_opaque() && URL::is_extension_scheme(m_origin.scheme().value_or({})))
+        m_extension_uuid = m_origin.host().serialize();
 }
 
 CanonicalDocument::~CanonicalDocument() = default;
@@ -75,7 +80,7 @@ bool CanonicalDocument::is_top_level() const
 
 bool CanonicalDocument::may_share_a_process_with_tabs_of_its_origin() const
 {
-    if (!is_top_level() || m_origin.is_opaque() || m_web_ui_host.has_value() || is_local_file_content())
+    if (!is_top_level() || m_origin.is_opaque() || m_web_ui_host.has_value() || m_is_local_file_content)
         return false;
 
     auto const& scheme = m_origin.scheme();
@@ -94,30 +99,28 @@ void CanonicalDocument::set_host(RefPtr<WebContentPage> host)
         m_relevant_global_object->agent().set_hosting_process_if_unset(m_host->client());
         // The process makes the document's requests through the RequestServer of the document's top-level site.
         m_host->client().request_server_site_bindings().bind_sites_of(*this);
-        // NB: The PDF viewer has an origin of its own, but it only ever replaces a document in the process of the PDF's
-        //     site, so it brings no second site along.
-        auto is_pdf_viewer = !m_origin.is_opaque() && m_origin.scheme() == "resource"sv;
-        if (auto site = URL::Site::serialize_for_partitioning(m_origin); site.has_value() && !is_pdf_viewer)
+        if (auto site = URL::Site::serialize_for_partitioning(m_origin); site.has_value())
             m_host->client().did_host_document_of_site(site.release_value());
         m_host->client().note_hosted_document(*this);
     }
 }
 
-// NB: Only a navigation the UI process admitted to a file: URL creates a document from one, and the document takes the
-//     root the UI process used to read the file. A blob: URL entry local file content added carries that content's origin, as a document
-//     created from it does. The entry can be revoked once the document exists, so this is settled when the document is
-//     populated, before a process is chosen to host it.
-void CanonicalDocument::determine_whether_it_is_local_file_content(BlobURLStore const* blob_url_store, Optional<LocalFileRoot> root_of_read_file)
+// NB: Only a navigation the UI process admitted to a file: URL creates a document from one.
+void CanonicalDocument::determine_whether_it_is_local_file_content(BlobURLStore const* blob_url_store, URL::Origin const& resource_origin)
 {
-    if (m_creation_url.scheme() == "file"sv)
-        m_local_file_root = move(root_of_read_file);
-    else if (m_creation_url.scheme() == "blob"sv && blob_url_store)
-        m_local_file_root = blob_url_store->local_file_root_of_entry(Utf16String::from_utf8(m_creation_url.serialize(URL::ExcludeFragment::Yes)), m_origin);
-    else
-        m_local_file_root.clear();
+    m_is_local_file_content = m_creation_url.scheme() == "file"sv
+        || (m_creation_url.scheme() == "blob"sv
+            && blob_url_store
+            && blob_url_store->is_entry_of_local_file_content(Utf16String::from_utf8(m_creation_url.serialize(URL::ExcludeFragment::Yes)), resource_origin));
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#make-active
+void CanonicalDocument::did_get_content_scripts(HashTable<u64> extensions_with_content_scripts)
+{
+    m_extension_load_serial = Extension::last_load_serial();
+    m_extensions_with_content_scripts = move(extensions_with_content_scripts);
+}
+
 void CanonicalDocument::make_active()
 {
     // 1. Let window be document's relevant global object.

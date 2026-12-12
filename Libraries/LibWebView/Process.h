@@ -79,10 +79,20 @@ public:
     // The broker serves this process alone, so it lives exactly as long as the process does.
     void set_connect_broker(NonnullOwnPtr<Sandbox::ConnectBroker> broker) { m_connect_broker = move(broker); }
 #endif
+    // What the process was started in, where the system confines a process from outside. It is kept for as long as
+    // this record is, because it holds what the system ends the process with once nothing holds it anymore.
+    void set_launch_sandbox(NonnullRefPtr<Core::ProcessLaunchSandbox> sandbox) { m_launch_sandbox = move(sandbox); }
     void save_crash_report(Optional<int> exit_status);
     ByteString const& saved_crash_report_name() const { return m_saved_crash_report_name; }
 
     pid_t pid() const { return m_pid; }
+    Optional<Core::Process const&> core_process() const
+    {
+        if (m_process.has_value())
+            return *m_process;
+        return {};
+    }
+    ErrorOr<void> terminate(Core::Process::TerminationMode) const;
     u64 child_id() const { return m_child_id; }
     void did_register(Badge<ProcessManager>, u64 child_id);
 
@@ -99,7 +109,7 @@ public:
     // secrets.
     static Vector<ByteString> helper_process_environment(ProcessType);
     static ErrorOr<Optional<pid_t>> get_process_pid(StringView process_name, StringView pid_path);
-    static ErrorOr<int> create_ipc_socket(ByteString const& socket_path);
+    static ErrorOr<Core::SocketHandle> create_ipc_socket(ByteString const& socket_path);
 
 private:
     struct ProcessAndIPCTransport {
@@ -116,6 +126,8 @@ private:
 
     OwnPtr<Sandbox::ConnectBroker> m_connect_broker;
 #endif
+    RefPtr<Core::ProcessLaunchSandbox> m_launch_sandbox;
+
     Process(ProcessType, pid_t);
 
     pid_t m_pid { -1 };

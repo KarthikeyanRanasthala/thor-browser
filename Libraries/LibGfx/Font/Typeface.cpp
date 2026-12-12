@@ -12,11 +12,13 @@
 #include <AK/Diagnostics.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
+#include <LibCore/File.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/Font/FontDatabase.h>
 #include <LibGfx/Font/FontTable.h>
 #include <LibGfx/Font/FontVariationSettings.h>
 #include <LibGfx/Font/Typeface.h>
+#include <LibGfx/RustFFI.h>
 #ifdef AK_OS_MACOS
 #    include <LibGfx/Font/TypefaceCoreText.h>
 #endif
@@ -42,7 +44,7 @@ Optional<String> Typeface::postscript_name() const
     return face_name(harfbuzz_typeface(), HB_OT_NAME_ID_POSTSCRIPT_NAME);
 }
 
-FlyString const& Typeface::family() const
+Utf16FlyString const& Typeface::family() const
 {
     return description().family();
 }
@@ -67,57 +69,6 @@ ReadonlyBytes Typeface::FontDataBacking::bytes() const
     return storage.visit(
         [](Core::AnonymousBuffer const& anonymous_buffer) { return anonymous_buffer.bytes(); },
         [](NonnullOwnPtr<Core::MappedFile> const& mapped_file) { return mapped_file->bytes(); });
-}
-
-static constexpr FourCC truetype_tag { "true" };
-
-static bool is_sfnt_version(u32 tag)
-{
-    // https://learn.microsoft.com/en-us/typography/opentype/spec/otff#table-directory
-    return tag == 0x00010000 || tag == FourCC { "OTTO" }.to_u32() || tag == truetype_tag.to_u32();
-}
-
-// https://learn.microsoft.com/en-us/typography/opentype/spec/otff#table-directory
-// The rules of FreeType for a table directory. A table that starts after the end of the data does not count, and
-// neither does one that ends after it, except for the metrics tables, which FreeType cuts off.
-static bool is_valid_table_directory(FontDataReader const& data, size_t offset, u32 version)
-{
-    if (!data.contains(offset, 12))
-        return false;
-    size_t table_count = data.u16_at(offset + 4);
-    if (table_count == 0)
-        return false;
-    // FreeType checks the directory of a face with CFF outlines no further.
-    if (version == FourCC { "OTTO" }.to_u32())
-        return data.contains(offset + 12, table_count * 16);
-
-    size_t valid_tables = 0;
-    bool has_head = false;
-    bool has_sing = false;
-    bool has_meta = false;
-    for (size_t index = 0; index < table_count && data.contains(offset + 12 + index * 16, 16); ++index) {
-        auto record = offset + 12 + index * 16;
-        auto tag = data.u32_at(record);
-        size_t table_offset = data.u32_at(record + 8);
-        size_t table_length = data.u32_at(record + 12);
-        if (table_offset > data.bytes().size())
-            continue;
-        if (table_length > data.bytes().size() - table_offset && tag != FourCC { "hmtx" }.to_u32() && tag != FourCC { "vmtx" }.to_u32())
-            continue;
-        ++valid_tables;
-        if (tag == FourCC { "head" }.to_u32() || tag == FourCC { "bhed" }.to_u32()) {
-            // Each font header must have its full size, whichever of them FreeType reads.
-            if (table_length < 54)
-                return false;
-            has_head = true;
-        } else if (tag == FourCC { "SING" }.to_u32()) {
-            has_sing = true;
-        } else if (tag == FourCC { "META" }.to_u32()) {
-            has_meta = true;
-        }
-    }
-    // A face with SING and META tables, which Adobe fonts of single glyphs have, does not need a font header.
-    return valid_tables > 0 && (has_head || (has_sing && has_meta));
 }
 
 // https://learn.microsoft.com/en-us/typography/opentype/spec/fvar#instancerecord
@@ -151,22 +102,14 @@ static u32 named_instance_count(hb_face_t* face)
     return instance_count + 1;
 }
 
-// Font data must have a face that FreeType loads as an SFNT font and that HarfBuzz reads. These are the rules by which
-// FreeType loads the tables of a face.
+// Font data must have a face that FreeType loads as an SFNT font and that HarfBuzz reads. The Rust code checks the
+// rules by which FreeType loads the tables of a face, and HarfBuzz tells which faces and named instances it reads.
 static ErrorOr<void> validate_face(ReadonlyBytes bytes, u32 ttc_index)
 {
-    // Skia does not load font data of more than 1 GiB.
-    if (bytes.size() > 1 * GiB)
-        return Error::from_string_literal("Font data is too large");
-
     auto face_index = ttc_index & 0xFFFF;
-    FontDataReader data { bytes };
-    auto directory_offset = table_directory_offset(data, face_index);
-    if (!directory_offset.has_value() || !data.contains(*directory_offset, 4))
-        return Error::from_string_literal("Font data has no face in the SFNT format");
-    auto version = data.u32_at(*directory_offset);
-    if (!is_sfnt_version(version) || !is_valid_table_directory(data, *directory_offset, version))
-        return Error::from_string_literal("Font data has no face in the SFNT format");
+    size_t error_length = 0;
+    if (auto const* error = FFI::sfnt_rust_validate_face(bytes.data(), bytes.size(), face_index, &error_length))
+        return Error::from_string_view(StringView { error, error_length });
 
     auto* blob = hb_blob_create(reinterpret_cast<char const*>(bytes.data()), bytes.size(), HB_MEMORY_MODE_READONLY, nullptr, nullptr);
     ScopeGuard destroy_blob = [&] { hb_blob_destroy(blob); };
@@ -174,60 +117,6 @@ static ErrorOr<void> validate_face(ReadonlyBytes bytes, u32 ttc_index)
         return Error::from_string_literal("Font data has no face that HarfBuzz can read");
     auto* face = hb_face_create(blob, ttc_index);
     ScopeGuard destroy_face = [&] { hb_face_destroy(face); };
-
-    auto has_table = [&](char const* tag) { return face_has_table(face, FourCC { tag }); };
-    // A header of a table that FreeType reads with its fixed size, from the following data if the table is shorter.
-    auto read_header = [&](char const* tag, size_t size) -> Optional<FontDataReader> {
-        FontTable table { face, FourCC { tag } };
-        if (table.is_empty() || !table.with_following_data().contains(0, size))
-            return {};
-        return table.with_following_data();
-    };
-
-    // https://learn.microsoft.com/en-us/typography/opentype/spec/head
-    // A face without outlines can be an Apple bitmap font, which has a bhed table instead of a head table.
-    bool has_outlines = has_table("glyf") || has_table("CFF ") || has_table("CFF2");
-    auto bitmap_header = has_outlines ? Optional<FontDataReader> {} : read_header("bhed", 54);
-    bool is_apple_bitmap_font = bitmap_header.has_value();
-    auto header = bitmap_header;
-    if (!is_apple_bitmap_font || has_table("sbix")) {
-        header = read_header("head", 54);
-        if (!header.has_value())
-            return Error::from_string_literal("Font face has no head table");
-    }
-    auto units_per_em = header->u16_at(18);
-    if (units_per_em < 16 || units_per_em > 16384)
-        return Error::from_string_literal("Font face has an invalid number of units per em");
-
-    // https://learn.microsoft.com/en-us/typography/opentype/spec/maxp
-    if (!has_table("maxp"))
-        return Error::from_string_literal("Font face has no maxp table");
-
-    // https://learn.microsoft.com/en-us/typography/opentype/spec/hhea
-    // A TrueType font for macOS does not need horizontal metrics.
-    if (!is_apple_bitmap_font) {
-        if (read_header("hhea", 36).has_value()) {
-            if (!has_table("hmtx"))
-                return Error::from_string_literal("Font face has no hmtx table");
-        } else if (version != truetype_tag.to_u32()) {
-            return Error::from_string_literal("Font face has no hhea table");
-        }
-    }
-
-    if (version == FourCC { "OTTO" }.to_u32()) {
-        // https://learn.microsoft.com/en-us/typography/opentype/spec/otff#organization-of-an-opentype-font
-        if (!has_table("CFF ") && !has_table("CFF2"))
-            return Error::from_string_literal("Font face with CFF outlines has no CFF table");
-    } else {
-        // https://learn.microsoft.com/en-us/typography/opentype/spec/loca
-        // FreeType needs a loca table for every TrueType face that it does not draw from bitmap strikes alone. It
-        // draws a face without outlines or strikes as a face with empty outlines, and color bitmaps replace outlines.
-        bool has_scalable_outlines = has_outlines && !has_table("CBLC") && !has_table("CBDT");
-        bool has_bitmap_strikes = has_table("EBLC") || has_table("CBLC") || has_table("bloc") || has_table("sbix");
-        if ((has_scalable_outlines || !has_bitmap_strikes) && !has_table("loca"))
-            return Error::from_string_literal("Font face has no loca table");
-    }
-
     if ((ttc_index >> 16) > named_instance_count(face))
         return Error::from_string_literal("Font face has no such named instance");
     return {};
@@ -282,8 +171,6 @@ Typeface::~Typeface()
 {
     if (auto observer = s_destruction_observer.load(AK::MemoryOrder::memory_order_acquire))
         observer(m_id);
-    if (m_cmap_font)
-        hb_font_destroy(m_cmap_font);
     if (m_harfbuzz_face)
         hb_face_destroy(m_harfbuzz_face);
     if (m_harfbuzz_blob)
@@ -316,27 +203,27 @@ void keep_recent_font(NonnullRefPtr<Font const> font)
 
 }
 
-NonnullRefPtr<Font> Typeface::font(float point_size, FontVariationSettings const& variations, Gfx::ShapeFeatures const& shape_features, FontSynthesis synthesis) const
+NonnullRefPtr<Font> Typeface::font(float point_size, FontVariationSettings const& variations, Gfx::ShapeFeatures const& shape_features, FontSynthesis synthesis, FontMetricsOverrides const& metrics_overrides, FontPalette palette) const
 {
     RefPtr<Font> font;
     {
         MutexLocker locker { m_fonts_mutex };
-        FontCacheKey key { point_size, variations.to_sorted_list(), shape_features, synthesis };
+        FontCacheKey key { point_size, variations.to_sorted_list(), shape_features, synthesis, metrics_overrides, palette };
 
         // A font that another thread is destroying cannot be referenced any more, and a new font replaces it.
         if (auto it = m_fonts.find(key); it != m_fonts.end() && it->value->try_ref())
             return adopt_ref(*it->value);
 
-        font = adopt_ref(*new Font(*this, point_size, point_size, variations, shape_features, synthesis));
+        font = adopt_ref(*new Font(*this, point_size, point_size, variations, shape_features, synthesis, metrics_overrides, move(palette)));
         m_fonts.set(move(key), font.ptr());
     }
     keep_recent_font(*font);
     return font.release_nonnull();
 }
 
-NonnullRefPtr<Font> Typeface::invisible_font(float point_size, FontVariationSettings const& variations, Gfx::ShapeFeatures const& shape_features, FontSynthesis synthesis) const
+NonnullRefPtr<Font> Typeface::invisible_font(float point_size, FontVariationSettings const& variations, Gfx::ShapeFeatures const& shape_features, FontSynthesis synthesis, FontMetricsOverrides const& metrics_overrides, FontPalette palette) const
 {
-    auto font = adopt_ref(*new Font(*this, point_size, point_size, variations, shape_features, synthesis));
+    auto font = adopt_ref(*new Font(*this, point_size, point_size, variations, shape_features, synthesis, metrics_overrides, move(palette)));
     font->m_is_invisible = true;
     return font;
 }
@@ -344,10 +231,27 @@ NonnullRefPtr<Font> Typeface::invisible_font(float point_size, FontVariationSett
 void Typeface::forget_font(Font const& font) const
 {
     MutexLocker locker { m_fonts_mutex };
-    FontCacheKey key { font.point_size(), font.variation_settings().to_sorted_list(), font.features(), font.synthesis() };
+    FontCacheKey key { font.point_size(), font.variation_settings().to_sorted_list(), font.features(), font.synthesis(), font.metrics_overrides(), font.palette() };
     // Invisible variants are not in the cache, and a newer font may have replaced this one.
     if (auto it = m_fonts.find(key); it != m_fonts.end() && it->value == &font)
         m_fonts.remove(it);
+}
+
+u16 Typeface::color_palette_count() const
+{
+    return hb_ot_color_palette_get_count(harfbuzz_typeface());
+}
+
+Optional<u16> Typeface::color_palette_usable_with(PaletteBackground background) const
+{
+    auto* face = harfbuzz_typeface();
+    auto flag = background == PaletteBackground::Light ? HB_OT_COLOR_PALETTE_FLAG_USABLE_WITH_LIGHT_BACKGROUND : HB_OT_COLOR_PALETTE_FLAG_USABLE_WITH_DARK_BACKGROUND;
+    auto count = hb_ot_color_palette_get_count(face);
+    for (unsigned index = 0; index < count; ++index) {
+        if (hb_ot_color_palette_get_flags(face, index) & flag)
+            return static_cast<u16>(index);
+    }
+    return {};
 }
 
 hb_face_t* Typeface::harfbuzz_typeface() const
@@ -369,112 +273,6 @@ u16 Typeface::units_per_em() const
     return hb_face_get_upem(harfbuzz_typeface());
 }
 
-u32 Typeface::glyph_id_for_code_point(u32 code_point) const
-{
-    return glyph_page(code_point / GlyphPage::glyphs_per_page).glyph_ids[code_point % GlyphPage::glyphs_per_page];
-}
-
-Typeface::GlyphPage const& Typeface::glyph_page(size_t page_index) const
-{
-    struct GlyphPageCache {
-        AK_ALLOC_WITH_KMALLOC;
-
-        u64 last_use { 0 };
-        OwnPtr<GlyphPage> page_zero;
-        HashMap<size_t, NonnullOwnPtr<GlyphPage>> pages;
-    };
-    struct ThreadGlyphPageCaches {
-        u64 last_typeface_id { 0 };
-        GlyphPageCache* last_cache { nullptr };
-        u64 use_clock { 0 };
-        HashMap<u64, NonnullOwnPtr<GlyphPageCache>> caches;
-    };
-    // NB: -Wexit-time-destructors is a Clang-only warning, and GCC rejects the
-    //     unknown option name in the pragma.
-#ifdef AK_COMPILER_CLANG
-    AK_IGNORE_DIAGNOSTIC("-Wexit-time-destructors", static thread_local ThreadGlyphPageCaches thread_caches)
-#else
-    static thread_local ThreadGlyphPageCaches thread_caches;
-#endif
-
-    auto& caches = thread_caches.caches;
-    auto* cache = thread_caches.last_cache;
-    if (thread_caches.last_typeface_id != m_id) {
-        if (auto it = caches.find(m_id); it != caches.end()) {
-            cache = it->value.ptr();
-        } else {
-            constexpr size_t maximum_cached_typefaces = 128;
-            if (caches.size() >= maximum_cached_typefaces) {
-                // NB: Evict the cache this thread used least recently. The caches of typefaces that are gone go first,
-                //     and the ones a text run alternates between stay: evicting any other would have them evict each
-                //     other at every switch once the caches of a long session filled up.
-                auto least_recently_used = caches.begin();
-                for (auto it = caches.begin(); it != caches.end(); ++it) {
-                    if (it->value->last_use < least_recently_used->value->last_use)
-                        least_recently_used = it;
-                }
-                caches.remove(least_recently_used);
-            }
-            auto new_cache = make<GlyphPageCache>();
-            cache = new_cache.ptr();
-            caches.set(m_id, move(new_cache));
-        }
-        cache->last_use = ++thread_caches.use_clock;
-        thread_caches.last_typeface_id = m_id;
-        thread_caches.last_cache = cache;
-    }
-
-    if (page_index == 0) {
-        if (!cache->page_zero) {
-            cache->page_zero = make<GlyphPage>();
-            populate_glyph_page(*cache->page_zero, 0);
-        }
-        return *cache->page_zero;
-    }
-    if (auto it = cache->pages.find(page_index); it != cache->pages.end()) {
-        return *it->value;
-    }
-
-    auto glyph_page = make<GlyphPage>();
-    populate_glyph_page(*glyph_page, page_index);
-    auto const* glyph_page_ptr = glyph_page.ptr();
-    cache->pages.set(page_index, move(glyph_page));
-    return *glyph_page_ptr;
-}
-
-static thread_local u64 s_glyph_pages_populated_on_this_thread = 0;
-
-u64 Typeface::glyph_pages_populated_on_this_thread()
-{
-    return s_glyph_pages_populated_on_this_thread;
-}
-
-void Typeface::populate_glyph_page(GlyphPage& glyph_page, size_t page_index) const
-{
-    ++s_glyph_pages_populated_on_this_thread;
-    u32 first_code_point = page_index * GlyphPage::glyphs_per_page;
-    auto* font = cmap_font();
-    auto glyph_count = this->glyph_count();
-    for (size_t i = 0; i < GlyphPage::glyphs_per_page; ++i) {
-        u32 code_point = first_code_point + i;
-        hb_codepoint_t glyph_id = 0;
-        // A cmap can name a glyph that the face does not have. Such a code point has no glyph.
-        if (!hb_font_get_nominal_glyph(font, code_point, &glyph_id) || glyph_id >= glyph_count)
-            glyph_id = 0;
-        glyph_page.glyph_ids[i] = static_cast<u16>(glyph_id);
-    }
-}
-
-// An unscaled font for code point lookups. The face's cmap gives the same glyphs at every size.
-hb_font_t* Typeface::cmap_font() const
-{
-    call_once(m_cmap_font_once, [&] {
-        m_cmap_font = hb_font_create(harfbuzz_typeface());
-        hb_font_make_immutable(m_cmap_font);
-    });
-    return m_cmap_font;
-}
-
 FaceDescription const& Typeface::description() const
 {
     call_once(m_description_once, [&] {
@@ -490,6 +288,7 @@ FontSynthesis Typeface::synthesis_for(FontSynthesisRequest const& request, FontV
 {
     auto style = style_for_variations(variations.to_sorted_list());
     FontSynthesis synthesis;
+    synthesis.allows_small_caps = request.allows_small_caps;
     // A face that is lighter than bold is drawn bolder for a bold request. A variable face whose weight axis stops
     // short of the weight asked for is drawn at the end of its axis instead, as its designer made it.
     if (request.allows_weight && request.weight >= 600 && style.weight < 600 && !description().has_axis(FourCC("wght").to_u32()))
@@ -597,13 +396,24 @@ ErrorOr<NonnullRefPtr<Gfx::Typeface const>> decode(Decoder& decoder)
         auto ttc_index = TRY(decoder.decode<u32>());
         if (!font_data.is_valid())
             return Error::from_string_literal("Typeface IPC data contained invalid font data");
-        return TRY(Gfx::Typeface::try_load_from_anonymous_buffer(move(font_data), ttc_index));
+        if (font_data.size() > Gfx::FFI::MAX_FONT_DATA_SIZE)
+            return Error::from_string_literal("Typeface IPC data contained too much font data");
+        // The sender can still write to the buffer it sent.
+        return TRY(Gfx::Typeface::try_load_from_anonymous_buffer(TRY(font_data.snapshot()), ttc_index));
     }
     case Gfx::Typeface::FontDataFormat::MappedFile: {
         auto file_path = TRY(decoder.decode<String>());
         auto ttc_index = TRY(decoder.decode<u32>());
 
-        auto typeface = TRY(Gfx::Typeface::try_load_from_mapped_file(TRY(Core::MappedFile::map(file_path)), ttc_index));
+        // The sender can also write to a file that it names.
+        auto file = TRY(Core::File::open(file_path, Core::File::OpenMode::Read));
+        auto size = TRY(file->size());
+        if (size > Gfx::FFI::MAX_FONT_DATA_SIZE)
+            return Error::from_string_literal("Typeface IPC data named a font file that is too large");
+        auto font_data = TRY(Core::AnonymousBuffer::create_with_size(size));
+        TRY(file->read_until_filled({ font_data.data<u8>(), font_data.size() }));
+
+        auto typeface = TRY(Gfx::Typeface::try_load_from_anonymous_buffer(move(font_data), ttc_index));
         typeface->set_file_path(move(file_path));
         return typeface;
     }

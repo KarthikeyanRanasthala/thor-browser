@@ -5,43 +5,60 @@
  */
 
 //! The asynchronous iterators of the interfaces implemented in Rust, https://webidl.spec.whatwg.org/#idl-async-iterable,
-//! for a value asynchronously iterable declaration.
+//! for a value or a pair asynchronously iterable declaration.
 
 use core::cell::Cell;
-use core::ptr::NonNull;
 
 use libjs_rust::api::{
-    Attribute, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, Gc, HostObject, JSHostClass, Must,
-    NativeFunction, Object, Promise, PropertyAttributes, PropertyKey, RawNativeFunctionPointer, Realm, Throw,
+    Array, Attribute, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, Gc, HostObject, JSHostClass,
+    Must, NativeFunction, Object, Promise, PropertyAttributes, PropertyKey, RawNativeFunctionPointer, Realm, Throw,
     ThrowCompletionOr, Trace, Value, Vm, call, create_iterator_result_object, host_data_of, is_host_instance_of,
 };
 
 use crate::bindings::CallContext;
 use crate::bindings::interface::{Interface, SecurityCheckType, define_operation, perform_a_security_check};
+use crate::bindings::intrinsics::ensure_iterator_prototype_object;
 use crate::bindings::promise::{NativeSteps, WebIdlPromise, create_promise};
-use crate::bindings::services::web_bindings_ensure_web_iterator_prototype;
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::StoredPromise;
 
 /// What the steps that get the next iteration result fulfill their promise with at the end of the iteration,
 /// https://webidl.spec.whatwg.org/#end-of-iteration
 pub(crate) const END_OF_ITERATION: Value = Value::EMPTY;
 
-/// What the implementation of an interface with a value asynchronously iterable declaration implements, for a default
+/// The kind of a default asynchronous iterator object, https://webidl.spec.whatwg.org/#default-asynchronous-iterator-object-kind
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AsyncIterationKind {
+    Key,
+    Value,
+    KeyValue,
+}
+
+/// What the implementation of an interface with an asynchronously iterable declaration implements, for a default
 /// asynchronous iterator object of the interface whose state its asynchronous iterator initialization steps created.
 pub(crate) trait AsyncIterable: Interface {
     type IteratorState: Trace + 'static;
 
     /// The steps to get the next iteration result, https://webidl.spec.whatwg.org/#dfn-get-the-next-iteration-result,
-    /// which return a promise fulfilled with the next value or END_OF_ITERATION.
-    fn get_the_next_iteration_result(cx: &CallContext, state: &Self::IteratorState) -> WebIdlPromise;
+    /// which return a promise fulfilled with END_OF_ITERATION or the next value, converted to a JavaScript value. For a
+    /// pair asynchronously iterable declaration, the next value is the result of pair_iteration_result().
+    fn get_the_next_iteration_result(cx: &BrandedCallContext<'_>, state: &Self::IteratorState) -> StoredPromise;
 
     /// The asynchronous iterator return algorithm, https://webidl.spec.whatwg.org/#asynchronous-iterator-return, of an
     /// interface whose IDL marks it [DefinesAsyncIteratorReturn].
-    fn asynchronous_iterator_return(cx: &CallContext, state: &Self::IteratorState, value: Value) -> WebIdlPromise;
+    fn asynchronous_iterator_return(
+        cx: &BrandedCallContext<'_>,
+        state: &Self::IteratorState,
+        value: Value,
+    ) -> StoredPromise;
 }
 
 /// What the generated bindings of an interface with an asynchronously iterable declaration define: the classes of its
 /// default asynchronous iterator objects.
 pub(crate) trait DefaultAsyncIteratorClasses: AsyncIterable {
+    /// Whether the asynchronously iterable declaration of the interface is a pair one.
+    const HAS_PAIR_DECLARATION: bool;
+
     /// The class of the cells of the default asynchronous iterator objects of the interface.
     const ASYNC_ITERATOR_CELL_CLASS: &'static EmbedderClass<DefaultAsyncIterator<Self>>;
 
@@ -52,10 +69,11 @@ pub(crate) trait DefaultAsyncIteratorClasses: AsyncIterable {
 /// A default asynchronous iterator object, https://webidl.spec.whatwg.org/#default-asynchronous-iterator-object,
 /// which is the host data of a host object of the asynchronous iterator class of its interface.
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct DefaultAsyncIterator<T: AsyncIterable> {
     realm: Gc<Realm>,
     state: T::IteratorState,
+    #[gc(untraced)]
+    kind: AsyncIterationKind,
     ongoing_promise: Cell<Option<Gc<Promise>>>,
     is_finished: Cell<bool>,
 }
@@ -84,30 +102,67 @@ pub(crate) fn define_async_iterator_properties(
     );
 }
 
+/// Defines the "entries", "keys", "values" and %Symbol.asyncIterator% methods of an interface with a pair asynchronously
+/// iterable declaration on its interface prototype object, https://webidl.spec.whatwg.org/#define-the-asynchronous-iteration-methods
+pub(crate) fn define_pair_async_iterator_properties(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    prototype: Gc<Object>,
+    entries: RawNativeFunctionPointer,
+    keys: RawNativeFunctionPointer,
+    values: RawNativeFunctionPointer,
+    length: i32,
+) {
+    define_operation(vm, realm, prototype, "entries", entries, length);
+    prototype.define_direct_property(
+        vm,
+        &PropertyKey::from(vm.well_known_symbols().async_iterator),
+        prototype.get_without_side_effects(vm, &vm.names.entries),
+        PropertyAttributes::new(Attribute::CONFIGURABLE | Attribute::WRITABLE),
+    );
+    define_operation(vm, realm, prototype, "keys", keys, length);
+    define_operation(vm, realm, prototype, "values", values, length);
+}
+
+/// What the steps to get the next iteration result of a pair asynchronously iterable declaration fulfill their promise
+/// with for the next value pair, whose key and value are converted to JavaScript values.
+///
+/// NB: The pair is an object without a prototype, so that a promise that is resolved with it is fulfilled with it,
+///     whatever "then" property script has defined on a prototype.
+pub(crate) fn pair_iteration_result(cx: &BrandedCallContext<'_>, key: Value, value: Value) -> Value {
+    let vm = cx.vm();
+    let pair = Object::create(vm, cx.realm(), None);
+    pair.create_data_property_or_throw(vm, &PropertyKey::from(0u32), key)
+        .must();
+    pair.create_data_property_or_throw(vm, &PropertyKey::from(1u32), value)
+        .must();
+    Value::from_object(pair)
+}
+
 /// A newly created default asynchronous iterator object for the interface in the realm of the call context, with the
-/// state that the asynchronous iterator initialization steps of the interface created.
+/// kind and the state that the asynchronous iterator initialization steps of the interface created.
 pub(crate) fn create_default_async_iterator<T: DefaultAsyncIteratorClasses>(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     state: T::IteratorState,
+    kind: AsyncIterationKind,
 ) -> Value {
     let vm = cx.vm();
     let realm = cx.realm();
     let iterator = T::ASYNC_ITERATOR_CELL_CLASS.allocate(vm, |_| DefaultAsyncIterator {
         realm,
         state,
+        kind,
         ongoing_promise: Cell::new(None),
         is_finished: Cell::new(false),
     });
-    // SAFETY: The realm is live, and the interface is asynchronously iterable.
-    let prototype = unsafe { web_bindings_ensure_web_iterator_prototype(realm.as_ptr().cast(), T::INTERFACE_NAME) };
-    let prototype = NonNull::new(prototype.cast::<Object>()).expect("LibWeb returns the iterator prototype object");
-    // SAFETY: LibWeb returns a live object, the iterator class has no hooks, and the host data is a live cell.
+    let prototype = ensure_iterator_prototype_object(vm, realm, T::INTERFACE_NAME);
+    // SAFETY: The iterator class has no hooks, and the host data is a live cell.
     let object = unsafe {
         HostObject::create(
             vm,
             realm,
             T::async_iterator_class(),
-            Some(Gc::from_non_null(prototype)),
+            Some(prototype),
             None,
             Some(iterator.as_non_null().cast()),
         )
@@ -288,7 +343,9 @@ pub(crate) fn async_iterator_next<T: DefaultAsyncIteratorClasses>(vm: &Vm) -> Th
 
         // 3. Let kind be object’s kind.
         // 4. Let nextPromise be the result of getting the next iteration result with object’s target and object.
-        let next_promise = T::get_the_next_iteration_result(&CallContext::new(vm, realm), &iterator.state);
+        let next_promise = CallContext::new(vm, realm)
+            .with_brand(|cx| T::get_the_next_iteration_result(cx, &iterator.state))
+            .raw();
 
         // 5. Let fulfillSteps be the following steps, given next:
         fn fulfill_steps<T: DefaultAsyncIteratorClasses>(
@@ -315,7 +372,27 @@ pub(crate) fn async_iterator_next<T: DefaultAsyncIteratorClasses>(vm: &Vm) -> Th
             }
 
             // 3. Otherwise, if interface has a pair asynchronously iterable declaration:
-            // NB: The bindings only handle a value asynchronously iterable declaration.
+            if T::HAS_PAIR_DECLARATION {
+                // 1. Assert: next is a value pair.
+                // 2. Return the iterator result for next and kind.
+                // NB: The steps of the interface hand over the pair as the result of pair_iteration_result().
+                let pair = next.as_object();
+                let key = pair.get(vm, &PropertyKey::from(0u32)).must();
+                let value = pair.get(vm, &PropertyKey::from(1u32)).must();
+                let result = match iterator.kind {
+                    AsyncIterationKind::Key => key,
+                    AsyncIterationKind::Value => value,
+                    AsyncIterationKind::KeyValue => {
+                        Value::from_object(Array::create_from(vm, iterator.realm, &[key, value]).upcast::<Object>())
+                    }
+                };
+                return Ok(Value::from_object(create_iterator_result_object(
+                    vm,
+                    iterator.realm,
+                    result,
+                    false,
+                )));
+            }
 
             // 4. Otherwise:
             //    1. Assert: interface has a value asynchronously iterable declaration.
@@ -424,7 +501,9 @@ pub(crate) fn async_iterator_return<T: DefaultAsyncIteratorClasses>(vm: &Vm) -> 
 
         // 4. Return the result of running the asynchronous iterator return algorithm for interface, given object’s
         //    target, object, and value.
-        let promise = T::asynchronous_iterator_return(&CallContext::new(vm, realm), &iterator.state, value);
+        let promise = CallContext::new(vm, realm)
+            .with_brand(|cx| T::asynchronous_iterator_return(cx, &iterator.state, value))
+            .raw();
         Ok(Value::from_object(promise.promise()))
     }
 

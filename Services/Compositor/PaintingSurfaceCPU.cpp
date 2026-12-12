@@ -44,7 +44,7 @@ NonnullRefPtr<PaintingSurface> PaintingSurface::adopt_impl(IntSize size, Nonnull
     if (impl->gl_target)
         context = Compositor::ThorVGGLTarget::context_identity();
 #endif
-    return adopt_ref(const_cast<PaintingSurface&>(*Compositor::RustFFI::compositor_painting_surface_create(size, context, impl.leak_ptr(), destroy_impl)));
+    return adopt_ref(const_cast<PaintingSurface&>(*Compositor::RustFFI::compositor_painting_surface_create(size, context, Compositor::RustFFI::PixelRange::Standard, impl.leak_ptr(), destroy_impl)));
 }
 
 #ifdef ENABLE_THORVG_GL
@@ -59,7 +59,7 @@ ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::wrap_shared_gl_buffer(S
 Compositor::ThorVGGLTarget const* PaintingSurface::gl_target() const { return impl().gl_target.ptr(); }
 #endif
 
-ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::try_create_with_size(IntSize size, BitmapFormat format, AlphaType alpha, RefPtr<SkiaBackendContext>, ColorSpace const&, TextAntialiasing aa)
+ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::try_create_with_size(IntSize size, BitmapFormat format, AlphaType alpha, RefPtr<SkiaBackendContext>, ColorSpace const&, TextAntialiasing aa, PixelRange)
 {
 #ifdef ENABLE_THORVG_GL
     if (Compositor::ThorVGGLTarget::enabled() && format == BitmapFormat::BGRA8888 && alpha == AlphaType::Premultiplied) {
@@ -96,6 +96,8 @@ FloatMatrix4x4 PaintingSurface::paint_matrix() const { return impl().state.trans
 Bitmap* PaintingSurface::backing_bitmap() const { return impl().bitmap.ptr(); }
 IntRect PaintingSurface::rect() const { return impl().bitmap->rect(); }
 IntSize PaintingSurface::size() const { return impl().bitmap->size(); }
+PixelRange PaintingSurface::pixel_range() const { return PixelRange::Standard; }
+void PaintingSurface::set_holds_unpremultiplied_pixels() { }
 void PaintingSurface::notify_content_will_change() { }
 RefPtr<SkiaBackendContext> PaintingSurface::skia_backend_context() const { return {}; }
 bool PaintingSurface::wraps_shared_image() const

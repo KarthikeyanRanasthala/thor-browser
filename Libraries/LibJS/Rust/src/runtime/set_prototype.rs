@@ -6,7 +6,7 @@
 
 use core::cell::Cell;
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::root::MarkedVec;
@@ -62,7 +62,7 @@ fn current_realm(vm: &Vm) -> Gc<Realm> {
 
 impl SetPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<SetPrototype> {
-        realm.create_object(vm, |_| SetPrototype {
+        realm.create_prototype_object(vm, |_| SetPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,

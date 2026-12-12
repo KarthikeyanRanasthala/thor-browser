@@ -13,8 +13,16 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PixelRange {
+    Standard,
+    Extended,
+}
+
 pub struct PaintingSurface {
     size: IntSize,
+    pixel_range: PixelRange,
     gpu_backend_context: *const c_void,
     raster_data: NonNull<c_void>,
     destroy_raster_data: unsafe extern "C" fn(*mut c_void),
@@ -25,8 +33,8 @@ impl PaintingSurface {
         self.size
     }
 
-    pub fn uses_gpu(&self) -> bool {
-        !self.gpu_backend_context.is_null()
+    pub fn pixel_range(&self) -> PixelRange {
+        self.pixel_range
     }
 
     pub fn shares_backend_with(&self, other: &PaintingSurface) -> bool {
@@ -88,12 +96,14 @@ impl Drop for PaintingSurface {
 pub unsafe extern "C" fn compositor_painting_surface_create(
     size: IntSize,
     gpu_backend_context: *const c_void,
+    pixel_range: PixelRange,
     raster_data: *mut c_void,
     destroy_raster_data: unsafe extern "C" fn(*mut c_void),
 ) -> *const PaintingSurface {
     let raster_data = NonNull::new(raster_data).expect("the C++ side passes the raster data of the surface");
     PaintingSurface::into_ffi(Rc::new(PaintingSurface {
         size,
+        pixel_range,
         gpu_backend_context,
         raster_data,
         destroy_raster_data,
@@ -150,6 +160,7 @@ pub mod testing {
             compositor_painting_surface_create(
                 size,
                 gpu_backend_context as *const c_void,
+                PixelRange::Standard,
                 NonNull::<u8>::dangling().as_ptr().cast(),
                 count_destroyed_raster_data,
             )
@@ -184,8 +195,6 @@ mod tests {
         let gpu = surface_for_testing(size, 0x10);
         let same_gpu = surface_for_testing(size, 0x10);
         let cpu = surface_for_testing(size, 0);
-        assert!(gpu.uses_gpu());
-        assert!(!cpu.uses_gpu());
         assert!(gpu.shares_backend_with(&same_gpu));
         assert!(!gpu.shares_backend_with(&cpu));
     }

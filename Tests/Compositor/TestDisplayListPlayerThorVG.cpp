@@ -13,6 +13,15 @@
 #include <LibMediaCodecs/VideoSurface.h>
 #include <LibTest/TemporaryDirectory.h>
 #include <LibTest/TestCase.h>
+#include <harfbuzz/hb.h>
+
+static u32 glyph_id_for(Gfx::Font const& font, u32 code_point)
+{
+    hb_codepoint_t glyph_id = 0;
+    if (!hb_font_get_nominal_glyph(font.harfbuzz_font(), code_point, &glyph_id))
+        return 0;
+    return glyph_id;
+}
 
 TEST_CASE(thorvg_draws_into_existing_pixels_and_restores_nested_clips)
 {
@@ -100,8 +109,8 @@ TEST_CASE(thorvg_draws_both_positioned_glyphs_from_a_registered_font)
     Compositor::DisplayListPlayerThorVG::clear(*surface, Gfx::Color::White);
     Compositor::DrawnFonts fonts;
     Compositing::DisplayListGlyph glyphs[] = {
-        { { 0, 0 }, font->glyph_id_for_code_point('A') },
-        { { 40, 0 }, font->glyph_id_for_code_point('A') }
+        { { 0, 0 }, glyph_id_for(*font, 'A') },
+        { { 40, 0 }, glyph_id_for(*font, 'A') }
     };
     EXPECT_NE(glyphs[0].glyph_id, 0u);
     Compositing::DrawGlyphRun run {};
@@ -150,6 +159,8 @@ TEST_CASE(thorvg_replays_successive_video_frames_from_the_same_sink)
         .bit_depth = 8,
         .subsampling = Media::Subsampling::yuv420(),
         .color_metadata = {},
+        .alpha_type = {},
+        .attached_alpha_bit_depth = {},
     };
     auto layout = MUST(Media::frame_plane_layout(metadata.size, metadata.bit_depth, metadata.subsampling));
     Test::TemporaryDirectory directory { "ThorVGVideoFrame"sv };
@@ -178,7 +189,7 @@ TEST_CASE(thorvg_replays_successive_video_frames_from_the_same_sink)
     };
     auto present = [&](u8 luma) {
         memset(buffer.data<u8>(), luma, layout.y_size);
-        current_frame = MUST(Media::create_received_video_frame(metadata, buffer, 1, [] { }));
+        current_frame = MUST(Media::create_received_video_frame(metadata, buffer, {}, 1, [] { }));
         return paint();
     };
     auto dark = present(16);

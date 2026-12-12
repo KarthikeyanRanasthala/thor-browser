@@ -13,28 +13,9 @@
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGSymbolElement);
-
-SVGSymbolElement::SVGSymbolElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGGraphicsElement(document, qualified_name)
+SVGSymbolElement::SVGSymbolElement(DOM::RustMadePrefix prefix)
+    : SVGGraphicsElement(prefix)
 {
-}
-
-void SVGSymbolElement::initialize_element()
-{
-    SVGFitToViewBox::initialize_fit_to_view_box(*this);
-}
-
-void SVGSymbolElement::visit_edges(Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    SVGFitToViewBox::visit_edges(visitor);
-}
-
-void SVGSymbolElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
-{
-    Base::attribute_changed(name, old_value, value, namespace_);
-    SVGFitToViewBox::attribute_changed(*this, name, value);
 }
 
 bool SVGSymbolElement::is_direct_child_of_use_shadow_tree() const

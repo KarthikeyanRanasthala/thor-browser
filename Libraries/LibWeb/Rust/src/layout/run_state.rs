@@ -26,6 +26,39 @@ pub(crate) struct LayoutScratch {
     fragment_builder_scratch: fragment_tree::FragmentBuilderScratch,
 }
 
+impl LayoutScratch {
+    /// Lets go of what a pass works in and the next one does not read: where the pass placed each box.
+    pub(crate) fn trim(&mut self) {
+        self.fragment_builder_scratch.trim();
+    }
+
+    /// Counts what the scratch keeps of one pass for the next.
+    pub(crate) fn report_memory(&self, report: &mut super::memory_report::LayoutMemoryReport) {
+        use super::memory_report::LayoutMemoryOwner;
+        let mut cached_fragments = Vec::new();
+        let mut payloads_past_runs = 0;
+        let mut bytes = self.intrinsic_size_caches.heap_size()
+            + self.fc_run_cache_store.heap_size(&mut report.sizer, |entry, _| {
+                let Some(root) = &entry.result.fragment else {
+                    return;
+                };
+                cached_fragments.push(root.fragment.clone());
+                if let Some(payloads) = &root.payloads_past_run {
+                    payloads_past_runs += size_of_val(&**payloads) + payloads.heap_bytes();
+                }
+            })
+            + payloads_past_runs
+            + self.in_flow_block_cache_store.heap_size(&mut report.sizer);
+        bytes += self.text_memos.heap_size(&mut report.sizer);
+        bytes += self.prepared_inline_content_memos.heap_size(&mut report.sizer);
+        report.add(LayoutMemoryOwner::Memos, bytes);
+        // NB: The committed fragments were counted before these, so only what the memos alone hold is counted here.
+        for fragment in &cached_fragments {
+            report.add_fragment_tree(fragment);
+        }
+    }
+}
+
 /// What layout found out that the host hears of once the layout that found it is committed: what the
 /// container-relative lengths it resolved depend on, and the natural size it negotiated for the box of an `<svg>`
 /// document element. A run hands them to its parent with its result, so a discarded result tells the host nothing.
@@ -227,6 +260,9 @@ pub(crate) struct RunState {
     fragments: Option<fragment_tree::RunFragmentBuilder>,
     /// For the run of a fragmentainer, what it found out so far about breaking in it.
     fragmentainer_outcome: RefCell<super::fragmentation::FragmentainerOutcome>,
+    /// How many times a sizing step of the run asked for a size the contents of a box give it. A sizing step that
+    /// leaves the count as it found it took nothing from the contents of the box it sized.
+    content_sizes_asked_for: Cell<u64>,
 }
 
 /// Where a box is placed: the offset of its content box in the containing block it is placed in.
@@ -263,7 +299,7 @@ impl FactsDecidedByParent {
         frame: geometry::Frame,
         containing_block_size: FfiCssPixelSize,
     ) -> Self {
-        let insets = link.placement.insets.in_frame(geometry::Frame::PHYSICAL, frame);
+        let insets = link.placement.insets().in_frame(geometry::Frame::PHYSICAL, frame);
         Self {
             placement: Some(BoxPlacement {
                 content_offset_in_containing_block: link.offset_in_frame(frame, containing_block_size),
@@ -277,7 +313,7 @@ impl FactsDecidedByParent {
             },
             default_scroll_shift: None,
             fragment_facts: FragmentFactsDecidedByParent {
-                show: link.placement.shown_as.facts,
+                show: link.placement.show_facts(),
                 breaks: fragment_tree::BreakFacts::default(),
             },
         }
@@ -300,8 +336,9 @@ pub(crate) struct PercentageBlockSizeDependency {
     pub(crate) has_descendant_that_depends_on_percentage_block_size: bool,
 }
 
-type PercentageBlockSizeDependenciesInProgress =
-    RefCell<smallvec::SmallVec<[(Node, PercentageBlockSizeDependency); 8]>>;
+pub(crate) type PercentageBlockSizeDependenciesSoFar = smallvec::SmallVec<[(Node, PercentageBlockSizeDependency); 8]>;
+
+type PercentageBlockSizeDependenciesInProgress = RefCell<PercentageBlockSizeDependenciesSoFar>;
 
 /// Keeps tracking the percentage block size dependency of a box while its layout is in progress.
 pub(crate) struct PercentageBlockSizeDependencyTracking<'state> {
@@ -423,6 +460,7 @@ impl RunState {
             host_findings: HostFindingsSink::default(),
             fragments,
             fragmentainer_outcome: RefCell::default(),
+            content_sizes_asked_for: Cell::new(0),
         };
         run(&state, pass.for_run(root, root_containing_block, &state.host_findings))
     }
@@ -446,6 +484,15 @@ impl RunState {
     pub(crate) fn take_host_findings(&self) -> Option<Box<HostFindings>> {
         let findings = self.host_findings.take();
         (!findings.is_empty()).then(|| Box::new(findings))
+    }
+
+    pub(crate) fn content_sizes_asked_for(&self) -> u64 {
+        self.content_sizes_asked_for.get()
+    }
+
+    pub(crate) fn note_content_size_asked_for(&self) {
+        self.content_sizes_asked_for
+            .set(self.content_sizes_asked_for.get().wrapping_add(1));
     }
 
     pub(crate) fn is_content_sizing(&self) -> bool {
@@ -501,6 +548,19 @@ impl RunState {
         self.update_percentage_block_size_dependency_of(node, |dependency| {
             dependency.depends_on_percentage_block_size = true;
         });
+    }
+
+    /// The percentage block size dependencies found so far for the run's root and the boxes whose layout is in
+    /// progress, which a check of a reused layout compares and puts back.
+    pub(crate) fn percentage_block_size_dependencies_so_far(&self) -> PercentageBlockSizeDependenciesSoFar {
+        self.percentage_block_size_dependencies_in_progress.borrow().clone()
+    }
+
+    pub(crate) fn put_back_percentage_block_size_dependencies(
+        &self,
+        dependencies: PercentageBlockSizeDependenciesSoFar,
+    ) {
+        *self.percentage_block_size_dependencies_in_progress.borrow_mut() = dependencies;
     }
 
     /// Whether this run resolves the percentage block size dependency of `node`: the run root, or a box whose layout is

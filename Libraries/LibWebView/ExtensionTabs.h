@@ -1,0 +1,58 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/Function.h>
+#include <AK/Optional.h>
+#include <AK/String.h>
+#include <AK/StringView.h>
+#include <AK/Vector.h>
+#include <LibURL/Forward.h>
+#include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebView/Forward.h>
+
+// The Hub's side of the tabs API of extensions.
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs
+//
+// The tabs that extensions see are the views of the browser, other than a view that is part of another view's tab, the
+// background page of an extension, and the views of private sessions, of which extensions see nothing. A tab's ID is
+// its view's ID. The Hub describes its tabs to each request, does what the request asks for itself, and sends the
+// events of tabs to the documents of extensions that listen to them.
+namespace WebView::ExtensionTabs {
+
+// Whether extensions see the view as a tab.
+bool is_tab(ViewImplementation const&);
+
+// The IDs of the tabs, in their order.
+Vector<u64> tab_ids();
+
+// The JSON of the tab, as the extension sees it.
+String tab_json(Extension const&, ViewImplementation const& tab);
+
+// The JSON of the tab that the page is part of, as the extension sees it, if the page is part of a tab.
+Optional<String> tab_json_of_page(Extension const&, WebContentPage const&);
+
+// The tab of the page with the ID, in the process of the RequestServer client, or the tab that the client loads
+// navigations for.
+Optional<u64> tab_of_request(int client_id, Optional<u64> page_id);
+
+// An extension loaded, whose documents may listen to the events of tabs.
+void extension_did_load();
+
+// Runs the function of the tabs API that the document of the extension in the navigable called, with its arguments as
+// a JSON array, and answers the page.
+void handle_request(WebContentPage&, Extension const&, CanonicalNavigable const& sender, URL::URL const& sender_url, Web::HTML::CrossProcessId document_id, u64 request_id, StringView function_name, StringView arguments_json);
+
+// What views tell of themselves, for the events of tabs.
+void view_did_open(ViewImplementation&);
+void view_did_change(ViewImplementation const&);
+// Makes the changes of the callback to the view, and tells extensions of them only once all of them are made.
+void change_view(ViewImplementation const&, Function<void()> const&);
+void view_did_become_active(ViewImplementation const&);
+void view_will_close(ViewImplementation const&);
+
+}

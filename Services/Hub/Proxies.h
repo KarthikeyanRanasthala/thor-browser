@@ -11,11 +11,12 @@
 #include <AK/RefCounted.h>
 #include <Hub/View.h>
 #include <LibCore/GeolocationProvider.h>
+#include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/DefaultBrowser.h>
+#include <LibWebView/ExtensionPopup.h>
 #include <LibWebView/ExternalURLHandler.h>
 #include <LibWebView/GamepadSource.h>
 #include <LibWebView/MediaSessionCoordinator.h>
-#include <LibWebView/MicrophoneAuthorizer.h>
 #include <LibWebView/NotificationBackend.h>
 #include <LibWebView/PictureInPictureWindow.h>
 #include <LibWebView/SpellChecker.h>
@@ -44,6 +45,22 @@ private:
     View& m_view;
     u64 m_view_id { 0 };
     Gfx::IntSize m_size;
+};
+
+class ExtensionPopupInUI final : public WebView::ExtensionPopup {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    ExtensionPopupInUI(View&, u64 owner_view_id, String extension_id);
+    virtual ~ExtensionPopupInUI() override;
+
+    virtual WebView::ViewImplementation& view() override { return m_view; }
+
+private:
+    virtual void did_resize(Gfx::IntSize) override;
+
+    View& m_view;
+    u64 m_view_id { 0 };
 };
 
 class MediaSessionPlatformBackendInUI final : public WebView::MediaSessionPlatformBackend {
@@ -106,24 +123,32 @@ private:
     Core::GeolocationAuthorization m_authorization { Core::GeolocationAuthorization::Unknown };
 };
 
-// NB: The Hub never waits for the UI, so it keeps the last authorization the UI told it about.
-class MicrophoneAuthorizerInUI final : public WebView::MicrophoneAuthorizer {
+// NB: The Hub never waits for the UI, so it keeps the last authorization the UI told it about for each device.
+class CaptureAuthorizerInUI final : public WebView::CaptureAuthorizer {
 public:
-    explicit MicrophoneAuthorizerInUI(WebView::MicrophoneAuthorization);
-    virtual ~MicrophoneAuthorizerInUI() override;
+    CaptureAuthorizerInUI(WebView::CaptureAuthorization microphone, WebView::CaptureAuthorization camera);
+    virtual ~CaptureAuthorizerInUI() override;
 
-    static MicrophoneAuthorizerInUI* the();
+    static CaptureAuthorizerInUI* the();
 
-    void did_change_authorization(WebView::MicrophoneAuthorization);
+    void did_change_authorization(WebView::CaptureDevice, WebView::CaptureAuthorization);
 
 private:
-    virtual WebView::MicrophoneAuthorization authorization() const override { return m_authorization; }
-    virtual void request_authorization(Function<void(WebView::MicrophoneAuthorization)> on_complete) override;
-    // NB: The UI opens the system settings itself.
-    virtual void open_system_settings() override { }
+    struct Device {
+        WebView::CaptureAuthorization authorization;
+        Vector<Function<void(WebView::CaptureAuthorization)>> pending_requests {};
+    };
 
-    WebView::MicrophoneAuthorization m_authorization;
-    Vector<Function<void(WebView::MicrophoneAuthorization)>> m_pending_requests;
+    Device& device(WebView::CaptureDevice);
+    Device const& device(WebView::CaptureDevice) const;
+
+    virtual WebView::CaptureAuthorization authorization(WebView::CaptureDevice device) const override { return this->device(device).authorization; }
+    virtual void request_authorization(WebView::CaptureDevice, Function<void(WebView::CaptureAuthorization)> on_complete) override;
+    // NB: The UI opens the system settings itself.
+    virtual void open_system_settings(WebView::CaptureDevice) override { }
+
+    Device m_microphone;
+    Device m_camera;
 };
 
 class DefaultBrowserInUI final : public WebView::DefaultBrowser {
@@ -201,6 +226,7 @@ public:
     void did_check(u64 request_id, Vector<Web::SpellingError>);
     void did_guess(u64 request_id, Vector<Utf16String>);
     void did_suggest(u64 request_id, Optional<Web::WritingSuggestion>);
+    void did_find_text_replacement(u64 request_id, Optional<Web::TextReplacement>);
 
 private:
     virtual DocumentTag create_document_tag() override;
@@ -212,10 +238,12 @@ private:
     virtual bool learns_for_every_tag() const override { return m_learns_for_every_tag; }
     virtual bool can_suggest() const override { return m_can_suggest; }
     virtual void suggest(DocumentTag, Utf16String const& text, u32 caret_offset, Function<void(Optional<Web::WritingSuggestion>)> on_complete) override;
+    virtual void find_text_replacement(DocumentTag, Utf16String const& text, Function<void(Optional<Web::TextReplacement>)> on_complete) override;
 
     HashMap<u64, Function<void(Vector<Web::SpellingError>)>> m_pending_checks;
     HashMap<u64, Function<void(Vector<Utf16String>)>> m_pending_guesses;
     HashMap<u64, Function<void(Optional<Web::WritingSuggestion>)>> m_pending_suggestions;
+    HashMap<u64, Function<void(Optional<Web::TextReplacement>)>> m_pending_text_replacements;
     u64 m_next_request_id { 1 };
     DocumentTag m_next_document_tag { 1 };
     bool m_learns_for_every_tag { true };

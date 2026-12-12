@@ -6,7 +6,7 @@
 
 //! WebVTT: The Web Video Text Tracks Format, https://w3c.github.io/webvtt/
 
-pub(crate) mod exports;
+mod cue_text;
 pub(crate) mod parser;
 pub(crate) mod vtt_cue;
 pub(crate) mod vtt_region;

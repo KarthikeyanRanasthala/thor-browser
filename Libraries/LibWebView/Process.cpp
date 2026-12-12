@@ -28,8 +28,10 @@
 #endif
 
 #if defined(AK_OS_WINDOWS)
+#    include <AK/Utf16View.h>
 #    include <AK/Windows.h>
 #    include <LibIPC/HandleBrokerServer.h>
+#    include <LibWebView/HelperOutputRelay.h>
 #endif
 
 namespace WebView {
@@ -70,11 +72,18 @@ void Process::save_crash_report(Optional<int> exit_status)
     m_crash_report = nullptr;
 }
 
+ErrorOr<void> Process::terminate(Core::Process::TerminationMode mode) const
+{
+    if (!m_process.has_value())
+        return Error::from_errno(ESRCH);
+    return m_process->terminate(mode);
+}
+
 Process::~Process()
 {
     // NB: A helper that never made it into the ProcessManager would run on untracked, so it is ended instead.
     if (m_process.has_value() && m_child_id == 0) {
-        (void)Core::Process::terminate_process(m_pid, Core::Process::TerminationMode::Forceful);
+        (void)m_process->terminate(Core::Process::TerminationMode::Forceful);
 #if defined(AK_OS_MACOS)
         Application::transport_bootstrap_server().unregister_child_transport(m_pid);
 #endif
@@ -132,29 +141,131 @@ Vector<ByteString> Process::helper_process_environment(ProcessType type)
         "PULSE_RUNTIME_PATH"sv,
         "PULSE_SERVER"sv,
     };
-    // Mesa and the Vulkan loader read these to select and configure the GPU driver.
+    // PipeWire's library reads these to find its daemon, and the Browser uses them to decide which daemon the camera
+    // clients may connect to.
+    static constexpr Array camera_names {
+        "PIPEWIRE_REMOTE"sv,
+        "PIPEWIRE_RUNTIME_DIR"sv,
+    };
+    // Mesa, its drivers, libva, NVIDIA's driver and the Vulkan loader read these to select and configure the GPU driver.
     static constexpr Array gpu_prefixes {
+        "ACO_"sv,
+        "AMD_"sv,
+        "ANV_"sv,
         "DRI_PRIME"sv,
+        "INTEL_"sv,
+        "LIBVA_"sv,
         "MESA_"sv,
+        "NAK_"sv,
+        "NVK_"sv,
+        "RADV_"sv,
         "VK_"sv,
         "__EGL_"sv,
         "__GLX_"sv,
         "__GL_"sv,
+        "__NV_"sv,
+        "__VK_"sv,
+    };
+    // Other programs of the user load what a driver's shader cache on disk holds.
+    static constexpr Array driver_shader_cache_prefixes {
+        "MESA_DISK_CACHE_"sv,
+        "MESA_GLSL_CACHE_"sv,
+        "MESA_SHADER_CACHE_"sv,
+        "__GL_SHADER_DISK_CACHE"sv,
+    };
+    static constexpr Array driver_shader_cache_settings {
+        "MESA_GLSL_CACHE_DISABLE=true"sv,
+        "MESA_SHADER_CACHE_DISABLE=true"sv,
+        "__GL_SHADER_DISK_CACHE=0"sv,
     };
 
+#if defined(AK_OS_WINDOWS)
+    // The system's own libraries read these to find the system, the directories of the user and what the machine is.
+    // Winsock, for one, does not start without SystemRoot.
+    static constexpr Array system_names {
+        "ALLUSERSPROFILE"sv,
+        "APPDATA"sv,
+        "CommonProgramFiles"sv,
+        "CommonProgramFiles(x86)"sv,
+        "CommonProgramW6432"sv,
+        "LOCALAPPDATA"sv,
+        "NUMBER_OF_PROCESSORS"sv,
+        "OS"sv,
+        "PROCESSOR_ARCHITECTURE"sv,
+        "ProgramData"sv,
+        "ProgramFiles"sv,
+        "ProgramFiles(x86)"sv,
+        "ProgramW6432"sv,
+        "SystemDrive"sv,
+        "SystemRoot"sv,
+        "TEMP"sv,
+        "TMP"sv,
+        "USERNAME"sv,
+        "USERPROFILE"sv,
+        "windir"sv,
+    };
+
+    // A name is the same name in any case there.
+    auto is_one_of = [](StringView name, auto const& names) {
+        return any_of(names, [&](auto candidate) { return name.equals_ignoring_ascii_case(candidate); });
+    };
+    auto starts_with_one_of = [](StringView name, auto const& prefixes) {
+        return any_of(prefixes, [&](auto prefix) { return name.starts_with(prefix, CaseSensitivity::CaseInsensitive); });
+    };
+#else
+    auto is_one_of = [](StringView name, auto const& names) {
+        return names.contains_slow(name);
+    };
+    auto starts_with_one_of = [](StringView name, auto const& prefixes) {
+        return any_of(prefixes, [&](auto prefix) { return name.starts_with(prefix); });
+    };
+#endif
+
+    auto uses_gpu_driver = first_is_one_of(type, ProcessType::Compositor, ProcessType::VideoDecoderServer);
     Vector<ByteString> environment;
-    for (auto** variable = Core::Environment::raw_environ(); *variable; ++variable) {
-        auto entry = Core::Environment::Entry::from_chars(*variable);
-        auto is_allowed = allowed_names.contains_slow(entry.name) || any_of(allowed_prefixes, [&](auto prefix) { return entry.name.starts_with(prefix); });
-        if (type == ProcessType::RequestServer) {
-            is_allowed |= certificate_names.contains_slow(entry.name);
-        }
+    auto keep_if_allowed = [&](Core::Environment::Entry const& entry) {
+        auto is_allowed = is_one_of(entry.name, allowed_names) || starts_with_one_of(entry.name, allowed_prefixes);
+#if defined(AK_OS_WINDOWS)
+        is_allowed |= is_one_of(entry.name, system_names);
+#endif
+        if (type == ProcessType::RequestServer)
+            is_allowed |= is_one_of(entry.name, certificate_names);
         if (type == ProcessType::AudioServer)
-            is_allowed |= audio_names.contains_slow(entry.name);
-        if (type == ProcessType::Compositor || type == ProcessType::VideoDecoderServer)
-            is_allowed |= any_of(gpu_prefixes, [&](auto prefix) { return entry.name.starts_with(prefix); });
+            is_allowed |= is_one_of(entry.name, audio_names);
+        if (type == ProcessType::CameraServer)
+            is_allowed |= is_one_of(entry.name, camera_names);
+        if (uses_gpu_driver) {
+            is_allowed |= starts_with_one_of(entry.name, gpu_prefixes);
+            is_allowed &= !starts_with_one_of(entry.name, driver_shader_cache_prefixes);
+        }
         if (is_allowed)
             environment.append(entry.full_entry);
+    };
+
+#if defined(AK_OS_WINDOWS)
+    // NB: The C runtime keeps its copy of the environment in the code page of the system, which cannot hold every name
+    //     that a user or a directory may have. The system's own copy can.
+    auto* block = GetEnvironmentStringsW();
+    if (!block)
+        return environment;
+    ScopeGuard free_block = [&] { FreeEnvironmentStringsW(block); };
+    for (auto const* variable = block; *variable; variable += wcslen(variable) + 1) {
+        // The command interpreter keeps the current directory of each drive under a name that begins with an equals
+        // sign, which no helper has a use for.
+        if (*variable == L'=')
+            continue;
+        auto utf8_variable = Utf16View { reinterpret_cast<char16_t const*>(variable), wcslen(variable) }.to_utf8();
+        if (utf8_variable.is_error())
+            continue;
+        keep_if_allowed(Core::Environment::Entry::from_string(utf8_variable.value()));
+    }
+#else
+    for (auto** variable = Core::Environment::raw_environ(); *variable; ++variable)
+        keep_if_allowed(Core::Environment::Entry::from_chars(*variable));
+#endif
+    if (uses_gpu_driver) {
+        for (auto setting : driver_shader_cache_settings)
+            environment.append(setting);
     }
     return environment;
 }
@@ -169,7 +280,7 @@ static void watch_with_process_reaper(pid_t pid)
 
     if (!s_tried_to_start_process_reaper) {
         s_tried_to_start_process_reaper = true;
-        auto candidate_paths = get_paths_for_helper_process("ProcessReaper"sv);
+        auto candidate_paths = get_paths_for_helper_process("ladybird-reaper"sv);
         if (!candidate_paths.is_error()) {
             for (auto const& path : candidate_paths.value()) {
                 if (!FileSystem::exists(path))
@@ -207,20 +318,39 @@ static void apply_helper_spawn_options([[maybe_unused]] ProcessType type, Core::
     // Ctrl+C in the terminal that the Browser was started from must reach only the Browser, which ends its helpers once
     // it has quit. A helper that died of it first would look like a crash to a Browser that is still running.
     spawn_options.new_process_group = true;
-#if defined(AK_OS_MACOS) || defined(AK_OS_LINUX)
+#if defined(AK_OS_MACOS) || defined(AK_OS_LINUX) || defined(AK_OS_WINDOWS)
     spawn_options.environment = Process::helper_process_environment(type);
 #endif
 
-#if !defined(AK_OS_WINDOWS)
-    // Helpers must not read the terminal or pipe that the Browser was started from.
-    spawn_options.file_actions.append(Core::FileAction::OpenFile { .path = "/dev/null", .mode = Core::File::OpenMode::Read, .fd = STDIN_FILENO });
+#if defined(AK_OS_WINDOWS)
+    // A helper on the console of the Browser could read what is typed into that console, and type into it, whatever
+    // its sandbox keeps it from. The shell that started the Browser reads its commands from there.
+    spawn_options.without_console = true;
 #endif
+
+    // Helpers must not read the terminal or pipe that the Browser was started from.
+    spawn_options.standard_input = Core::StandardStream::null_device();
 }
+
+#if defined(AK_OS_WINDOWS)
+// Gives a helper the standard output and error that its launcher has not given it already. A helper has no console, so
+// it can only print to a console of the Browser through the Browser.
+static void give_helper_its_other_standard_streams(Core::ProcessSpawnOptions& spawn_options)
+{
+    if (spawn_options.standard_output.is_inherited())
+        spawn_options.standard_output = Application::helper_output_relay().stream_for_helpers(HelperOutputRelay::Stream::Output);
+    if (spawn_options.standard_error.is_inherited())
+        spawn_options.standard_error = Application::helper_output_relay().stream_for_helpers(HelperOutputRelay::Stream::Error);
+}
+#endif
 
 ErrorOr<Core::Process> Process::spawn_without_transport(ProcessType type, Core::ProcessSpawnOptions const& options)
 {
     auto spawn_options = options;
     apply_helper_spawn_options(type, spawn_options);
+#if defined(AK_OS_WINDOWS)
+    give_helper_its_other_standard_streams(spawn_options);
+#endif
     auto process = TRY(Core::Process::spawn(spawn_options));
 #if defined(AK_OS_MACOS)
     watch_with_process_reaper(process.pid());
@@ -232,8 +362,8 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(P
 {
     // Set up pipes for stdout/stderr capture if requested
     ProcessOutputCapture output_capture;
-    Array<int, 2> stdout_pipe {};
-    Array<int, 2> stderr_pipe {};
+    Array<Core::Handle, 2> stdout_pipe;
+    Array<Core::Handle, 2> stderr_pipe;
 
     auto spawn_options = options;
     apply_helper_spawn_options(type, spawn_options);
@@ -249,17 +379,20 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(P
         stderr_pipe = TRY(Core::System::pipe2(O_CLOEXEC));
 
         // The write ends stay close-on-exec, so no other process that is spawned meanwhile inherits them. The child
-        // gets its copies from these file actions.
-        spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = stdout_pipe[1], .fd = STDOUT_FILENO });
-        spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = stderr_pipe[1], .fd = STDERR_FILENO });
+        // gets its copies from the spawn.
+        spawn_options.standard_output = Core::StandardStream::handle(stdout_pipe[1]);
+        spawn_options.standard_error = Core::StandardStream::handle(stderr_pipe[1]);
     }
+#if defined(AK_OS_WINDOWS)
+    give_helper_its_other_standard_streams(spawn_options);
+#endif
 
     // NB: A helper that we fail to connect to is ended rather than left running untracked.
     Optional<Core::Process> process;
     ArmedScopeGuard terminate_process_on_failure { [&] {
         if (!process.has_value())
             return;
-        (void)Core::Process::terminate_process(process->pid(), Core::Process::TerminationMode::Forceful);
+        (void)process->terminate(Core::Process::TerminationMode::Forceful);
 #if defined(AK_OS_MACOS)
         Application::transport_bootstrap_server().unregister_child_transport(process->pid());
 #endif
@@ -272,7 +405,7 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(P
     auto port_b_send = TRY(port_b_recv.insert_right(Core::MachPort::MessageRight::MakeSend));
 
     // The child may receive startup messages before it has constructed its transport.
-    IPC::TransportMachPort::raise_receive_queue_limit(port_b_recv);
+    IPC::Transport::raise_receive_queue_limit(port_b_recv);
 
     MutexLocker child_registration_locker(Application::transport_bootstrap_server().child_registration_lock());
     process = TRY(Core::Process::spawn(spawn_options));
@@ -280,62 +413,45 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(P
 
     Application::transport_bootstrap_server().register_child_transport(process->pid(), IPC::TransportBootstrapMachPorts { move(port_b_recv), move(port_a_send) });
 
-    auto transport = make<IPC::Transport>(move(port_a_recv), move(port_b_send));
+    auto transport = TRY(IPC::Transport::create(move(port_a_recv), move(port_b_send)));
 #elif defined(AK_OS_WINDOWS)
     // A Windows pipe cannot carry a handle, so the helper also gets a line to the Browser's handle broker.
     auto channel = TRY(Core::System::duplex_pipe());
-    ArmedScopeGuard guard_channel_0 { [&] { MUST(Core::System::close(channel[0])); } };
-    ArmedScopeGuard guard_channel_1 { [&] { MUST(Core::System::close(channel[1])); } };
     auto broker_channel = TRY(Core::System::duplex_pipe());
-    ArmedScopeGuard guard_broker_channel_0 { [&] { MUST(Core::System::close(broker_channel[0])); } };
-    ArmedScopeGuard guard_broker_channel_1 { [&] { MUST(Core::System::close(broker_channel[1])); } };
 
     // Only the helper's ends reach the helper, and only this helper.
-    spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = channel[1], .fd = channel[1] });
-    spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = broker_channel[1], .fd = broker_channel[1] });
-    TRY(Core::Environment::set("SOCKET_TAKEOVER"sv, ByteString::formatted("ipc:{};handle-broker:{}", channel[1], broker_channel[1]), Core::Environment::Overwrite::Yes));
+    spawn_options.inherited_handles.append({ "ipc"sv, channel[1] });
+    spawn_options.inherited_handles.append({ "handle-broker"sv, broker_channel[1] });
 
     process = TRY(Core::Process::spawn(spawn_options));
 
-    auto transport = TRY(IPC::Transport::adopt_fd(channel[0]));
-    guard_channel_0.disarm();
+    auto transport = TRY(IPC::Transport::adopt_pipe(move(channel[0])));
 
-    guard_broker_channel_0.disarm();
-    Application::handle_broker_server().add_child(process->pid(), broker_channel[0]);
+    // A helper in a sandbox may be kept from opening anything by name, and then the broker opens what its sandbox
+    // lets it read.
+    RefPtr<Core::ProcessFileAccess const> files_of_helper;
+    if (spawn_options.sandbox)
+        files_of_helper = spawn_options.sandbox->file_access();
+    Application::handle_broker_server().add_child(process->handle(), move(broker_channel[0]), move(files_of_helper));
 #else
-    int socket_fds[2] {};
-    TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0, socket_fds));
-
-    ArmedScopeGuard guard_fd_0 { [&] { MUST(Core::System::close(socket_fds[0])); } };
-    ArmedScopeGuard guard_fd_1 { [&] { MUST(Core::System::close(socket_fds[1])); } };
+    auto sockets = TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0));
 
     // Only the helper's end reaches the helper, and only this helper.
-    spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = socket_fds[1], .fd = socket_fds[1] });
-
-    // NB: Only the helper gets to see this, if it has an environment of its own.
-    auto takeover_string = ByteString::formatted("ipc:{}", socket_fds[1]);
-    if (spawn_options.environment.has_value())
-        spawn_options.environment->append(ByteString::formatted("SOCKET_TAKEOVER={}", takeover_string));
-    else
-        TRY(Core::Environment::set("SOCKET_TAKEOVER"sv, takeover_string, Core::Environment::Overwrite::Yes));
+    spawn_options.inherited_handles.append({ "ipc"sv, sockets[1] });
 
     process = TRY(Core::Process::spawn(spawn_options));
 
-    auto ipc_socket = TRY(Core::LocalSocket::adopt_fd(socket_fds[0]));
-    guard_fd_0.disarm();
-    TRY(ipc_socket->set_blocking(true));
-
-    auto transport = make<IPC::Transport>(move(ipc_socket));
+    auto transport = TRY(IPC::Transport::adopt_socket(move(sockets[0])));
 #endif
 
     if (capture_output) {
         // Close write ends in parent
-        MUST(Core::System::close(stdout_pipe[1]));
-        MUST(Core::System::close(stderr_pipe[1]));
+        stdout_pipe[1].close();
+        stderr_pipe[1].close();
 
         // Wrap read ends in File objects
-        output_capture.stdout_file = TRY(Core::File::adopt_fd(stdout_pipe[0], Core::File::OpenMode::Read));
-        output_capture.stderr_file = TRY(Core::File::adopt_fd(stderr_pipe[0], Core::File::OpenMode::Read));
+        output_capture.stdout_file = TRY(Core::File::adopt_handle(move(stdout_pipe[0]), Core::File::OpenMode::Read));
+        output_capture.stderr_file = TRY(Core::File::adopt_handle(move(stderr_pipe[0]), Core::File::OpenMode::Read));
     }
 
     terminate_process_on_failure.disarm();
@@ -399,7 +515,7 @@ ErrorOr<Optional<pid_t>> Process::get_process_pid(StringView process_name, Strin
 }
 
 // This is heavily based on how SystemServer's Service creates its socket.
-ErrorOr<int> Process::create_ipc_socket(ByteString const& socket_path)
+ErrorOr<Core::SocketHandle> Process::create_ipc_socket(ByteString const& socket_path)
 {
     auto socket_address_un = Core::SocketAddress::local(socket_path).to_sockaddr_un();
     if (!socket_address_un.has_value())
@@ -409,30 +525,29 @@ ErrorOr<int> Process::create_ipc_socket(ByteString const& socket_path)
         TRY(FileSystem::remove(socket_path, FileSystem::RecursionMode::Disallowed));
 
 #if defined(AK_OS_WINDOWS)
-    auto socket_fd = TRY(Core::System::socket(AF_LOCAL, SOCK_STREAM, 0));
-    TRY(Core::System::set_socket_blocking(socket_fd, false));
-    if (SetHandleInformation(to_handle(socket_fd), HANDLE_FLAG_INHERIT, 0) == 0)
-        return Error::from_windows_error();
+    auto socket = TRY(Core::System::socket(AF_LOCAL, SOCK_STREAM, 0));
+    TRY(Core::System::set_socket_blocking(socket.native(), false));
+    TRY(Core::System::set_close_on_exec(socket, true));
 #else
 #    ifdef SOCK_NONBLOCK
-    auto socket_fd = TRY(Core::System::socket(AF_LOCAL, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+    auto socket = TRY(Core::System::socket(AF_LOCAL, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
 #    else
-    auto socket_fd = TRY(Core::System::socket(AF_LOCAL, SOCK_STREAM, 0));
+    auto socket = TRY(Core::System::socket(AF_LOCAL, SOCK_STREAM, 0));
 
     int option = 1;
-    TRY(Core::System::ioctl(socket_fd, FIONBIO, &option));
-    TRY(Core::System::fcntl(socket_fd, F_SETFD, FD_CLOEXEC));
+    TRY(Core::System::ioctl(socket.fd(), FIONBIO, &option));
+    TRY(Core::System::fcntl(socket.fd(), F_SETFD, FD_CLOEXEC));
 #    endif
 
 #    if !defined(AK_OS_BSD_GENERIC) && !defined(AK_OS_GNU_HURD)
-    TRY(Core::System::fchmod(socket_fd, 0600));
+    TRY(Core::System::fchmod(socket.fd(), 0600));
 #    endif
 #endif
 
-    TRY(Core::System::bind(socket_fd, reinterpret_cast<sockaddr*>(&*socket_address_un), sizeof(*socket_address_un)));
-    TRY(Core::System::listen(socket_fd, 16));
+    TRY(Core::System::bind(socket.native(), reinterpret_cast<sockaddr*>(&*socket_address_un), sizeof(*socket_address_un)));
+    TRY(Core::System::listen(socket.native(), 16));
 
-    return socket_fd;
+    return socket;
 }
 
 ErrorOr<Process::ProcessPaths> Process::paths_for_process(StringView process_name, StringView runtime_directory)

@@ -160,16 +160,6 @@ bool code_point_has_general_category(u32 code_point, GeneralCategory general_cat
     return set->contains(icu_code_point);
 }
 
-bool code_point_is_printable(u32 code_point)
-{
-    return static_cast<bool>(u_isprint(static_cast<UChar32>(code_point)));
-}
-
-bool code_point_has_control_general_category(u32 code_point)
-{
-    return code_point_has_general_category(code_point, U_CONTROL_CHAR);
-}
-
 bool code_point_has_letter_general_category(u32 code_point)
 {
     return code_point_has_general_category(code_point, GENERAL_CATEGORY_LETTER);
@@ -203,6 +193,20 @@ bool code_point_has_space_separator_general_category(u32 code_point)
 bool code_point_has_symbol_general_category(u32 code_point)
 {
     return code_point_has_general_category(code_point, GENERAL_CATEGORY_SYMBOL);
+}
+
+bool code_point_extends_grapheme_cluster(u32 code_point)
+{
+    // Such as a variation selector, a combining mark, an emoji modifier, a tag, or the zero-width joiner of an emoji
+    // sequence.
+    switch (u_getIntPropertyValue(static_cast<UChar32>(code_point), UCHAR_GRAPHEME_CLUSTER_BREAK)) {
+    case U_GCB_EXTEND:
+    case U_GCB_ZWJ:
+    case U_GCB_SPACING_MARK:
+        return true;
+    default:
+        return false;
+    }
 }
 
 static constexpr Property PROPERTY_ANY = UCHAR_BINARY_LIMIT + 1;
@@ -286,6 +290,16 @@ bool code_point_has_emoji_modifier_base_property(u32 code_point)
 bool code_point_has_extended_pictographic_property(u32 code_point)
 {
     return code_point_has_property(code_point, UCHAR_EXTENDED_PICTOGRAPHIC);
+}
+
+bool code_point_has_regional_indicator_property(u32 code_point)
+{
+    return code_point_has_property(code_point, UCHAR_REGIONAL_INDICATOR);
+}
+
+bool code_point_has_variation_selector_property(u32 code_point)
+{
+    return code_point_has_property(code_point, UCHAR_VARIATION_SELECTOR);
 }
 
 bool code_point_has_default_ignorable_code_point_property(u32 code_point)
@@ -555,6 +569,23 @@ BidiClass bidirectional_class(u32 code_point)
     return char_direction_to_bidi_class(direction);
 }
 
+size_t find_forced_line_break(Utf16View const& text, bool preserve_line_feeds)
+{
+    // https://drafts.csswg.org/css-text-3/#line-break-details
+    for (auto iterator = text.begin(); iterator != text.end(); ++iterator) {
+        auto code_point = *iterator;
+        if (code_point == '\n' && preserve_line_feeds)
+            return text.iterator_offset(iterator);
+        // BK and NL have no printable ASCII members.
+        if (code_point >= 0x20 && code_point < 0x7f)
+            continue;
+        auto line_break = u_getIntPropertyValue(static_cast<UChar32>(code_point), UCHAR_LINE_BREAK);
+        if (line_break == U_LB_MANDATORY_BREAK || line_break == U_LB_NEXT_LINE)
+            return text.iterator_offset(iterator);
+    }
+    return text.length_in_code_units();
+}
+
 LineBreakClass line_break_class(u32 code_point)
 {
     auto icu_code_point = static_cast<UChar32>(code_point);
@@ -645,6 +676,40 @@ VerticalOrientation vertical_orientation(u32 code_point)
         return VerticalOrientation::Upright;
     default:
         return VerticalOrientation::Rotated;
+    }
+}
+
+// https://drafts.csswg.org/css-text-decor-4/#text-decoration-skip-ink-property
+// [...] not applying ink-skipping for characters whose Unicode Script property is any of the CJK scripts Han,
+// Hiragana, Katakana, Bopomofo, or Hangul, or for characters whose Script property is Inherited or Common, and whose
+// ScriptExtensions property includes one or more of the CJK scripts.
+CJKScriptClass cjk_script_class(u32 code_point)
+{
+    static constexpr Array cjk_scripts { USCRIPT_HAN, USCRIPT_HIRAGANA, USCRIPT_KATAKANA, USCRIPT_BOPOMOFO, USCRIPT_HANGUL };
+
+    auto icu_code_point = static_cast<UChar32>(code_point);
+    UErrorCode status = U_ZERO_ERROR;
+    auto script = uscript_getScript(icu_code_point, &status);
+    if (icu_failure(status))
+        return CJKScriptClass::Other;
+    auto is_neutral = script == USCRIPT_COMMON || script == USCRIPT_INHERITED;
+    for (auto cjk_script : cjk_scripts) {
+        if (script == cjk_script || (is_neutral && uscript_hasScript(icu_code_point, cjk_script)))
+            return CJKScriptClass::CJK;
+    }
+    return is_neutral ? CJKScriptClass::Neutral : CJKScriptClass::Other;
+}
+
+i32 paired_bracket_key(u32 code_point)
+{
+    auto icu_code_point = static_cast<UChar32>(code_point);
+    switch (u_getIntPropertyValue(icu_code_point, UCHAR_BIDI_PAIRED_BRACKET_TYPE)) {
+    case U_BPT_OPEN:
+        return static_cast<i32>(code_point);
+    case U_BPT_CLOSE:
+        return -static_cast<i32>(u_getBidiPairedBracket(icu_code_point));
+    default:
+        return 0;
     }
 }
 
@@ -858,7 +923,12 @@ bool unicode_property_all_case_equivalents_match(u32, unsigned char const*, size
 bool unicode_resolve_property(unsigned char const*, size_t, unsigned char const*, size_t, unsigned char*, u32*);
 bool unicode_resolved_property_matches(u32, unsigned char, u32);
 
+bool unicode_code_point_has_punctuation_general_category(u32);
+bool unicode_code_point_has_separator_general_category(u32);
 bool unicode_code_point_has_space_separator_general_category(u32);
+bool unicode_code_point_has_symbol_general_category(u32);
+bool unicode_code_point_extends_grapheme_cluster(u32);
+bool unicode_code_point_has_mark_general_category(u32);
 
 bool unicode_code_point_has_identifier_start_property(u32);
 bool unicode_code_point_has_identifier_continue_property(u32);
@@ -872,11 +942,14 @@ u32 unicode_simple_case_fold(u32, bool);
 bool unicode_code_point_matches_range_ignoring_case(u32, u32, u32, bool);
 u32 unicode_get_case_closure(u32, u32*, u32);
 
-u8 unicode_layout_bidirectional_class(u32);
 u8 unicode_layout_line_break_class(u32);
+u8 unicode_layout_general_category(u32);
+size_t unicode_layout_find_forced_line_break(u16 const*, size_t, bool);
 u8 unicode_layout_joining_type(u32);
 bool unicode_layout_code_point_has_emoji_property(u32);
 u8 unicode_layout_vertical_orientation(u32);
+u8 unicode_layout_cjk_script_class(u32);
+i32 unicode_layout_paired_bracket_key(u32);
 }
 
 extern "C" bool unicode_property_matches(
@@ -956,9 +1029,34 @@ extern "C" bool unicode_resolved_property_matches(u32 code_point, unsigned char 
     VERIFY_NOT_REACHED();
 }
 
+extern "C" bool unicode_code_point_has_punctuation_general_category(u32 code_point)
+{
+    return Unicode::code_point_has_punctuation_general_category(code_point);
+}
+
+extern "C" bool unicode_code_point_has_separator_general_category(u32 code_point)
+{
+    return Unicode::code_point_has_separator_general_category(code_point);
+}
+
 extern "C" bool unicode_code_point_has_space_separator_general_category(u32 code_point)
 {
     return Unicode::code_point_has_space_separator_general_category(code_point);
+}
+
+extern "C" bool unicode_code_point_has_symbol_general_category(u32 code_point)
+{
+    return Unicode::code_point_has_symbol_general_category(code_point);
+}
+
+extern "C" bool unicode_code_point_extends_grapheme_cluster(u32 code_point)
+{
+    return Unicode::code_point_extends_grapheme_cluster(code_point);
+}
+
+extern "C" bool unicode_code_point_has_mark_general_category(u32 code_point)
+{
+    return Unicode::code_point_has_mark_general_category(code_point);
 }
 
 extern "C" bool unicode_code_point_has_identifier_start_property(u32 code_point)
@@ -1070,16 +1168,21 @@ extern "C" u32 unicode_get_case_closure(
     return count;
 }
 
-// LibWeb's text chunker classifies code points by these, mirroring the declaration order of BidiClass,
-// LineBreakClass and JoiningType.
-extern "C" u8 unicode_layout_bidirectional_class(u32 code_point)
-{
-    return to_underlying(Unicode::bidirectional_class(code_point));
-}
-
+// LibWeb's text chunker mirrors the declaration order of LineBreakClass and JoiningType.
 extern "C" u8 unicode_layout_line_break_class(u32 code_point)
 {
     return to_underlying(Unicode::line_break_class(code_point));
+}
+
+// LibWeb's layout code mirrors the values of ICU's UCharCategory.
+extern "C" u8 unicode_layout_general_category(u32 code_point)
+{
+    return static_cast<u8>(u_charType(static_cast<UChar32>(code_point)));
+}
+
+extern "C" size_t unicode_layout_find_forced_line_break(u16 const* text, size_t length, bool preserve_line_feeds)
+{
+    return Unicode::find_forced_line_break({ reinterpret_cast<char16_t const*>(text), length }, preserve_line_feeds);
 }
 
 extern "C" u8 unicode_layout_joining_type(u32 code_point)
@@ -1095,4 +1198,14 @@ extern "C" bool unicode_layout_code_point_has_emoji_property(u32 code_point)
 extern "C" u8 unicode_layout_vertical_orientation(u32 code_point)
 {
     return to_underlying(Unicode::vertical_orientation(code_point));
+}
+
+extern "C" u8 unicode_layout_cjk_script_class(u32 code_point)
+{
+    return to_underlying(Unicode::cjk_script_class(code_point));
+}
+
+extern "C" i32 unicode_layout_paired_bracket_key(u32 code_point)
+{
+    return Unicode::paired_bracket_key(code_point);
 }

@@ -15,7 +15,8 @@ use crate::painting::paint_order_plan::PaintScope;
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::published_frame::PublishedPaintState;
 use crate::painting::record::paint::{
-    border_image, column_rule, outline, shadow, table_backgrounds, table_borders, text, text_decoration,
+    border_image, column_rule, gap_decorations, outline, shadow, table_backgrounds, table_borders, text,
+    text_decoration,
 };
 use crate::painting::visual_context::node_values::{OverflowClipRanges, overflow_clip_ranges};
 use crate::painting::{border_shape, chrome_geometry, node_painting, paintable_geometry, style_queries, text_fragment};
@@ -147,6 +148,11 @@ pub(crate) fn own_ink_overflow(
         if column_rule::has_visible_column_rule(style) {
             for rule in column_rule::column_rule_rects(source, owner, style) {
                 ink.rect.unite(inflated(rule, style.column_rule_width() * 2));
+            }
+        }
+        if gap_decorations::has_visible_gap_decorations(style) {
+            for decoration in gap_decorations::gap_decorations(source, owner, style) {
+                ink.rect.unite(inflated(decoration.rect, decoration.width * 2));
             }
         }
         if style_queries::is_scroll_container(source, owner) || chrome_geometry::has_resizer(source, owner) {
@@ -392,12 +398,17 @@ fn include_text_paint_effects(
             stroke_reach,
         ));
     }
+    // Each shadow is inflated by its reach and moved by its offset: (reach, offset x, offset y).
+    let mut shadows = Vec::new();
     for shadow in style.inherited_text().text_shadow.as_slice() {
-        let reach = CssPixels::from_raw(shadow.blur_radius) * 2;
-        bounds.unite(inflated(rect, reach).translated(
+        shadows.push((
+            CssPixels::from_raw(shadow.blur_radius) * 2,
             CssPixels::from_raw(shadow.offset_x),
             CssPixels::from_raw(shadow.offset_y),
         ));
+    }
+    for &(reach, offset_x, offset_y) in &shadows {
+        bounds.unite(inflated(rect, reach).translated(offset_x, offset_y));
     }
     let mut highlights = Vec::new();
     for styles in [
@@ -416,9 +427,13 @@ fn include_text_paint_effects(
             continue;
         };
         for shadow in &answer.shadows {
-            bounds.unite(
-                inflated(rect, shadow.layer.blur_radius * 2).translated(shadow.layer.offset_x, shadow.layer.offset_y),
+            let (reach, offset_x, offset_y) = (
+                shadow.layer.blur_radius * 2,
+                shadow.layer.offset_x,
+                shadow.layer.offset_y,
             );
+            bounds.unite(inflated(rect, reach).translated(offset_x, offset_y));
+            shadows.push((reach, offset_x, offset_y));
         }
         if answer.facts.has_text_decoration {
             highlights.push(text::HighlightOverlay {
@@ -469,7 +484,12 @@ fn include_text_paint_effects(
         decoration_color: None,
     };
     for set in text_decoration::decoration_sets_for_span(source, root, &span) {
-        bounds.unite(text_decoration::decoration_ink_bounds(fragment, rect, &set));
+        let decoration_ink = text_decoration::decoration_ink_bounds(fragment, rect, &set);
+        bounds.unite(decoration_ink);
+        // Each text shadow also shadows the decorations, so their ink moves with it.
+        for &(reach, offset_x, offset_y) in &shadows {
+            bounds.unite(inflated(decoration_ink, reach).translated(offset_x, offset_y));
+        }
     }
 }
 
@@ -803,7 +823,7 @@ impl crate::layout::LayoutNodeArena {
             && let Some(settle_elapsed) = settle_elapsed
         {
             let total_elapsed = start.elapsed();
-            eprintln!(
+            ak::warnln!(
                 "Paint ink overflow audit: rows={} checked={} unbounded={} contribution-unbounded={} recalculated={recalculated} settle-us={} audit-us={} size={}",
                 counts.rows,
                 counts.checked,

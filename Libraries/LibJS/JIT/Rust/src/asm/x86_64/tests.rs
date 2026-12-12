@@ -462,6 +462,7 @@ mod macro_assembler {
     fn compares_move_with_the_branches_they_fuse_with() {
         let (mut code, work) = (crate::asm::test_code(), crate::asm::test_work());
         let mut masm = MacroAssembler::new(&mut code, &work);
+        masm.assembler.pad_branches = true;
         let label = masm.new_label();
         masm.assembler.nops(26);
         masm.branch32_imm(Condition::Equal, RAX, 1000, label);
@@ -473,6 +474,27 @@ mod macro_assembler {
             .map(|(offset, text)| (*offset, text.as_str()))
             .collect::<Vec<_>>();
         assert_eq!(tail, [(32, "cmp eax, 0x3e8"), (38, "je 0x2c")], "{layout:?}");
+    }
+
+    #[test]
+    fn cell_places_of_a_group_that_runs_again_are_those_of_its_last_run() {
+        // NB: The outer group starts close enough to the end of a window to run again after padding, with the cell
+        //     compare in it, which notes where the code holds the cell as it emits it.
+        let compressed = crate::asm::relocation::CellId::from_address(0x2_0000_1000).compressed();
+        let (mut code, work) = (crate::asm::test_code(), crate::asm::test_work());
+        let mut masm = MacroAssembler::new(&mut code, &work);
+        masm.assembler.pad_branches = true;
+        let label = masm.new_label();
+        masm.assembler.nops(26);
+        masm.branch_group(|m| m.branch32_cell(Condition::Equal, RAX, compressed, label));
+        masm.bind(label);
+        let mut places = Vec::new();
+        PortableMacroAssembler::finish(masm, &mut places).unwrap();
+        assert_eq!(
+            places,
+            [(34, crate::asm::relocation::RelocationKind::X86CompressedImmediate)]
+        );
+        assert_eq!(code[34..38], 0x4000_0200u32.to_le_bytes());
     }
 
     #[test]
@@ -494,8 +516,8 @@ mod macro_assembler {
             "cmp rdi, rsi; mov rax, rcx; cmovl rax, rdx" => |m| m.select64(Condition::LessThan, RDI, RSI, RAX, RDX, RCX);
             "cmp rdi, rsi; cmovge rdx, rcx" => |m| m.select64(Condition::LessThan, RDI, RSI, RDX, RDX, RCX);
             "call qword ptr [8]" => |m| m.call_absolute(0x1234_5678_9abc);
-            "mov r11, qword ptr [0x10]; jmp r11" => |m| m.jump_absolute(0x1234_5678_9abc);
-            "mov r11, qword ptr [0x10]; cmp qword ptr [rdi+8], r11; je short 0" => |m| {
+            "mov r11, 0x123456789abc; jmp r11" => |m| m.jump_absolute(0x1234_5678_9abc);
+            "mov r11, 0x10000000000; cmp qword ptr [rdi+8], r11; je short 0" => |m| {
                 let label = m.new_label();
                 m.bind(label);
                 m.branch64_memory_imm(Condition::Equal, &base(RDI, 8), 1 << 40, label);

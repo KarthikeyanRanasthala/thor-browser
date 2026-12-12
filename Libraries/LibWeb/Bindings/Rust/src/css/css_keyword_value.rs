@@ -16,18 +16,17 @@ use super::css_style_value::{AnyCSSStyleValue, CSSStyleValue, PerformTypeCheck};
 use super::typed_om;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 
 /// The union (DOMString or CSSKeywordValue) of CSS/CSSKeywordValue.idl.
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum CSSKeywordish {
     DOMString(#[gc(untraced)] Utf16String),
     CSSKeywordValue(Ref<CSSKeywordValue>),
 }
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct CSSKeywordValue {
     style_value: CSSStyleValue,
     #[gc(untraced)]
@@ -55,7 +54,7 @@ impl CSSKeywordValue {
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-csskeywordvalue-csskeywordvalue
-    pub(crate) fn construct(cx: &mut CallContext, value: UsvString) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>, value: UsvString) -> WebIdlResult<Ref<Self>> {
         // 1. If value is an empty string, throw a TypeError.
         let value = value.into_utf16_string();
         if value.is_empty() {
@@ -77,12 +76,12 @@ impl CSSKeywordValue {
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-csskeywordvalue-value
-    pub(crate) fn value(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn value(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.raw_value())
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-csskeywordvalue-value
-    pub(crate) fn set_value(&self, _: &mut CallContext, value: UsvString) -> WebIdlResult<()> {
+    pub(crate) fn set_value(&self, _: &BrandedCallContext<'_>, value: UsvString) -> WebIdlResult<()> {
         // 1. If value is an empty string, throw a TypeError.
         let value = value.into_utf16_string();
         if value.is_empty() {

@@ -8,9 +8,10 @@ use crate::css::css_enums::{
     background_box, display_inside, display_outside, keyword, keyword_from_ascii_case_insensitive,
     keyword_to_background_box, keyword_to_counter_style_name_keyword, keyword_to_cross_origin_modifier_value,
     keyword_to_cursor_predefined, keyword_to_display_inside, keyword_to_display_outside,
-    keyword_to_referrer_policy_modifier_value, keyword_to_symbols_type, keyword_to_text_decoration_line,
-    keyword_to_text_underline_position_horizontal, keyword_to_text_underline_position_vertical, repetition,
-    symbols_type, text_underline_position_horizontal, text_underline_position_vertical,
+    keyword_to_referrer_policy_modifier_value, keyword_to_symbols_type, keyword_to_text_box_trim,
+    keyword_to_text_decoration_line, keyword_to_text_underline_position_horizontal,
+    keyword_to_text_underline_position_vertical, repetition, symbols_type, text_underline_position_horizontal,
+    text_underline_position_vertical,
 };
 use crate::css::css_pixels::CssPixels;
 use crate::css::css_string::{CssString, CssStringList};
@@ -32,6 +33,7 @@ use crate::css::parser::component_value::{
     consume_a_small_list_of_component_values,
 };
 use crate::css::parser::fonts_parser::parse_font_property;
+use crate::css::parser::gap_decorations_parser::{parse_gap_decorations_longhand, parse_gap_decorations_shorthand};
 use crate::css::parser::grid_parser::parse_grid_property;
 use crate::css::parser::images_gradients_parser::{is_image_function_name, parse_image_property, parse_image_value};
 use crate::css::parser::positions_shapes_parser::{
@@ -219,6 +221,7 @@ fn property_uses_special_keyword_parser(property: u16) -> bool {
             | property_id::BORDER_END_END_RADIUS
             | property_id::BORDER_END_START_RADIUS
             | property_id::BORDER_IMAGE_SLICE
+            | property_id::MASK_BORDER_SLICE
             | property_id::BORDER_START_END_RADIUS
             | property_id::BORDER_START_START_RADIUS
             | property_id::BORDER_TOP_LEFT_RADIUS
@@ -278,6 +281,7 @@ fn property_uses_special_keyword_parser(property: u16) -> bool {
             | property_id::QUOTES
             | property_id::ROTATE
             | property_id::SCALE
+            | property_id::TEXT_BOX_EDGE
             | property_id::TEXT_DECORATION_LINE
             | property_id::TEXT_EMPHASIS_POSITION
             | property_id::TEXT_INDENT
@@ -697,8 +701,10 @@ pub(crate) fn parse_length_value(
         if !allows_unitless {
             return None;
         }
-        let value = if value == 0.0 {
-            0.0
+        // NB: An SVG presentation attribute's unitless number is a length in user units, which a transform can scale up
+        //     a lot, as objectBoundingBox units do, so it keeps its precision.
+        let value = if value == 0.0 || context.is_svg_presentation_attribute {
+            value
         } else {
             CssPixels::nearest_value_for(value).to_double()
         };
@@ -1430,11 +1436,14 @@ fn parse_specific_keyword(value: &ComponentValue, accepted: &[u16]) -> Option<St
 }
 
 fn keyword_sequence(values: &[ComponentValue]) -> Option<Vec<u16>> {
+    keywords_of(values).collect()
+}
+
+fn keywords_of(values: &[ComponentValue]) -> impl Iterator<Item = Option<u16>> {
     values
         .iter()
         .filter(|value| !value.is_whitespace())
         .map(|value| keyword_from_ascii_case_insensitive(value.ident()?))
-        .collect()
 }
 
 fn keyword_value_list(keywords: Vec<u16>) -> StyleValueData {
@@ -1990,6 +1999,93 @@ fn parse_text_emphasis_position_property(values: &[ComponentValue]) -> ParseOutc
         None => horizontal,
     };
     ParseOutcome::Parsed(shared_style_value(position))
+}
+
+// https://drafts.csswg.org/css-inline-3/#typedef-text-edge
+// [ text | ideographic | ideographic-ink ] | [ text | ideographic | ideographic-ink | cap | ex ] [ text | ideographic | ideographic-ink | alphabetic ]
+pub(crate) fn text_edges_from_keywords(keywords: &[u16]) -> Option<(u16, u16)> {
+    let is_over_edge = |keyword| {
+        matches!(
+            keyword,
+            keyword::TEXT | keyword::IDEOGRAPHIC | keyword::IDEOGRAPHIC_INK | keyword::CAP | keyword::EX
+        )
+    };
+    let is_under_edge = |keyword| {
+        matches!(
+            keyword,
+            keyword::TEXT | keyword::IDEOGRAPHIC | keyword::IDEOGRAPHIC_INK | keyword::ALPHABETIC
+        )
+    };
+    match *keywords {
+        // If only one value is specified, both edges are assigned that same keyword if possible; else text is
+        // assumed as the missing value.
+        [edge] if is_over_edge(edge) && is_under_edge(edge) => Some((edge, edge)),
+        [over] if is_over_edge(over) => Some((over, keyword::TEXT)),
+        [under] if is_under_edge(under) => Some((keyword::TEXT, under)),
+        [over, under] if is_over_edge(over) && is_under_edge(under) => Some((over, under)),
+        _ => None,
+    }
+}
+
+/// The shortest <text-edge> that sets both of these edges.
+fn text_edge_value(over: u16, under: u16) -> StyleValueData {
+    if let Some(&edge) = [over, under]
+        .iter()
+        .find(|&&edge| text_edges_from_keywords(&[edge]) == Some((over, under)))
+    {
+        return StyleValueData::Keyword { keyword: edge };
+    }
+    keyword_value_list(vec![over, under])
+}
+
+// https://drafts.csswg.org/css-inline-3/#text-box-edge
+// auto | <text-edge>
+fn parse_text_box_edge_property(values: &[ComponentValue]) -> ParseOutcome {
+    let Some(keywords) = keyword_sequence(values) else {
+        return ParseOutcome::Invalid;
+    };
+    if keywords == [keyword::AUTO] {
+        return ParseOutcome::Parsed(shared_style_value(StyleValueData::Keyword { keyword: keyword::AUTO }));
+    }
+    match text_edges_from_keywords(&keywords) {
+        Some((over, under)) => ParseOutcome::Parsed(shared_style_value(text_edge_value(over, under))),
+        None => ParseOutcome::Invalid,
+    }
+}
+
+// https://drafts.csswg.org/css-inline-3/#text-box-shorthand
+// normal | <'text-box-trim'> || <'text-box-edge'>
+fn parse_text_box_shorthand(values: &[ComponentValue]) -> ParseOutcome {
+    let Some(keywords) = keyword_sequence(values) else {
+        return ParseOutcome::Invalid;
+    };
+    // If the single keyword normal is specified, it sets text-box-trim to none and text-box-edge to auto.
+    let (trim, edge) = if keywords == [keyword::NORMAL] {
+        (keyword::NONE, StyleValueData::Keyword { keyword: keyword::AUTO })
+    } else {
+        let is_trim = |keyword: &u16| keyword_to_text_box_trim(*keyword).is_some();
+        let (trim, edge_keywords) = match keywords.iter().position(is_trim) {
+            Some(0) => (Some(keywords[0]), &keywords[1..]),
+            Some(index) if index == keywords.len() - 1 => (Some(keywords[index]), &keywords[..index]),
+            Some(_) => return ParseOutcome::Invalid,
+            None => (None, &keywords[..]),
+        };
+        let edge = match edge_keywords {
+            [] | [keyword::AUTO] => StyleValueData::Keyword { keyword: keyword::AUTO },
+            _ => match text_edges_from_keywords(edge_keywords) {
+                Some((over, under)) => text_edge_value(over, under),
+                None => return ParseOutcome::Invalid,
+            },
+        };
+        // Otherwise, omitting the text-box-trim value sets it to trim-both (not the initial value), while omitting
+        // the text-box-edge value sets it to auto (the initial value).
+        (trim.unwrap_or(keyword::TRIM_BOTH), edge)
+    };
+    ParseOutcome::Parsed(shared_style_value(shorthand_value(
+        property_id::TEXT_BOX,
+        vec![property_id::TEXT_BOX_TRIM, property_id::TEXT_BOX_EDGE],
+        vec![StyleValueData::Keyword { keyword: trim }, edge],
+    )))
 }
 
 fn parse_text_underline_position_property(values: &[ComponentValue]) -> ParseOutcome {
@@ -3892,7 +3988,7 @@ fn parse_generic_property_keyword(property: u16, values: &[ComponentValue]) -> P
 }
 
 fn parse_display_keyword(values: &[ComponentValue]) -> ParseOutcome {
-    let Some(keywords) = keyword_sequence(values) else {
+    let Some(keywords) = keywords_of(values).collect::<Option<smallvec::SmallVec<[u16; 4]>>>() else {
         return ParseOutcome::Invalid;
     };
     let display = if let [keyword] = keywords.as_slice() {
@@ -4188,7 +4284,6 @@ fn parse_unordered_shorthand(context: &ParseContext, property: u16, values: &[Co
             | property_id::BORDER_LEFT
             | property_id::BORDER_RIGHT
             | property_id::BORDER_TOP
-            | property_id::COLUMN_RULE
             | property_id::FLEX_FLOW
             | property_id::OUTLINE
             | property_id::TEXT_WRAP
@@ -4968,27 +5063,123 @@ fn parse_text_decoration_shorthand(context: &ParseContext, values: &[ComponentVa
     )))
 }
 
-fn assign_border_image_outer_components(
+/// The longhands of a shorthand with the grammar of border-image: border-image, mask-border and
+/// -webkit-mask-box-image.
+struct NinePieceImageShorthand {
+    shorthand: u16,
+    source: u16,
+    slice: u16,
+    width: u16,
+    outset: u16,
+    repeat: u16,
+    mode: Option<u16>,
+    // NB: -webkit-mask-box-image always fills the middle of its mask, whether its slice says fill or not.
+    slice_always_fills: bool,
+}
+
+impl NinePieceImageShorthand {
+    fn for_property(property: u16) -> Option<Self> {
+        let (source, slice, width, outset, repeat, mode) = match property {
+            property_id::BORDER_IMAGE => (
+                property_id::BORDER_IMAGE_SOURCE,
+                property_id::BORDER_IMAGE_SLICE,
+                property_id::BORDER_IMAGE_WIDTH,
+                property_id::BORDER_IMAGE_OUTSET,
+                property_id::BORDER_IMAGE_REPEAT,
+                None,
+            ),
+            property_id::MASK_BORDER | property_id::_WEBKIT_MASK_BOX_IMAGE => (
+                property_id::MASK_BORDER_SOURCE,
+                property_id::MASK_BORDER_SLICE,
+                property_id::MASK_BORDER_WIDTH,
+                property_id::MASK_BORDER_OUTSET,
+                property_id::MASK_BORDER_REPEAT,
+                (property == property_id::MASK_BORDER).then_some(property_id::MASK_BORDER_MODE),
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            shorthand: property,
+            source,
+            slice,
+            width,
+            outset,
+            repeat,
+            mode,
+            slice_always_fills: property == property_id::_WEBKIT_MASK_BOX_IMAGE,
+        })
+    }
+}
+
+// Indices into the parsed components of a nine-piece image shorthand.
+const NINE_PIECE_SOURCE: usize = 0;
+const NINE_PIECE_SLICE: usize = 1;
+const NINE_PIECE_WIDTH: usize = 2;
+const NINE_PIECE_OUTSET: usize = 3;
+const NINE_PIECE_REPEAT: usize = 4;
+const NINE_PIECE_MODE: usize = 5;
+
+/// Whether the outer components of a nine-piece image shorthand may include its slice.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OuterSlice {
+    Allowed,
+    NotAllowed,
+}
+
+fn assign_nine_piece_image_outer_components(
     context: &ParseContext,
+    shorthand: &NinePieceImageShorthand,
     components: &[ComponentValue],
-    parsed: &mut [Option<StyleValueData>; 5],
+    outer_slice: OuterSlice,
+    parsed: &mut [Option<StyleValueData>; 6],
 ) -> bool {
-    let properties = [
-        property_id::BORDER_IMAGE_SOURCE,
-        property_id::BORDER_IMAGE_REPEAT,
-        property_id::BORDER_IMAGE_SLICE,
+    let mut slots = vec![
+        (shorthand.source, NINE_PIECE_SOURCE),
+        (shorthand.repeat, NINE_PIECE_REPEAT),
     ];
-    let mut outer = [parsed[0].clone(), parsed[4].clone(), parsed[1].clone()];
+    if outer_slice == OuterSlice::Allowed {
+        slots.push((shorthand.slice, NINE_PIECE_SLICE));
+    }
+    if let Some(mode) = shorthand.mode {
+        slots.push((mode, NINE_PIECE_MODE));
+    }
+    let properties = slots.iter().map(|&(property, _)| property).collect::<Vec<_>>();
+    let mut outer = slots
+        .iter()
+        .map(|&(_, index)| parsed[index].clone())
+        .collect::<Vec<_>>();
     if !assign_shorthand_components(context, components, &properties, 0, &mut outer) {
         return false;
     }
-    parsed[0] = outer[0].take();
-    parsed[4] = outer[1].take();
-    parsed[1] = outer[2].take();
+    for (&(_, index), value) in slots.iter().zip(outer) {
+        parsed[index] = value;
+    }
     true
 }
 
-fn parse_border_image_shorthand(context: &ParseContext, values: &[ComponentValue]) -> ParseOutcome {
+fn slice_with_fill(slice: StyleValueData) -> StyleValueData {
+    match slice {
+        StyleValueData::BorderImageSlice(mut payload) => {
+            payload.fill = true;
+            StyleValueData::BorderImageSlice(payload)
+        }
+        all_sides => StyleValueData::BorderImageSlice(StyleValueBox::new(BorderImageSlicePayload {
+            top: RetainedStyleValueData::from_owned(all_sides.clone()),
+            right: RetainedStyleValueData::from_owned(all_sides.clone()),
+            bottom: RetainedStyleValueData::from_owned(all_sides.clone()),
+            left: RetainedStyleValueData::from_owned(all_sides),
+            fill: true,
+        })),
+    }
+}
+
+// https://drafts.csswg.org/css-backgrounds-3/#propdef-border-image
+// https://drafts.csswg.org/css-masking-1/#propdef-mask-border
+fn parse_nine_piece_image_shorthand(
+    context: &ParseContext,
+    shorthand: &NinePieceImageShorthand,
+    values: &[ComponentValue],
+) -> ParseOutcome {
     let mut sections = Vec::new();
     let mut current = Vec::new();
     for value in values.iter().filter(|value| !value.is_whitespace()) {
@@ -5004,11 +5195,32 @@ fn parse_border_image_shorthand(context: &ParseContext, values: &[ComponentValue
         return ParseOutcome::Invalid;
     }
 
-    let mut base = [None, None, None, None, None];
-    if !assign_border_image_outer_components(context, &sections[0], &mut base)
-        || sections.len() > 1 && base[1].is_none()
-    {
-        return ParseOutcome::Invalid;
+    let mut base = [None, None, None, None, None, None];
+    if sections.len() == 1 {
+        if !assign_nine_piece_image_outer_components(context, shorthand, &sections[0], OuterSlice::Allowed, &mut base) {
+            return ParseOutcome::Invalid;
+        }
+    } else {
+        // NB: The slice comes right before the width and outset that follow it after a slash, so it ends the first
+        //     section, after the other components.
+        let Some(parsed) = (0..sections[0].len()).find_map(|slice_start| {
+            let slice = parse_slice_for_property(context, shorthand.slice, &sections[0][slice_start..])?;
+            let mut parsed = [None, None, None, None, None, None];
+            if !assign_nine_piece_image_outer_components(
+                context,
+                shorthand,
+                &sections[0][..slice_start],
+                OuterSlice::NotAllowed,
+                &mut parsed,
+            ) {
+                return None;
+            }
+            parsed[NINE_PIECE_SLICE] = Some(slice);
+            Some(parsed)
+        }) else {
+            return ParseOutcome::Invalid;
+        };
+        base = parsed;
     }
     let width_ends: Vec<usize> = if sections.len() == 1 {
         vec![0]
@@ -5020,14 +5232,19 @@ fn parse_border_image_shorthand(context: &ParseContext, values: &[ComponentValue
     for width_end in width_ends {
         let mut parsed = base.clone();
         if width_end > 0 {
-            let Some(width) =
-                parse_slice_for_property(context, property_id::BORDER_IMAGE_WIDTH, &sections[1][..width_end])
-            else {
+            let Some(width) = parse_slice_for_property(context, shorthand.width, &sections[1][..width_end]) else {
                 continue;
             };
-            parsed[2] = Some(width);
+            parsed[NINE_PIECE_WIDTH] = Some(width);
         }
-        if sections.len() > 1 && !assign_border_image_outer_components(context, &sections[1][width_end..], &mut parsed)
+        if sections.len() > 1
+            && !assign_nine_piece_image_outer_components(
+                context,
+                shorthand,
+                &sections[1][width_end..],
+                OuterSlice::Allowed,
+                &mut parsed,
+            )
         {
             continue;
         }
@@ -5039,29 +5256,56 @@ fn parse_border_image_shorthand(context: &ParseContext, values: &[ComponentValue
         for outset_end in outset_ends {
             let mut candidate = parsed.clone();
             if outset_end > 0 {
-                let Some(outset) =
-                    parse_slice_for_property(context, property_id::BORDER_IMAGE_OUTSET, &sections[2][..outset_end])
+                let Some(outset) = parse_slice_for_property(context, shorthand.outset, &sections[2][..outset_end])
                 else {
                     continue;
                 };
-                candidate[3] = Some(outset);
+                candidate[NINE_PIECE_OUTSET] = Some(outset);
             }
             if sections.len() == 3
-                && !assign_border_image_outer_components(context, &sections[2][outset_end..], &mut candidate)
+                && !assign_nine_piece_image_outer_components(
+                    context,
+                    shorthand,
+                    &sections[2][outset_end..],
+                    OuterSlice::Allowed,
+                    &mut candidate,
+                )
             {
                 continue;
             }
-            let longhands = longhands_for_shorthand(property_id::BORDER_IMAGE);
-            let Some(output) = candidate
-                .into_iter()
-                .zip(longhands)
-                .map(|(value, &longhand)| value.or_else(|| parse_initial_longhand(context, longhand)))
+            if shorthand.slice_always_fills {
+                // NB: Without a slice, -webkit-mask-box-image slices by 0 and fills the middle.
+                let Some(slice) = candidate[NINE_PIECE_SLICE]
+                    .take()
+                    .or_else(|| parse_initial_longhand(context, shorthand.slice))
+                else {
+                    return ParseOutcome::Invalid;
+                };
+                candidate[NINE_PIECE_SLICE] = Some(slice_with_fill(slice));
+            }
+            let longhands = longhands_for_shorthand(shorthand.shorthand);
+            let order = [
+                (shorthand.source, NINE_PIECE_SOURCE),
+                (shorthand.slice, NINE_PIECE_SLICE),
+                (shorthand.width, NINE_PIECE_WIDTH),
+                (shorthand.outset, NINE_PIECE_OUTSET),
+                (shorthand.repeat, NINE_PIECE_REPEAT),
+                (shorthand.mode.unwrap_or(u16::MAX), NINE_PIECE_MODE),
+            ];
+            let Some(output) = longhands
+                .iter()
+                .map(|&longhand| {
+                    let (_, index) = order.iter().find(|(property, _)| *property == longhand)?;
+                    candidate[*index]
+                        .take()
+                        .or_else(|| parse_initial_longhand(context, longhand))
+                })
                 .collect::<Option<Vec<_>>>()
             else {
                 return ParseOutcome::Invalid;
             };
             return ParseOutcome::Parsed(shared_style_value(shorthand_value(
-                property_id::BORDER_IMAGE,
+                shorthand.shorthand,
                 longhands.to_vec(),
                 output,
             )));
@@ -5747,7 +5991,7 @@ fn parse_mask_shorthand(context: &ParseContext, values: &[ComponentValue]) -> Pa
         property_id::MASK_MODE,
     ];
     let multiple = layers.len() > 1;
-    let output = coordinated
+    let mut output: Vec<StyleValueData> = coordinated
         .into_iter()
         .map(|mut values| {
             if multiple {
@@ -5757,9 +6001,17 @@ fn parse_mask_shorthand(context: &ParseContext, values: &[ComponentValue]) -> Pa
             }
         })
         .collect();
+    // https://drafts.csswg.org/css-masking-1/#the-mask
+    // The mask shorthand also resets mask-border to its initial value.
+    let Some(mask_border) = shorthand_with_initial_longhands(context, property_id::MASK_BORDER) else {
+        return ParseOutcome::Invalid;
+    };
+    let mut sub_properties = output_order.to_vec();
+    sub_properties.push(property_id::MASK_BORDER);
+    output.push(mask_border);
     ParseOutcome::Parsed(shared_style_value(shorthand_value(
         property_id::MASK,
-        output_order.to_vec(),
+        sub_properties,
         output,
     )))
 }
@@ -6111,6 +6363,10 @@ fn parse_css_value_after_substitution_scan(
         if !matches!(outcome, ParseOutcome::NotHandled) {
             return outcome;
         }
+        let outcome = parse_gap_decorations_shorthand(context, property_id, values);
+        if !matches!(outcome, ParseOutcome::NotHandled) {
+            return outcome;
+        }
         let outcome = parse_line_clamp_shorthand(context, property_id, values);
         if !matches!(outcome, ParseOutcome::NotHandled) {
             return outcome;
@@ -6158,11 +6414,14 @@ fn parse_css_value_after_substitution_scan(
         if property_id == property_id::TEXT_DECORATION {
             return parse_text_decoration_shorthand(context, values);
         }
-        if property_id == property_id::BORDER_IMAGE {
-            return parse_border_image_shorthand(context, values);
+        if let Some(shorthand) = NinePieceImageShorthand::for_property(property_id) {
+            return parse_nine_piece_image_shorthand(context, &shorthand, values);
         }
         if property_id == property_id::FONT_SYNTHESIS {
             return parse_font_synthesis_shorthand(values);
+        }
+        if property_id == property_id::TEXT_BOX {
+            return parse_text_box_shorthand(values);
         }
         if property_id == property_id::FONT_VARIANT {
             return parse_font_variant_shorthand(context, values);
@@ -6199,6 +6458,10 @@ fn parse_css_value_after_substitution_scan(
     let grid_outcome = parse_grid_property(context, property_id, values);
     if !matches!(grid_outcome, ParseOutcome::NotHandled) {
         return grid_outcome;
+    }
+    let gap_decorations_outcome = parse_gap_decorations_longhand(context, property_id, values);
+    if !matches!(gap_decorations_outcome, ParseOutcome::NotHandled) {
+        return gap_decorations_outcome;
     }
     let long_tail_outcome = parse_long_tail_property(context, property_id, values);
     if !matches!(long_tail_outcome, ParseOutcome::NotHandled) {
@@ -6254,6 +6517,9 @@ fn parse_css_value_after_substitution_scan(
     if property_id == property_id::TEXT_UNDERLINE_POSITION {
         return parse_text_underline_position_property(values);
     }
+    if property_id == property_id::TEXT_BOX_EDGE {
+        return parse_text_box_edge_property(values);
+    }
     if matches!(
         property_id,
         property_id::OVERFLOW_CLIP_MARGIN_BLOCK_END
@@ -6303,7 +6569,10 @@ fn parse_css_value_after_substitution_scan(
     if matches!(property_id, property_id::BACKGROUND_SIZE | property_id::MASK_SIZE) {
         return parse_background_size_property(context, property_id, values);
     }
-    if property_id == property_id::BORDER_IMAGE_SLICE {
+    if matches!(
+        property_id,
+        property_id::BORDER_IMAGE_SLICE | property_id::MASK_BORDER_SLICE
+    ) {
         return parse_border_image_slice_property(context, property_id, values);
     }
     if matches!(property_id, property_id::BOX_SHADOW | property_id::TEXT_SHADOW) {
@@ -6471,6 +6740,107 @@ pub(crate) enum FontDescriptorKind {
     UnicodeRangeList,
 }
 
+/// Parses `source` as a value of the property `property_id`.
+pub(crate) fn parse_css_value_from_source(
+    context: &ParseContext,
+    property_id: u16,
+    source: TokenizerInput<'_>,
+) -> ParseOutcome {
+    match component_values_from_source(source) {
+        Ok(values) => {
+            if property_id == property_id::CUSTOM || contains_arbitrary_substitution_function(&values) {
+                // NB: Only such a value keeps its text, so only it is tokenized with it.
+                let mut source_utf16 = Vec::with_capacity(source.len());
+                source.append_to(&mut source_utf16);
+                match consume_a_list_of_component_values(tokenize_for_parser(source_utf16.as_slice())) {
+                    Ok(values) => parse_css_value_with_utf16_source(context, property_id, &values, &source_utf16),
+                    Err(()) => ParseOutcome::NotHandled,
+                }
+            } else {
+                parse_css_value_after_substitution_scan(context, property_id, &values, &[], Default::default())
+            }
+        }
+        Err(()) => ParseOutcome::NotHandled,
+    }
+}
+
+/// Parses an attribute value as a value of the property `property_id`, as C++'s parse_css_value() does with the parsing
+/// params of a document, which is in quirks mode or not.
+pub(crate) fn parse_attribute_as_css_value(
+    in_quirks_mode: bool,
+    property_id: u16,
+    source: &[u16],
+) -> Option<StyleValueArc> {
+    if source.is_empty() {
+        return None;
+    }
+    let value_contexts = [FfiValueParsingContext {
+        kind: FfiValueParsingContextKind::Property,
+        value: property_id,
+        secondary_value: 0,
+        name: FfiUtf16View::default(),
+    }];
+    let random_function_index = RandomFunctionIndex::new(0);
+    let context = ParseContext {
+        in_quirks_mode,
+        value_contexts: ak::Span::new(&value_contexts),
+        random_function_index: Some(&random_function_index),
+        ..ParseContext::default()
+    };
+    match parse_css_value_from_source(&context, property_id, TokenizerInput::Utf16(source)) {
+        ParseOutcome::Parsed(value) => Some(value),
+        ParseOutcome::Invalid | ParseOutcome::NotHandled => None,
+    }
+}
+
+/// Parses an attribute value as one value of the primitive CSS value type `value_type`, as C++'s parse_css_type() does
+/// with the parsing params of a document, which is in quirks mode or not.
+pub(crate) fn parse_attribute_as_css_type(
+    in_quirks_mode: bool,
+    value_type: u8,
+    source: &[u16],
+) -> Option<StyleValueArc> {
+    if source.is_empty() {
+        return None;
+    }
+    let random_function_index = RandomFunctionIndex::new(0);
+    let context = ParseContext {
+        in_quirks_mode,
+        random_function_index: Some(&random_function_index),
+        ..ParseContext::default()
+    };
+    // NB: C++ accepts any value of the type that a float can hold.
+    parse_entire_css_primitive_from_source(
+        &context,
+        value_type,
+        TokenizerInput::Utf16(source),
+        f64::from(f32::MIN),
+        f64::from(f32::MAX),
+    )
+}
+
+/// Parses an attribute value as one value of the primitive CSS value type `value_type`, as C++'s parse_css_type() does
+/// with the parsing params of an SVG presentation attribute, which name no document.
+pub(crate) fn parse_svg_presentation_attribute_as_css_type(value_type: u8, source: &[u16]) -> Option<StyleValueArc> {
+    if source.is_empty() {
+        return None;
+    }
+    let random_function_index = RandomFunctionIndex::new(0);
+    let context = ParseContext {
+        is_svg_presentation_attribute: true,
+        random_function_index: Some(&random_function_index),
+        ..ParseContext::default()
+    };
+    // NB: C++ accepts any value of the type that a float can hold.
+    parse_entire_css_primitive_from_source(
+        &context,
+        value_type,
+        TokenizerInput::Utf16(source),
+        f64::from(f32::MIN),
+        f64::from(f32::MAX),
+    )
+}
+
 /// Tries the Rust value parser and returns a strong StyleValueData reference
 /// on success. A null return is disambiguated by `out_status`.
 ///
@@ -6490,22 +6860,7 @@ pub unsafe extern "C" fn rust_parse_css_value(
         *out_status = FfiParseStatus::NotHandled;
         return std::ptr::null();
     };
-    let mut source_utf16 = Vec::with_capacity(source.len());
-    source.append_to(&mut source_utf16);
-    let outcome = match component_values_from_source(source) {
-        Ok(values) => {
-            if property_id == property_id::CUSTOM || contains_arbitrary_substitution_function(&values) {
-                match consume_a_list_of_component_values(tokenize_for_parser(source_utf16.as_slice())) {
-                    Ok(values) => parse_css_value_with_utf16_source(context, property_id, &values, &source_utf16),
-                    Err(()) => ParseOutcome::NotHandled,
-                }
-            } else {
-                parse_css_value_after_substitution_scan(context, property_id, &values, &[], Default::default())
-            }
-        }
-        Err(()) => ParseOutcome::NotHandled,
-    };
-    let (status, value) = match outcome {
+    let (status, value) = match parse_css_value_from_source(context, property_id, source) {
         ParseOutcome::Parsed(value) => (FfiParseStatus::Parsed, StyleValueArc::into_raw(value).cast()),
         ParseOutcome::Invalid => (FfiParseStatus::Invalid, std::ptr::null()),
         ParseOutcome::NotHandled => (FfiParseStatus::NotHandled, std::ptr::null()),
@@ -6514,47 +6869,92 @@ pub unsafe extern "C" fn rust_parse_css_value(
     value
 }
 
-type VisitMarginComponent = unsafe extern "C" fn(*mut c_void, u8, f64, *const u16, usize);
+/// A pixel length or a percentage of a margin of an IntersectionObserver, as its [[rootMargin]] and [[scrollMargin]]
+/// slots hold them.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct IntersectionObserverMargin {
+    pub value: f64,
+    pub is_percentage: bool,
+}
 
-/// Visits the dimension and percentage components accepted by intersection margins.
-///
-/// # Safety
-/// The source must remain readable during the call. The callback and context must be valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_visit_margin_components(
-    source: FfiUtf16View,
-    context: *mut c_void,
-    visit: VisitMarginComponent,
-) -> bool {
-    let Some(source) = source.units() else {
-        return false;
-    };
-    let Ok(values) = component_values_from_source(source) else {
-        return false;
-    };
-    let values = values.iter().filter(|value| !value.is_whitespace()).collect::<Vec<_>>();
-    if values.len() > 4
-        || values.iter().any(|value| {
-            !matches!(
-                value.kind,
-                ComponentKind::Token(ParserTokenKind::Dimension { .. } | ParserTokenKind::Percentage { .. })
-            )
+// https://w3c.github.io/IntersectionObserver/#parse-a-margin
+pub fn parse_an_intersection_observer_margin(
+    margin_string: &ak::Utf16String,
+) -> Option<[IntersectionObserverMargin; 4]> {
+    // 1. Parse a list of component values marginString, storing the result as tokens.
+    let tokens = component_values_from_source(margin_string.as_units()).ok()?;
+
+    // 2. Remove all whitespace tokens from tokens.
+    let tokens = tokens.iter().filter(|token| !token.is_whitespace()).collect::<Vec<_>>();
+
+    // 3. If the length of tokens is greater than 4, return failure.
+    if tokens.len() > 4 {
+        return None;
+    }
+
+    // 4. If there are zero elements in tokens, set tokens to ["0px"].
+    // 5. Replace each token in tokens:
+    let mut margins = tokens
+        .into_iter()
+        .map(|token| match &token.kind {
+            // If token is an absolute length dimension token, replace it with a an equivalent pixel length.
+            ComponentKind::Token(ParserTokenKind::Dimension { value, unit, .. }) => {
+                let unit = unit_index(unit, &LENGTH_UNIT_NAMES)?;
+                let px = crate::css::style_compute::absolute_length_to_px(*value, unit)?;
+                // NB: A length in another unit is rounded to CSS pixels, as CSS::Length::absolute_length_to_px() does.
+                let value = if unit == px_length_unit() {
+                    px
+                } else {
+                    CssPixels::nearest_value_for(px).to_double()
+                };
+                Some(IntersectionObserverMargin {
+                    value,
+                    is_percentage: false,
+                })
+            }
+            // If token is a <percentage> token, replace it with an equivalent percentage.
+            ComponentKind::Token(ParserTokenKind::Percentage { value, .. }) => Some(IntersectionObserverMargin {
+                value: *value,
+                is_percentage: true,
+            }),
+            // Otherwise, return failure.
+            _ => None,
         })
-    {
-        return false;
+        .collect::<Option<Vec<_>>>()?;
+    if margins.is_empty() {
+        margins.push(IntersectionObserverMargin::default());
     }
-    for value in values {
-        match &value.kind {
-            ComponentKind::Token(ParserTokenKind::Dimension { value, unit, .. }) => unsafe {
-                visit(context, 0, *value, unit.as_ptr(), unit.len());
-            },
-            ComponentKind::Token(ParserTokenKind::Percentage { value, .. }) => unsafe {
-                visit(context, 1, *value, std::ptr::null(), 0);
-            },
-            _ => unreachable!(),
+
+    // 6. If there is one element in tokens, append three duplicates of that element to tokens. Otherwise, if there are
+    //    two elements are tokens, append a duplicate of each element to tokens. Otherwise, if there are three elements
+    //    in tokens, append a duplicate of the second element to tokens.
+    // 7. Return tokens.
+    Some(match margins[..] {
+        [all] => [all; 4],
+        [vertical, horizontal] => [vertical, horizontal, vertical, horizontal],
+        [top, horizontal, bottom] => [top, horizontal, bottom, horizontal],
+        [top, right, bottom, left] => [top, right, bottom, left],
+        _ => unreachable!("a margin has one to four elements"),
+    })
+}
+
+/// The margins serialized space-separated, where pixel lengths serialize as the numeric value followed by "px", and
+/// percentages serialize as the numeric value followed by "%".
+pub fn serialize_intersection_observer_margins(margins: &[IntersectionObserverMargin; 4]) -> ak::Utf16String {
+    let mut sink = crate::css::serialize::TextSink::new();
+    for (index, margin) in margins.iter().enumerate() {
+        if index != 0 {
+            sink.push_ascii(" ");
         }
+        crate::css::serialize::serialize_a_number(
+            &mut sink,
+            margin.value,
+            crate::css::serialize::SerializationMode::Normal,
+        );
+        sink.push_ascii(if margin.is_percentage { "%" } else { "px" });
     }
-    true
+    sink.into_utf16_string()
 }
 
 fn parse_css_primitive_values(
@@ -6672,24 +7072,24 @@ pub unsafe extern "C" fn rust_parse_entire_css_primitive_from_source(
     let Some(source) = source.units() else {
         return std::ptr::null();
     };
-    let Ok(values) = component_values_from_source(source) else {
-        return std::ptr::null();
-    };
-    let Some((parsed, consumed)) = parse_css_primitive_values(context, value_type, &values, range_min, range_max)
-    else {
-        return std::ptr::null();
-    };
-    if values[consumed..].iter().all(ComponentValue::is_whitespace) {
-        crate::css::style_value_arc::StyleValueArc::into_raw(crate::css::style_value_arc::StyleValueArc::new(parsed))
-            .cast()
-    } else {
-        std::ptr::null()
-    }
+    parse_entire_css_primitive_from_source(context, value_type, source, range_min, range_max)
+        .map_or(std::ptr::null(), |parsed| StyleValueArc::into_raw(parsed).cast())
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_is_valid_animation_name_custom_ident(source: FfiUtf16View) -> bool {
-    source.units().is_some_and(is_valid_animation_name)
+/// Parses all of `source`, but for whitespace around it, as one value of the primitive CSS value type `value_type`.
+pub(crate) fn parse_entire_css_primitive_from_source(
+    context: &ParseContext,
+    value_type: u8,
+    source: TokenizerInput<'_>,
+    range_min: f64,
+    range_max: f64,
+) -> Option<StyleValueArc> {
+    let values = component_values_from_source(source).ok()?;
+    let (parsed, consumed) = parse_css_primitive_values(context, value_type, &values, range_min, range_max)?;
+    values[consumed..]
+        .iter()
+        .all(ComponentValue::is_whitespace)
+        .then(|| StyleValueArc::new(parsed))
 }
 
 pub(crate) fn is_valid_animation_name(source: TokenizerInput<'_>) -> bool {
@@ -7010,6 +7410,8 @@ mod tests {
             "url(border.png) 30 fill / 10px / 2 round",
             "10% / / 1 repeat",
             "stretch 20%",
+            "round fill 10 / 2",
+            "10 / 2 round",
         ] {
             let ParseOutcome::Parsed(value) = parse(property_id::BORDER_IMAGE, source) else {
                 panic!("shorthand should parse: {source}");
@@ -7020,12 +7422,29 @@ mod tests {
             let ShorthandPayload { values, .. } = &**shorthand_payload;
             assert_eq!(values.as_slice().len(), 5);
         }
-        for source in ["10 /", "10 / /", "10 / 2 /", "round round round"] {
-            assert!(matches!(
-                parse(property_id::BORDER_IMAGE, source),
-                ParseOutcome::Invalid
-            ));
+        for source in [
+            "10 /",
+            "10 / /",
+            "10 / 2 /",
+            "round round round",
+            "10 round / 2",
+            "10 / 2 round / 3",
+        ] {
+            assert!(
+                matches!(parse(property_id::BORDER_IMAGE, source), ParseOutcome::Invalid),
+                "{source}"
+            );
         }
+        for source in ["luminance 10 / 2", "10 / 2 luminance"] {
+            assert!(
+                matches!(parse(property_id::MASK_BORDER, source), ParseOutcome::Parsed(_)),
+                "{source}"
+            );
+        }
+        assert!(matches!(
+            parse(property_id::MASK_BORDER, "10 luminance / 2"),
+            ParseOutcome::Invalid
+        ));
         assert!(matches!(
             parse(property_id::BORDER_IMAGE, "1 / none / 1px"),
             ParseOutcome::Invalid
@@ -7082,13 +7501,13 @@ mod tests {
                 "none, linear-gradient(red, blue) center / 20px 30px",
                 8,
             ),
-            (property_id::MASK, "none", 8),
+            (property_id::MASK, "none", 9),
             (
                 property_id::MASK,
                 "url(mask.png) center / contain no-repeat border-box no-clip add luminance",
-                8,
+                9,
             ),
-            (property_id::MASK, "none, linear-gradient(black, transparent)", 8),
+            (property_id::MASK, "none, linear-gradient(black, transparent)", 9),
         ] {
             let ParseOutcome::Parsed(value) = parse(property, source) else {
                 panic!("shorthand should parse: {source}");

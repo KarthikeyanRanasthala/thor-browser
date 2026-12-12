@@ -13,9 +13,10 @@ use ak::Utf16String;
 use libcompositing_rust::animation_timing::{TimeValue, TimeValueType};
 use libjs_rust::api::{Gc, Realm, Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::css::css_numeric_value::{AnyCSSNumericValue, CSSNumberish};
 use crate::css::css_unit_value::CSSUnitValue;
 use crate::dom::event::EventInit;
@@ -29,7 +30,6 @@ pub(crate) struct AnimationPlaybackEventInit {
 
 // https://drafts.csswg.org/web-animations-2/#animationplaybackevent
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct AnimationPlaybackEvent {
     event: CppEvent,
     // https://drafts.csswg.org/web-animations-2/#dom-animationplaybackevent-currenttime
@@ -79,7 +79,7 @@ impl AnimationPlaybackEvent {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: AnimationPlaybackEventInit,
     ) -> WebIdlResult<Ref<AnimationPlaybackEvent>> {
@@ -90,11 +90,11 @@ impl AnimationPlaybackEvent {
         &self.event
     }
 
-    pub(crate) fn current_time(&self, _: &mut CallContext) -> WebIdlResult<Option<CSSNumberish>> {
+    pub(crate) fn current_time(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<CSSNumberish>> {
         Ok(self.current_time)
     }
 
-    pub(crate) fn timeline_time(&self, _: &mut CallContext) -> WebIdlResult<Option<CSSNumberish>> {
+    pub(crate) fn timeline_time(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<CSSNumberish>> {
         Ok(self.timeline_time)
     }
 }

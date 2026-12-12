@@ -9,16 +9,16 @@
 #include <AK/JsonObjectSerializer.h>
 #include <AK/Utf16StringBuilder.h>
 #include <AK/Vector.h>
+#include <LibGC/Cell.h>
 #include <LibGC/CellAllocator.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Forward.h>
 #include <LibWebCommon/Forward.h>
 
 namespace Web::DOM {
 
-class AccessibilityTreeNode final : public JS::Cell {
-    GC_CELL(AccessibilityTreeNode, JS::Cell);
+class AccessibilityTreeNode final : public GC::Cell {
+    GC_CELL(AccessibilityTreeNode, GC::Cell);
     GC_DECLARE_ALLOCATOR(AccessibilityTreeNode);
 
 public:
@@ -41,7 +41,8 @@ private:
     explicit AccessibilityTreeNode(GC::Ptr<DOM::Node const>);
 
     // Serializes just this node, and returns its ID: the parent ID its children's data carries.
-    i64 serialize_node_as_node_data(Vector<WebView::AccessibilityNodeData>& out, Document const&, Layout::BegunRead const&, i64 parent_id, AccessibilityChangeTracker*) const;
+    // Sets origin to where the node's children's bounds are relative to.
+    i64 serialize_node_as_node_data(Vector<WebView::AccessibilityNodeData>& out, Document const&, Layout::BegunRead const&, i64 parent_id, Gfx::IntPoint parent_origin, Gfx::IntPoint& origin, AccessibilityChangeTracker*) const;
 
     GC::Ptr<DOM::Node const> m_value;
     Vector<GC::Ptr<AccessibilityTreeNode>> m_children;

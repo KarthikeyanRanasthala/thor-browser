@@ -682,7 +682,7 @@ void DocumentTranslator::scan_options(DOM::Element& select)
     select.for_each_in_subtree_of_type<HTML::HTMLOptionElement>([&](HTML::HTMLOptionElement& option) {
         if (is_excluded(option))
             return TraversalDecision::Continue;
-        auto text = option.text();
+        auto text = HTML::option_text(option);
         if (!has_translatable_text(text) || m_written_text.get(option) == text)
             return TraversalDecision::Continue;
         auto& unit = this->unit(create_unit(UnitKind::OptionText));
@@ -775,7 +775,8 @@ u64 DocumentTranslator::priority_of(Unit const& unit) const
     if (!element || !navigable)
         return priority(PriorityClass::NotRendered, 0);
 
-    auto rect = element->get_bounding_client_rect();
+    CSSPixelRect rect;
+    DOM::RustFFI::rust_dom_element_bounding_client_rect(element.ptr(), &rect);
     if (rect.is_empty())
         return priority(PriorityClass::NotRendered, 0);
     auto viewport_size = navigable->viewport_rect().size();
@@ -853,12 +854,12 @@ void DocumentTranslator::apply(Unit& unit, Vector<Web::TranslationRun> const& ru
     }
     case UnitKind::OptionText: {
         auto& option = as<HTML::HTMLOptionElement>(*element);
-        if (option.text() != unit.original_text)
+        if (HTML::option_text(option) != unit.original_text)
             return;
         // An option without a value submits its text, so the text it had is kept as its value.
         if (!option.has_attribute(HTML::AttributeNames::value))
             option.set_attribute_value(HTML::AttributeNames::value, unit.original_text);
-        option.set_text(translated_text);
+        HTML::option_set_text(option, translated_text);
         m_written_text.set(option, move(translated_text));
         break;
     }
@@ -1155,7 +1156,7 @@ void DocumentTranslator::schedule_rescan()
     if (m_rescan_scheduled)
         return;
     m_rescan_scheduled = true;
-    HTML::queue_global_task(HTML::Task::Source::DOMManipulation, HTML::relevant_global_object(m_document), GC::create_function(m_document->heap(), GC::captures(GC::Weak<DOM::Document> { m_document }), [](auto& document) {
+    HTML::queue_global_task(HTML::Task::Source::DOMManipulation, HTML::relevant_settings_object(m_document), GC::create_function(m_document->heap(), GC::captures(GC::Weak<DOM::Document> { m_document }), [](auto& document) {
         auto strong_document = document.ptr();
         if (!strong_document)
             return;

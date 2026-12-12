@@ -63,7 +63,6 @@ public:
         [[nodiscard]] static ResolutionContext for_document(DOM::Document const&);
         [[nodiscard]] static ResolutionContext for_element(DOM::AbstractElement const&);
         [[nodiscard]] static ResolutionContext for_element(DOM::AbstractElement const&, ComputedValues const&);
-        [[nodiscard]] static ResolutionContext for_layout_node(Layout::NodeWithStyle const&);
 
         CSSPixelRect viewport_rect;
         FontMetrics font_metrics;
@@ -131,8 +130,6 @@ public:
                 && subject_inline_axis_is_horizontal == other.subject_inline_axis_is_horizontal
                 && subject_element == other.subject_element;
         }
-
-        void visit_edges(GC::Cell::Visitor&) const;
 
         mutable bool* m_did_resolve_viewport_relative_length { nullptr };
     };

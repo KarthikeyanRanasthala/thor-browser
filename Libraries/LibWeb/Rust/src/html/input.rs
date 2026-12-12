@@ -1,0 +1,1454 @@
+/*
+ * Copyright (c) 2018-2022, Andreas Kling <andreas@ladybird.org>
+ * Copyright (c) 2022, Adam Hodgen <ant1441@gmail.com>
+ * Copyright (c) 2022, Andrew Kaster <akaster@serenityos.org>
+ * Copyright (c) 2023-2025, Shannon Booth <shannon@serenityos.org>
+ * Copyright (c) 2023, stelar7 <dudedbz@gmail.com>
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The numbers, dates and times of the input element: the algorithms that convert its value between strings, numbers
+//! and dates, its minimum, maximum and allowed value step, the valueAsNumber and valueAsDate attributes, the stepUp()
+//! and stepDown() methods, the value sanitization algorithm, and the constraints on its range and step.
+//! https://html.spec.whatwg.org/multipage/input.html
+
+use std::fmt::Write;
+
+use crate::dom::element::as_element;
+use crate::dom::element_core::INPUT_TYPE_STATE_COLOR;
+use crate::dom::element_core::INPUT_TYPE_STATE_DATE;
+use crate::dom::element_core::INPUT_TYPE_STATE_EMAIL;
+use crate::dom::element_core::INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME;
+use crate::dom::element_core::INPUT_TYPE_STATE_MONTH;
+use crate::dom::element_core::INPUT_TYPE_STATE_NUMBER;
+use crate::dom::element_core::INPUT_TYPE_STATE_PASSWORD;
+use crate::dom::element_core::INPUT_TYPE_STATE_RANGE;
+use crate::dom::element_core::INPUT_TYPE_STATE_SEARCH;
+use crate::dom::element_core::INPUT_TYPE_STATE_TELEPHONE;
+use crate::dom::element_core::INPUT_TYPE_STATE_TEXT;
+use crate::dom::element_core::INPUT_TYPE_STATE_TIME;
+use crate::dom::element_core::INPUT_TYPE_STATE_URL;
+use crate::dom::element_core::INPUT_TYPE_STATE_WEEK;
+use crate::dom::hooks;
+use crate::dom::hooks::InputStep;
+use crate::dom::node::NodeCell;
+use crate::dom::node_ref::NodeRef;
+use crate::editing::algorithms::string;
+use crate::html::date_time_fields;
+use crate::html::dates;
+use crate::html::dates::MAX_TIME_VALUE;
+use crate::html::dates::MS_PER_DAY;
+use crate::html::dates::MS_PER_HOUR;
+use crate::html::dates::MS_PER_MINUTE;
+use crate::html::dates::MS_PER_SECOND;
+use crate::html::input_state;
+use crate::html::input_state::type_state;
+use crate::html::microsyntaxes::CodeUnits;
+use crate::html::microsyntaxes::code_units;
+use crate::html::microsyntaxes::is_valid_floating_point_number;
+use crate::html::microsyntaxes::parse_floating_point_number;
+use crate::html::microsyntaxes::parse_non_negative_integer;
+use crate::html::presentational_hints::attribute;
+use crate::html::presentational_hints::has_attribute;
+use crate::html::text_control;
+use crate::html::text_control::text_control_core;
+use crate::stage::MainThread;
+use ak::float_format::format_f64;
+use libwebcommon_rust::infra::strings::strip_leading_and_trailing_ascii_whitespace;
+
+crate::stage::main_thread_ffi_entries!(without_host);
+
+/// The value of the attribute of `input` whose name is `name`, as code units, if it has one.
+fn attribute_units(main_thread: &MainThread<'_>, input: NodeRef, name: &str) -> Option<CodeUnits> {
+    let element = as_element(main_thread, input);
+    attribute(element, name).map(|value| code_units(value.units()))
+}
+
+fn input_has_attribute(main_thread: &MainThread<'_>, input: NodeRef, name: &str) -> bool {
+    let element = as_element(main_thread, input);
+    has_attribute(element, name)
+}
+
+/// The value of `input`, an input element in a state whose value IDL attribute is in mode value.
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
+fn value(input: NodeRef) -> ak::Utf16String {
+    text_control_core(&input).value()
+}
+
+/// `value` with the minimum number of digits `width`, as AK formats an integer with "{:0N}": the sign does not count
+/// towards the width.
+fn push_zero_padded(output: &mut String, value: i64, width: usize) {
+    if value < 0 {
+        output.push('-');
+    }
+    let _ = write!(output, "{:0width$}", value.unsigned_abs());
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#the-input-element:dom-input-valueasdate-3
+fn value_as_date_applies(type_state: u8) -> bool {
+    matches!(
+        type_state,
+        INPUT_TYPE_STATE_DATE | INPUT_TYPE_STATE_MONTH | INPUT_TYPE_STATE_WEEK | INPUT_TYPE_STATE_TIME
+    )
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#the-input-element:dom-input-valueasnumber-3
+pub(crate) fn value_as_number_applies(type_state: u8) -> bool {
+    matches!(
+        type_state,
+        INPUT_TYPE_STATE_DATE
+            | INPUT_TYPE_STATE_MONTH
+            | INPUT_TYPE_STATE_WEEK
+            | INPUT_TYPE_STATE_TIME
+            | INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME
+            | INPUT_TYPE_STATE_NUMBER
+            | INPUT_TYPE_STATE_RANGE
+    )
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#the-input-element:attr-input-step-3
+fn step_applies(type_state: u8) -> bool {
+    value_as_number_applies(type_state)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#the-input-element:dom-input-stepup-3
+fn step_up_or_down_applies(type_state: u8) -> bool {
+    value_as_number_applies(type_state)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#concept-input-value-string-number
+pub(crate) fn convert_string_to_number(type_state: u8, input: &[u16]) -> Option<f64> {
+    match type_state {
+        // https://html.spec.whatwg.org/multipage/input.html#number-state-(type=number):concept-input-value-string-number
+        // https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range):concept-input-value-string-number
+        INPUT_TYPE_STATE_NUMBER | INPUT_TYPE_STATE_RANGE => parse_floating_point_number(input),
+        // https://html.spec.whatwg.org/multipage/input.html#month-state-(type=month):concept-input-value-string-number
+        INPUT_TYPE_STATE_MONTH => {
+            // The algorithm to convert a string to a number, given a string input, is as follows: If parsing a month
+            // from input results in an error, then return an error; otherwise, return the number of months between
+            // January 1970 and the parsed month.
+            let year_and_month = dates::parse_a_month_string(input)?;
+            Some(f64::from(dates::number_of_months_since_unix_epoch(&year_and_month)))
+        }
+        // https://html.spec.whatwg.org/multipage/input.html#week-state-(type=week):concept-input-value-string-number
+        INPUT_TYPE_STATE_WEEK => {
+            // The algorithm to convert a string to a number, given a string input, is as follows: If parsing a week
+            // string from input results in an error, then return an error; otherwise, return the number of
+            // milliseconds elapsed from midnight UTC on the morning of 1970-01-01 (the time represented by the value
+            // "1970-01-01T00:00:00.0Z") to midnight UTC on the morning of the Monday of the parsed week, ignoring leap
+            // seconds.
+            let week = dates::parse_a_week_string(input)?;
+            Some(dates::days_from_iso8601_week(week.week_year, week.week) as f64 * MS_PER_DAY)
+        }
+        // https://html.spec.whatwg.org/multipage/input.html#date-state-(type=date):concept-input-value-number-string
+        INPUT_TYPE_STATE_DATE => {
+            // The algorithm to convert a string to a number, given a string input, is as follows: If parsing a date
+            // from input results in an error, then return an error; otherwise, return the number of milliseconds
+            // elapsed from midnight UTC on the morning of 1970-01-01 (the time represented by the value
+            // "1970-01-01T00:00:00.0Z") to midnight UTC on the morning of the parsed date, ignoring leap seconds.
+            let date = dates::parse_a_date_string(input)?;
+            Some(dates::days_from_civil(i64::from(date.year), date.month, date.day) as f64 * MS_PER_DAY)
+        }
+        // https://html.spec.whatwg.org/multipage/input.html#time-state-(type=time):concept-input-value-string-number
+        INPUT_TYPE_STATE_TIME => {
+            // The algorithm to convert a string to a number, given a string input, is as follows: If parsing a time
+            // from input results in an error, then return an error; otherwise, return the number of milliseconds
+            // elapsed from midnight to the parsed time on a day with no time changes.
+            dates::parse_a_time_string(input)
+        }
+        // https://html.spec.whatwg.org/multipage/input.html#local-date-and-time-state-(type=datetime-local):parse-a-local-date-and-time-string-2
+        INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME => {
+            // The algorithm to convert a string to a number, given a string input, is as follows: If parsing a date
+            // and time from input results in an error, then return an error; otherwise, return the number of
+            // milliseconds elapsed from midnight on the morning of 1970-01-01 (the time represented by the value
+            // "1970-01-01T00:00:00.0") to the parsed local date and time, ignoring leap seconds.
+            let date_and_time = dates::parse_a_local_date_and_time_string(input)?;
+            Some(dates::milliseconds_since_epoch(&date_and_time))
+        }
+        _ => None,
+    }
+}
+
+/// The year, month from 1 and day from 1 of the time value `time`, as YearFromTime(), MonthFromTime() and
+/// DateFromTime() of ECMAScript give them.
+fn date_of_time_value(time: f64) -> (i64, u32, u32) {
+    dates::civil_from_days((time / MS_PER_DAY).floor() as i64)
+}
+
+/// The date of the time `input`, a number of milliseconds since the epoch, as a valid date string or a valid month
+/// string, with `include_day`.
+fn format_date(input: f64, include_day: bool) -> String {
+    // NB: The milliseconds are truncated to an integer before the date is worked out.
+    let milliseconds = input as i64;
+    let (year, month, day) = dates::civil_from_days(milliseconds.div_euclid(86_400_000));
+    let mut output = String::new();
+    let _ = write!(output, "{year}-{month:02}");
+    if include_day {
+        let _ = write!(output, "-{day:02}");
+    }
+    output
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#month-state-(type=month):concept-input-value-number-string
+fn convert_number_to_month_string(input: f64) -> String {
+    // The algorithm to convert a number to a string, given a number input, is as follows: Return a valid month string
+    // that represents the month that has input months between it and January 1970.
+    let months = input.rem_euclid(12.0);
+    let year = 1970.0 + (input - months) / 12.0;
+
+    let mut output = String::new();
+    push_zero_padded(&mut output, i64::from(year as i32), 4);
+    let _ = write!(output, "-{:02}", i64::from(months as i32) + 1);
+    output
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#concept-input-value-number-string
+fn convert_number_to_week_string(input: f64) -> String {
+    // The algorithm to convert a number to a string, given a number input, is as follows: Return a valid week string
+    // that represents the week that, in UTC, is current input milliseconds after midnight UTC on the morning of
+    // 1970-01-01 (the time represented by the value "1970-01-01T00:00:00.0Z").
+
+    // AD-HOC: Values outside the valid ECMSScript time value range cannot produce valid date strings.
+    if !input.is_finite() || input.abs() > MAX_TIME_VALUE {
+        return String::new();
+    }
+
+    let (mut year, month, day) = date_of_time_value(input);
+
+    const NORMAL_YEAR_DAYS: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    const LEAP_YEAR_DAYS: [u32; 12] = [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335];
+
+    let month_index = month as usize - 1;
+    let ordinal_day = if dates::is_leap_year(year) {
+        LEAP_YEAR_DAYS[month_index]
+    } else {
+        NORMAL_YEAR_DAYS[month_index]
+    } + day;
+
+    // NB: This takes the day of the week to always be Monday.
+    let mut week = (10 + ordinal_day - 1) / 7;
+    if week > dates::iso8601_weeks_in_year(year) {
+        year += 1;
+        week = 1;
+    }
+
+    let mut output = String::new();
+    push_zero_padded(&mut output, year, 4);
+    let _ = write!(output, "-W{week:02}");
+    output
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#date-state-(type=date):concept-input-value-number-string
+fn convert_number_to_date_string(input: f64) -> String {
+    // The algorithm to convert a number to a string, given a number input, is as follows: Return a valid date string
+    // that represents the date that, in UTC, is current input milliseconds after midnight UTC on the morning of
+    // 1970-01-01 (the time represented by the value "1970-01-01T00:00:00.0Z").
+    format_date(input, true)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#time-state-(type=time):concept-input-value-number-string
+fn convert_number_to_time_string(input: f64) -> String {
+    // The algorithm to convert a number to a string, given a number input, is as follows: Return a valid time string
+    // that represents the time that is input milliseconds after midnight on a day with no time changes.
+
+    // NB: The time of day is worked out with fmod() rather than with the helpers of ECMAScript, which lose sub-day
+    //     precision when |input| is much larger than 2^53.
+    let mut time_of_day = input % MS_PER_DAY;
+    if time_of_day < 0.0 {
+        time_of_day += MS_PER_DAY;
+    }
+
+    let hours = (time_of_day / MS_PER_HOUR) as u32;
+    let minutes = ((time_of_day % MS_PER_HOUR) / MS_PER_MINUTE) as u32;
+    let seconds = ((time_of_day % MS_PER_MINUTE) / MS_PER_SECOND) as u32;
+    let milliseconds = (time_of_day % MS_PER_SECOND) as u32;
+
+    if milliseconds > 0 {
+        return format!("{hours:02}:{minutes:02}:{seconds:02}.{milliseconds:03}");
+    }
+    if seconds > 0 {
+        return format!("{hours:02}:{minutes:02}:{seconds:02}");
+    }
+    format!("{hours:02}:{minutes:02}")
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#local-date-and-time-state-(type=datetime-local):concept-input-value-number-string
+fn convert_number_to_local_date_and_time_string(input: f64) -> String {
+    // The algorithm to convert a number to a string, given a number input, is as follows: Return a valid normalized
+    // local date and time string that represents the date and time that is input milliseconds after midnight on the
+    // morning of 1970-01-01 (the time represented by the value "1970-01-01T00:00:00.0").
+
+    // AD-HOC: Values outside the valid ECMSScript time value range cannot produce valid date strings.
+    if !input.is_finite() || input.abs() > MAX_TIME_VALUE {
+        return String::new();
+    }
+
+    let (year, month, day) = date_of_time_value(input);
+    let hour = (input / MS_PER_HOUR).floor().rem_euclid(24.0) as u32;
+    let minutes = (input / MS_PER_MINUTE).floor().rem_euclid(60.0) as u32;
+    let seconds = (input / MS_PER_SECOND).floor().rem_euclid(60.0) as u32;
+    let milliseconds = input.rem_euclid(MS_PER_SECOND) as u32;
+
+    let mut output = String::new();
+    push_zero_padded(&mut output, year, 4);
+    let _ = write!(output, "-{month:02}-{day:02}T{hour:02}:{minutes:02}");
+    if milliseconds > 0 {
+        let _ = write!(output, ":{seconds:02}.{milliseconds:03}");
+        let trimmed_length = output.trim_end_matches('0').len();
+        output.truncate(trimmed_length);
+    } else if seconds > 0 {
+        let _ = write!(output, ":{seconds:02}");
+    }
+    output
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#concept-input-value-number-string
+pub(crate) fn convert_number_to_string(type_state: u8, input: f64) -> String {
+    match type_state {
+        // https://html.spec.whatwg.org/multipage/input.html#number-state-(type=number):concept-input-value-number-string
+        // https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range):concept-input-value-number-string
+        INPUT_TYPE_STATE_NUMBER | INPUT_TYPE_STATE_RANGE => format_f64(input),
+        INPUT_TYPE_STATE_MONTH => convert_number_to_month_string(input),
+        INPUT_TYPE_STATE_WEEK => convert_number_to_week_string(input),
+        INPUT_TYPE_STATE_DATE => convert_number_to_date_string(input),
+        INPUT_TYPE_STATE_TIME => convert_number_to_time_string(input),
+        INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME => convert_number_to_local_date_and_time_string(input),
+        _ => String::new(),
+    }
+}
+
+/// MakeDate(MakeDay(year, month, date), 0) of ECMAScript, for a year from a valid date or month string, a month from
+/// 0 and a day of that month.
+/// https://tc39.es/ecma262/#sec-makeday
+fn make_date_of_day(year: u32, month: u32, day: u32) -> f64 {
+    // NB: MakeDay() returns NaN for a year beyond the range of the time values of ECMAScript implementations.
+    if i32::try_from(year).is_err() {
+        return f64::NAN;
+    }
+    dates::days_from_civil(i64::from(year), month + 1, day) as f64 * MS_PER_DAY
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#concept-input-value-string-date
+///
+/// The time value of the Date object, or none where the algorithm returns an error.
+fn convert_string_to_date(type_state: u8, input: &[u16]) -> Option<f64> {
+    match type_state {
+        // https://html.spec.whatwg.org/multipage/input.html#date-state-(type=date):concept-input-value-string-date
+        INPUT_TYPE_STATE_DATE => {
+            // If parsing a date from input results in an error, then return an error;
+            let date = dates::parse_a_date_string(input)?;
+
+            // otherwise, return a new Date object representing midnight UTC on the morning of the parsed date.
+            Some(make_date_of_day(date.year, date.month - 1, date.day))
+        }
+        // https://html.spec.whatwg.org/multipage/input.html#month-state-(type=month):concept-input-value-string-date
+        INPUT_TYPE_STATE_MONTH => {
+            // If parsing a month from input results in an error, then return an error;
+            let year_and_month = dates::parse_a_month_string(input)?;
+
+            // otherwise, return a new Date object representing midnight UTC on the morning of the first day of the
+            // parsed month.
+            Some(make_date_of_day(year_and_month.year, year_and_month.month - 1, 1))
+        }
+        // https://html.spec.whatwg.org/multipage/input.html#week-state-(type=week):concept-input-value-string-date
+        INPUT_TYPE_STATE_WEEK => {
+            // If parsing a week from input results in an error, then return an error;
+            let week = dates::parse_a_week_string(input)?;
+
+            // otherwise, return a new Date object representing midnight UTC on the morning of the Monday of the parsed
+            // week.
+            Some(dates::days_from_iso8601_week(week.week_year, week.week) as f64 * MS_PER_DAY)
+        }
+        // https://html.spec.whatwg.org/multipage/input.html#time-state-(type=time):concept-input-value-string-date
+        INPUT_TYPE_STATE_TIME => {
+            // If parsing a time from input results in an error, then return an error;
+            // otherwise, return a new Date object representing the parsed time in UTC on 1970-01-01.
+            dates::parse_a_time_string(input)
+        }
+        _ => None,
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#concept-input-value-date-string
+fn convert_date_to_string(type_state: u8, input: f64) -> String {
+    match type_state {
+        // https://html.spec.whatwg.org/multipage/input.html#date-state-(type=date):concept-input-value-date-string
+        // Return a valid date string that represents the date current at the time represented by input in the UTC
+        // time zone.
+        INPUT_TYPE_STATE_DATE => format_date(input, true),
+        // https://html.spec.whatwg.org/multipage/input.html#month-state-(type=month):concept-input-value-date-string
+        // Return a valid month string that represents the month current at the time represented by input in the UTC
+        // time zone.
+        INPUT_TYPE_STATE_MONTH => format_date(input, false),
+        // https://html.spec.whatwg.org/multipage/input.html#week-state-(type=week):concept-input-value-date-string
+        // Return a valid week string that represents the week current at the time represented by input in the UTC
+        // time zone.
+        INPUT_TYPE_STATE_WEEK => convert_number_to_week_string(input),
+        // https://html.spec.whatwg.org/multipage/input.html#time-state-(type=time):concept-input-value-string-date
+        // Return a valid time string that represents the UTC time component that is represented by input.
+        INPUT_TYPE_STATE_TIME => convert_number_to_time_string(input),
+        _ => String::new(),
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#attr-input-min
+pub(crate) fn minimum(main_thread: &MainThread<'_>, input: NodeRef) -> Option<f64> {
+    let type_state = type_state(input);
+    // If the element has a min attribute, and the result of applying the algorithm to convert a string to a number to
+    // the value of the min attribute is a number, then that number is the element's minimum; otherwise, if the type
+    // attribute's current state defines a default minimum, then that is the minimum; otherwise, the element has no
+    // minimum.
+    if let Some(min) = attribute_units(main_thread, input, "min")
+        .and_then(|min_string| convert_string_to_number(type_state, &min_string))
+    {
+        return Some(min);
+    }
+
+    // https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range):concept-input-min-default
+    (type_state == INPUT_TYPE_STATE_RANGE).then_some(0.0)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#attr-input-max
+pub(crate) fn maximum(main_thread: &MainThread<'_>, input: NodeRef) -> Option<f64> {
+    let type_state = type_state(input);
+    // If the element has a max attribute, and the result of applying the algorithm to convert a string to a number to
+    // the value of the max attribute is a number, then that number is the element's maximum; otherwise, if the type
+    // attribute's current state defines a default maximum, then that is the maximum; otherwise, the element has no
+    // maximum.
+    if let Some(max) = attribute_units(main_thread, input, "max")
+        .and_then(|max_string| convert_string_to_number(type_state, &max_string))
+    {
+        return Some(max);
+    }
+
+    // https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range):concept-input-max-default
+    (type_state == INPUT_TYPE_STATE_RANGE).then_some(100.0)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#concept-input-step-default
+fn default_step(type_state: u8) -> f64 {
+    match type_state {
+        // https://html.spec.whatwg.org/multipage/input.html#number-state-(type=number):concept-input-step-default
+        // https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range):concept-input-step-default
+        // https://html.spec.whatwg.org/multipage/input.html#date-state-(type=date):concept-input-step-default
+        // https://html.spec.whatwg.org/multipage/input.html#month-state-(type=month):concept-input-step-default
+        // https://html.spec.whatwg.org/multipage/input.html#week-state-(type=week):concept-input-step-default
+        INPUT_TYPE_STATE_NUMBER
+        | INPUT_TYPE_STATE_RANGE
+        | INPUT_TYPE_STATE_DATE
+        | INPUT_TYPE_STATE_MONTH
+        | INPUT_TYPE_STATE_WEEK => 1.0,
+        // https://html.spec.whatwg.org/multipage/input.html#time-state-(type=time):concept-input-step-default
+        // https://html.spec.whatwg.org/multipage/input.html#local-date-and-time-state-(type=datetime-local):concept-input-step-default
+        INPUT_TYPE_STATE_TIME | INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME => 60.0,
+        _ => unreachable!("the step attribute applies to the type attribute state"),
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#concept-input-step-scale
+fn step_scale_factor(type_state: u8) -> f64 {
+    match type_state {
+        // https://html.spec.whatwg.org/multipage/input.html#number-state-(type=number):concept-input-step-scale
+        // https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range):concept-input-step-scale
+        // https://html.spec.whatwg.org/multipage/input.html#month-state-(type=month):concept-input-step-scale
+        INPUT_TYPE_STATE_NUMBER | INPUT_TYPE_STATE_RANGE | INPUT_TYPE_STATE_MONTH => 1.0,
+        // https://html.spec.whatwg.org/multipage/input.html#time-state-(type=time):concept-input-step-scale
+        // https://html.spec.whatwg.org/multipage/input.html#local-date-and-time-state-(type=datetime-local):concept-input-step-scale
+        INPUT_TYPE_STATE_TIME | INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME => 1000.0,
+        // https://html.spec.whatwg.org/multipage/input.html#date-state-(type=date):concept-input-step-scale
+        INPUT_TYPE_STATE_DATE => 86_400_000.0,
+        // https://html.spec.whatwg.org/multipage/input.html#week-state-(type=week):concept-input-step-scale
+        INPUT_TYPE_STATE_WEEK => 604_800_000.0,
+        _ => unreachable!("the step attribute applies to the type attribute state"),
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#concept-input-step
+pub(crate) fn allowed_value_step(main_thread: &MainThread<'_>, input: NodeRef) -> Option<f64> {
+    let type_state = type_state(input);
+
+    // 1. If the attribute does not apply, then there is no allowed value step.
+    if !step_applies(type_state) {
+        return None;
+    }
+
+    // 2. Otherwise, if the attribute is absent, then the allowed value step is the default step multiplied by the step
+    //    scale factor.
+    let Some(step_string) = attribute_units(main_thread, input, "step") else {
+        return Some(default_step(type_state) * step_scale_factor(type_state));
+    };
+
+    // 3. Otherwise, if the attribute's value is an ASCII case-insensitive match for the string "any", then there is no
+    //    allowed value step.
+    if step_string.len() == 3
+        && step_string
+            .iter()
+            .zip(b"any")
+            .all(|(&unit, &expected)| unit < 0x80 && (unit as u8).to_ascii_lowercase() == expected)
+    {
+        return None;
+    }
+
+    // 4. Otherwise, if the rules for parsing floating-point number values, when they are applied to the attribute's
+    //    value, return an error, zero, or a number less than zero, then the allowed value step is the default step
+    //    multiplied by the step scale factor.
+    let step = parse_floating_point_number(&step_string);
+    let Some(step) = step.filter(|&step| step > 0.0) else {
+        return Some(default_step(type_state) * step_scale_factor(type_state));
+    };
+
+    // 5. Otherwise, the allowed value step is the number returned by the rules for parsing floating-point number
+    //    values when they are applied to the attribute's value, multiplied by the step scale factor.
+    Some(step * step_scale_factor(type_state))
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#concept-input-min-zero
+fn step_base(main_thread: &MainThread<'_>, input: NodeRef) -> f64 {
+    let type_state = type_state(input);
+
+    // 1. If the element has a min content attribute, and the result of applying the algorithm to convert a string to
+    //    a number to the value of the min content attribute is not an error, then return that result.
+    if let Some(min) = minimum(main_thread, input) {
+        return min;
+    }
+
+    // 2. If the element has a value content attribute, and the result of applying the algorithm to convert a string
+    //    to a number to the value of the value content attribute is not an error, then return that result.
+    if let Some(value) =
+        attribute_units(main_thread, input, "value").and_then(|value| convert_string_to_number(type_state, &value))
+    {
+        return value;
+    }
+
+    // 3. If a default step base is defined for this element given its type attribute's state, then return it.
+    if type_state == INPUT_TYPE_STATE_WEEK {
+        // The default step base is −259,200,000 (the start of week 1970-W01).
+        return -259_200_000.0;
+    }
+
+    // 4. Return zero.
+    0.0
+}
+
+/// Whether `value` is an integral multiple of `step`, which is positive.
+fn is_integral_multiple(value: f64, step: f64) -> bool {
+    debug_assert!(step > 0.0);
+
+    // NB: The step is so small that the integral multiple closest to the value cannot be accurately expressed as a
+    //     double.
+    if value.abs() / 2.0_f64.powi(f64::MANTISSA_DIGITS as i32) > step {
+        return true;
+    }
+
+    // NB: This is the magnitude of the IEEE remainder of the value and the step, which subtracting the remainder of
+    //     the truncating division from the step gives exactly where it is more than half the step.
+    let truncated_remainder = (value % step).abs();
+    let division_remainder = if truncated_remainder > step / 2.0 {
+        step - truncated_remainder
+    } else {
+        truncated_remainder
+    };
+
+    // NB: There is no spec for the integral multiple. However, chromium uses tolerance so we comply here.
+    //     https://github.com/chromium/chromium/blob/18aeefb6d0fe94e267c08e1aaeaf2632937f4ce2/third_party/blink/renderer/core/html/forms/step_range.cc#L67
+    let acceptable_error = if step.round() == step {
+        0.0
+    } else {
+        step / f64::from(1_u32 << f32::MANTISSA_DIGITS)
+    };
+    division_remainder <= acceptable_error || division_remainder >= (step - acceptable_error)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#has-a-periodic-domain
+fn has_periodic_domain(type_state: u8) -> bool {
+    type_state == INPUT_TYPE_STATE_TIME
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#has-a-reversed-range
+fn has_reversed_range(main_thread: &MainThread<'_>, input: NodeRef) -> bool {
+    let (Some(minimum), Some(maximum)) = (minimum(main_thread, input), maximum(main_thread, input)) else {
+        return false;
+    };
+    // An element has a reversed range if it has a periodic domain and its maximum is less than its minimum.
+    has_periodic_domain(type_state(input)) && maximum < minimum
+}
+
+fn is_number_underflowing(main_thread: &MainThread<'_>, input: NodeRef, number: f64) -> bool {
+    // https://html.spec.whatwg.org/multipage/input.html#the-min-and-max-attributes%3Asuffering-from-an-underflow-2
+    // When the element has a minimum and does not have a reversed range,
+    let Some(minimum) = minimum(main_thread, input) else {
+        return false;
+    };
+    if !has_reversed_range(main_thread, input) {
+        // and the number obtained from that algorithm is less than the minimum, the element is suffering from an
+        // underflow.
+        return number < minimum;
+    }
+
+    let Some(maximum) = maximum(main_thread, input) else {
+        return false;
+    };
+    // https://html.spec.whatwg.org/multipage/input.html#the-min-and-max-attributes%3Asuffering-from-an-underflow-3
+    // When an element has a reversed range, and the number obtained from that algorithm is more than the maximum and
+    // less than the minimum, the element is simultaneously suffering from an underflow and suffering from an overflow.
+    number > maximum && number < minimum
+}
+
+fn is_number_overflowing(main_thread: &MainThread<'_>, input: NodeRef, number: f64) -> bool {
+    // https://html.spec.whatwg.org/multipage/input.html#the-min-and-max-attributes%3Asuffering-from-an-overflow-2
+    // When the element has a maximum and does not have a reversed range,
+    let Some(maximum) = maximum(main_thread, input) else {
+        return false;
+    };
+    if !has_reversed_range(main_thread, input) {
+        // and the number obtained from that algorithm is more than the maximum, the element is suffering from an
+        // overflow.
+        return number > maximum;
+    }
+
+    let Some(minimum) = minimum(main_thread, input) else {
+        return false;
+    };
+    // https://html.spec.whatwg.org/multipage/input.html#the-min-and-max-attributes%3Asuffering-from-an-underflow-3
+    // When an element has a reversed range, and the number obtained from that algorithm is more than the maximum and
+    // less than the minimum, the element is simultaneously suffering from an underflow and suffering from an overflow.
+    number > maximum && number < minimum
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#the-step-attribute%3Asuffering-from-a-step-mismatch
+fn is_number_mismatching_step(main_thread: &MainThread<'_>, input: NodeRef, number: f64) -> bool {
+    // When the element has an allowed value step,
+    let Some(allowed_value_step) = allowed_value_step(main_thread, input) else {
+        return false;
+    };
+    // and that number subtracted from the step base is not an integral multiple of the allowed value step, the element
+    // is suffering from a step mismatch.
+    !is_integral_multiple(step_base(main_thread, input) - number, allowed_value_step)
+}
+
+/// What `input` is suffering from among an underflow, an overflow and a step mismatch, as the VALIDITY_* bits of
+/// html/constraint_validation.rs.
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-an-underflow
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-an-overflow
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-a-step-mismatch
+pub(crate) fn range_and_step_validity_flags(main_thread: &mut MainThread<'_>, input: NodeRef, wanted: u16) -> u16 {
+    use crate::html::constraint_validation::VALIDITY_RANGE_OVERFLOW;
+    use crate::html::constraint_validation::VALIDITY_RANGE_UNDERFLOW;
+    use crate::html::constraint_validation::VALIDITY_STEP_MISMATCH;
+    use crate::html::constraint_validation::VALIDITY_STOP_AT_FIRST;
+
+    // OPTIMIZATION: The states that define no algorithm to convert a string to a number never get a number, which spares
+    //               reading the value.
+    let type_state = type_state(input);
+    if !value_as_number_applies(type_state) {
+        return 0;
+    }
+
+    // and the result of applying the algorithm to convert a string to a number to the string given by the element's
+    // value is a number
+    let Some(number) = convert_string_to_number(type_state, &value(input).to_utf16()) else {
+        return 0;
+    };
+    let stop_at_first = wanted & VALIDITY_STOP_AT_FIRST != 0;
+    let mut flags = 0;
+    if wanted & VALIDITY_RANGE_UNDERFLOW != 0 && is_number_underflowing(main_thread, input, number) {
+        flags |= VALIDITY_RANGE_UNDERFLOW;
+    }
+    if !(stop_at_first && flags != 0)
+        && wanted & VALIDITY_RANGE_OVERFLOW != 0
+        && is_number_overflowing(main_thread, input, number)
+    {
+        flags |= VALIDITY_RANGE_OVERFLOW;
+    }
+    if !(stop_at_first && flags != 0)
+        && wanted & VALIDITY_STEP_MISMATCH != 0
+        && is_number_mismatching_step(main_thread, input, number)
+    {
+        flags |= VALIDITY_STEP_MISMATCH;
+    }
+    flags
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#valid-e-mail-address
+/// NB: This matches what the regular expression the specification gives matches:
+///     ^[a-zA-Z0-9.!#$%&'*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$
+fn is_valid_email_address(address: &[u16]) -> bool {
+    let is_alphanumeric = |code_unit: u16| u8::try_from(code_unit).is_ok_and(|byte| byte.is_ascii_alphanumeric());
+    let is_local_part_code_unit = |code_unit: u16| {
+        is_alphanumeric(code_unit) || u8::try_from(code_unit).is_ok_and(|byte| b".!#$%&'*+/=?^_`{|}~-".contains(&byte))
+    };
+    let is_label = |label: &[u16]| {
+        let (Some(&first), Some(&last)) = (label.first(), label.last()) else {
+            return false;
+        };
+        label.len() <= 63
+            && is_alphanumeric(first)
+            && is_alphanumeric(last)
+            && label
+                .iter()
+                .all(|&code_unit| is_alphanumeric(code_unit) || code_unit == u16::from(b'-'))
+    };
+    let Some(at) = address.iter().position(|&code_unit| code_unit == u16::from(b'@')) else {
+        return false;
+    };
+    let (local_part, domain) = (&address[..at], &address[at + 1..]);
+    !local_part.is_empty()
+        && local_part.iter().all(|&code_unit| is_local_part_code_unit(code_unit))
+        && domain.split(|&code_unit| code_unit == u16::from(b'.')).all(is_label)
+}
+
+/// Whether `input` is suffering from a type mismatch.
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-a-type-mismatch
+pub(crate) fn suffering_from_a_type_mismatch(main_thread: &mut MainThread<'_>, input: NodeRef) -> bool {
+    match type_state(input) {
+        // https://html.spec.whatwg.org/multipage/input.html#url-state-(type%3Durl)%3Asuffering-from-a-type-mismatch
+        INPUT_TYPE_STATE_URL => {
+            // While the value of the element is neither the empty string nor a valid absolute URL, the element is
+            // suffering from a type mismatch.
+            // AD-HOC: https://github.com/whatwg/html/issues/11083 and https://github.com/web-platform-tests/wpt/pull/51011
+            //         We intentionally don't check if the value is a "valid absolute URL", because that's not what other
+            //         engines actually do. So we instead just implement what matches the behavior in existing engines.
+            !value(input).is_empty() && !hooks::input_step(main_thread, input, InputStep::ValueParsesAsAURL, false)
+        }
+
+        // https://html.spec.whatwg.org/multipage/input.html#email-state-(type%3Demail)%3Asuffering-from-a-type-mismatch
+        INPUT_TYPE_STATE_EMAIL => {
+            let value = value(input);
+            let value = value.to_utf16();
+
+            // When the multiple attribute is not specified on the element: While the value of the element is neither
+            // the empty string nor a single valid email address, the element is suffering from a type mismatch.
+            if !input_has_attribute(main_thread, input, "multiple") {
+                return !value.is_empty() && !is_valid_email_address(&value);
+            }
+
+            // When the multiple attribute is specified on the element: While the value of the element is not a valid
+            // email address list, the element is suffering from a type mismatch.
+            // https://html.spec.whatwg.org/multipage/input.html#valid-e-mail-address-list
+            // A valid email address list is a set of comma-separated tokens, where each token is itself a valid email
+            // address. To obtain the list of tokens from a valid email address list, an implementation must split the
+            // string on commas.
+            // NB: Empty tokens are skipped, as AK's splitting has it.
+            !value
+                .split(|&code_unit| code_unit == u16::from(b','))
+                .filter(|address| !address.is_empty())
+                .all(is_valid_email_address)
+        }
+
+        _ => false,
+    }
+}
+
+/// Whether `input` is suffering from bad input.
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-bad-input
+pub(crate) fn suffering_from_bad_input(main_thread: &mut MainThread<'_>, input: NodeRef) -> bool {
+    let type_state = type_state(input);
+    match type_state {
+        // https://html.spec.whatwg.org/multipage/input.html#email-state-(type%3Demail)%3Asuffering-from-bad-input
+        // While the user interface is representing input that the user agent cannot convert to punycode, the control
+        // is suffering from bad input.
+        // FIXME: Implement this once email addresses are converted to punycode.
+
+        // https://html.spec.whatwg.org/multipage/input.html#email-state-(type%3Demail)%3Asuffering-from-bad-input-2
+        // While the user interface describes a situation where an individual value contains a U+002C COMMA (,) or is
+        // representing input that the user agent cannot convert to punycode, the control is suffering from bad input.
+        // FIXME: Implement this once email addresses are converted to punycode.
+
+        // https://html.spec.whatwg.org/multipage/input.html#date-state-(type%3Ddate)%3Asuffering-from-bad-input
+        // While the user interface describes input that the user agent cannot convert to a valid date string, the
+        // control is suffering from bad input.
+        // https://html.spec.whatwg.org/multipage/input.html#month-state-(type%3Dmonth)%3Asuffering-from-bad-input
+        // While the user interface describes input that the user agent cannot convert to a valid month string, the
+        // control is suffering from bad input.
+        // https://html.spec.whatwg.org/multipage/input.html#week-state-(type%3Dweek)%3Asuffering-from-bad-input
+        // While the user interface describes input that the user agent cannot convert to a valid week string, the
+        // control is suffering from bad input.
+        // https://html.spec.whatwg.org/multipage/#time-state-(type=time):suffering-from-bad-input
+        // While the user interface describes input that the user agent cannot convert to a valid time string, the
+        // control is suffering from bad input.
+        // https://html.spec.whatwg.org/multipage/input.html#local-date-and-time-state-(type%3Ddatetime-local)%3Asuffering-from-bad-input
+        // While the user interface describes input that the user agent cannot convert to a valid normalized local date
+        // and time string, the control is suffering from bad input.
+        INPUT_TYPE_STATE_DATE
+        | INPUT_TYPE_STATE_MONTH
+        | INPUT_TYPE_STATE_WEEK
+        | INPUT_TYPE_STATE_TIME
+        | INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME => {
+            if date_time_fields::has_fields(input) {
+                return date_time_fields::describe_bad_input(input);
+            }
+            let relevant_value = text_control::relevant_value(main_thread, input);
+            !relevant_value.is_empty() && !is_valid_value_string(type_state, &relevant_value.to_utf16())
+        }
+
+        // https://html.spec.whatwg.org/multipage/input.html#number-state-(type%3Dnumber)%3Asuffering-from-bad-input
+        // While the user interface describes input that the user agent cannot convert to a valid floating-point
+        // number, the control is suffering from bad input.
+        // https://html.spec.whatwg.org/multipage/input.html#range-state-(type%3Drange)%3Asuffering-from-bad-input
+        // While the user interface describes input that the user agent cannot convert to a valid floating-point
+        // number, the control is suffering from bad input.
+        INPUT_TYPE_STATE_NUMBER | INPUT_TYPE_STATE_RANGE => {
+            let relevant_value = text_control::relevant_value(main_thread, input);
+            !relevant_value.is_empty() && !is_valid_floating_point_number(&relevant_value.to_utf16())
+        }
+
+        // https://html.spec.whatwg.org/multipage/input.html#color-state-(type%3Dcolor)%3Asuffering-from-bad-input
+        // While the element's value is not the empty string and parsing it returns failure, the control is suffering
+        // from bad input.
+        INPUT_TYPE_STATE_COLOR => {
+            !text_control::relevant_value(main_thread, input).is_empty()
+                && !hooks::input_step(main_thread, input, InputStep::RelevantValueParsesAsACSSColor, false)
+        }
+
+        _ => false,
+    }
+}
+
+/// https://infra.spec.whatwg.org/#strip-newlines
+fn strip_newlines(value: &[u16]) -> Vec<u16> {
+    value
+        .iter()
+        .copied()
+        .filter(|&unit| unit != u16::from(b'\r') && unit != u16::from(b'\n'))
+        .collect()
+}
+
+/// Whether `units` hold a newline, a U+000A LF or U+000D CR.
+pub(crate) fn has_newline(units: ak::Utf16StringUnits<'_>) -> bool {
+    match units {
+        ak::Utf16StringUnits::Ascii(units) | ak::Utf16StringUnits::Latin1(units) => {
+            units.iter().any(|&unit| unit == b'\r' || unit == b'\n')
+        }
+        ak::Utf16StringUnits::Utf16(units) => units
+            .iter()
+            .any(|&unit| unit == u16::from(b'\r') || unit == u16::from(b'\n')),
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#value-sanitization-algorithm
+///
+/// For any type attribute state but the Color state, whose algorithm C++ runs. `dirty_value` is the dirty value flag
+/// of `input`.
+pub(crate) fn value_sanitization_algorithm(
+    main_thread: &MainThread<'_>,
+    input: NodeRef,
+    value: &[u16],
+    dirty_value: bool,
+) -> Vec<u16> {
+    let type_state = type_state(input);
+    match type_state {
+        // https://html.spec.whatwg.org/multipage/input.html#text-(type=text)-state-and-search-state-(type=search):value-sanitization-algorithm
+        // https://html.spec.whatwg.org/multipage/input.html#telephone-state-(type=tel):value-sanitization-algorithm
+        // https://html.spec.whatwg.org/multipage/input.html#password-state-(type=password):value-sanitization-algorithm
+        INPUT_TYPE_STATE_TEXT | INPUT_TYPE_STATE_SEARCH | INPUT_TYPE_STATE_TELEPHONE | INPUT_TYPE_STATE_PASSWORD => {
+            // Strip newlines from the value.
+            strip_newlines(value)
+        }
+        // https://html.spec.whatwg.org/multipage/input.html#url-state-(type=url):value-sanitization-algorithm
+        INPUT_TYPE_STATE_URL => {
+            // Strip newlines from the value, then strip leading and trailing ASCII whitespace from the value.
+            strip_leading_and_trailing_ascii_whitespace(&strip_newlines(value)).to_vec()
+        }
+        // https://html.spec.whatwg.org/multipage/input.html#email-state-(type=email):value-sanitization-algorithm
+        // https://html.spec.whatwg.org/multipage/input.html#email-state-(type=email):value-sanitization-algorithm-2
+        INPUT_TYPE_STATE_EMAIL => {
+            if !input_has_attribute(main_thread, input, "multiple") {
+                // Strip newlines from the value, then strip leading and trailing ASCII whitespace from the value.
+                return strip_leading_and_trailing_ascii_whitespace(&strip_newlines(value)).to_vec();
+            }
+
+            // 1. Split on commas the element's value, strip leading and trailing ASCII whitespace from each resulting
+            //    token, if any, and let the element's values be the (possibly empty) resulting list of (possibly
+            //    empty) tokens, maintaining the original order.
+            // 2. Set the element's value to the result of concatenating the element's values, separating each value
+            //    from the next by a single U+002C COMMA character (,), maintaining the list's order.
+            let mut result = Vec::with_capacity(value.len());
+            for (index, token) in value.split(|&unit| unit == u16::from(b',')).enumerate() {
+                if index > 0 {
+                    result.push(u16::from(b','));
+                }
+                result.extend_from_slice(strip_leading_and_trailing_ascii_whitespace(token));
+            }
+            result
+        }
+        // https://html.spec.whatwg.org/multipage/input.html#number-state-(type=number):value-sanitization-algorithm
+        INPUT_TYPE_STATE_NUMBER => {
+            // If the value of the element is not a valid floating-point number, then set it to the empty string
+            // instead.
+            if !is_valid_floating_point_number(value) {
+                return Vec::new();
+            }
+
+            // AD-HOC: The spec doesn't require these checks - but other engines do them, and there's a WPT case which
+            //         tests that the value is less than Number.MAX_VALUE.
+            if !parse_floating_point_number(value).is_some_and(f64::is_finite) {
+                return Vec::new();
+            }
+            value.to_vec()
+        }
+        // https://html.spec.whatwg.org/multipage/input.html#date-state-(type=date):value-sanitization-algorithm
+        // If the value of the element is not a valid date string, then set it to the empty string instead.
+        // https://html.spec.whatwg.org/multipage/input.html#month-state-(type=month):value-sanitization-algorithm
+        // If the value of the element is not a valid month string, then set it to the empty string instead.
+        // https://html.spec.whatwg.org/multipage/input.html#week-state-(type=week):value-sanitization-algorithm
+        // If the value of the element is not a valid week string, then set it to the empty string instead.
+        // https://html.spec.whatwg.org/multipage/input.html#time-state-(type=time):value-sanitization-algorithm
+        // If the value of the element is not a valid time string, then set it to the empty string instead.
+        INPUT_TYPE_STATE_DATE | INPUT_TYPE_STATE_MONTH | INPUT_TYPE_STATE_WEEK | INPUT_TYPE_STATE_TIME => {
+            if is_valid_value_string(type_state, value) {
+                value.to_vec()
+            } else {
+                Vec::new()
+            }
+        }
+        // https://html.spec.whatwg.org/multipage/input.html#local-date-and-time-state-(type=datetime-local):value-sanitization-algorithm
+        INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME => {
+            // If the value of the element is a valid local date and time string, then set it to a valid normalized
+            // local date and time string representing the same date and time; otherwise, set it to the empty string
+            // instead.
+            if dates::is_valid_local_date_and_time_string(value) {
+                return dates::normalize_local_date_and_time_string(value);
+            }
+            Vec::new()
+        }
+        // https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range):value-sanitization-algorithm
+        INPUT_TYPE_STATE_RANGE => {
+            let minimum = minimum(main_thread, input).expect("the Range state defines a default minimum");
+            let maximum = maximum(main_thread, input).expect("the Range state defines a default maximum");
+
+            // If the value of the element is not a valid floating-point number, then set it to the best
+            // representation, as a floating-point number, of the default value.
+            let parsed_value = parse_floating_point_number(value);
+            let mut number_value = match parsed_value {
+                Some(number)
+                    if is_valid_floating_point_number(value)
+                        // AD-HOC: Use the default value if the value has not been set.
+                        && (dirty_value || input_has_attribute(main_thread, input, "value"))
+                        // AD-HOC: The spec doesn't require these checks - but other engines do them.
+                        && number.is_finite() =>
+                {
+                    number
+                }
+                // The default value is the minimum plus half the difference between the minimum and the maximum,
+                // unless the maximum is less than the minimum, in which case the default value is the minimum.
+                _ if maximum < minimum => minimum,
+                _ => minimum + ((maximum - minimum) / 2.0),
+            };
+
+            // When the element is suffering from an overflow, if the maximum is not less than the minimum, the user
+            // agent must set the element's value to a valid floating-point number that represents the maximum.
+            if is_number_overflowing(main_thread, input, number_value) {
+                number_value = maximum;
+            }
+
+            // When the element is suffering from an underflow, the user agent must set the element's value to the best
+            // representation, as a floating-point number, of the minimum.
+            if is_number_underflowing(main_thread, input, number_value) {
+                number_value = minimum;
+            }
+
+            // When the element is suffering from a step mismatch, the user agent must round the element's value to
+            // the nearest number for which the element would not suffer from a step mismatch, and which is greater
+            // than or equal to the minimum, and, if the maximum is not less than the minimum, which is less than or
+            // equal to the maximum, if there is a number that matches these constraints. If two numbers match these
+            // constraints, then user agents must use the one nearest to positive infinity.
+            if is_number_mismatching_step(main_thread, input, number_value) {
+                let allowed_step = allowed_value_step(main_thread, input).expect("a step mismatch has an allowed step");
+                let step_base = step_base(main_thread, input);
+                let steps = (number_value - step_base) / allowed_step;
+                let step_mismatch = steps - steps.floor();
+                let is_within_range = |number: f64| number >= minimum && (maximum <= minimum || number <= maximum);
+                if step_mismatch >= 0.5 {
+                    let nearest_number = step_base + (allowed_step * steps.ceil());
+                    if is_within_range(nearest_number) {
+                        return utf16_units(&format_f64(nearest_number));
+                    }
+                }
+                if step_mismatch <= 0.5 {
+                    let nearest_number = step_base + (allowed_step * steps.floor());
+                    if is_within_range(nearest_number) {
+                        return utf16_units(&format_f64(nearest_number));
+                    }
+                }
+            }
+
+            utf16_units(&format_f64(number_value))
+        }
+        _ => value.to_vec(),
+    }
+}
+
+fn utf16_units(string: &str) -> Vec<u16> {
+    string.encode_utf16().collect()
+}
+
+/// Whether `value` is a valid string for the dates and times type attribute state `type_state`: a valid date string,
+/// a valid month string, a valid week string, a valid time string or a valid local date and time string.
+fn is_valid_value_string(type_state: u8, value: &[u16]) -> bool {
+    match type_state {
+        INPUT_TYPE_STATE_DATE => dates::is_valid_date_string(value),
+        INPUT_TYPE_STATE_MONTH => dates::is_valid_month_string(value),
+        INPUT_TYPE_STATE_WEEK => dates::is_valid_week_string(value),
+        INPUT_TYPE_STATE_TIME => dates::is_valid_time_string(value),
+        INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME => dates::is_valid_local_date_and_time_string(value),
+        _ => unreachable!("only the dates and times states have valid value strings"),
+    }
+}
+
+/// An exception that the algorithms of the input element throw.
+pub enum InputException {
+    /// A TypeError with the message.
+    TypeError(&'static str),
+    /// An "InvalidStateError" DOMException with the message.
+    InvalidState(&'static str),
+    /// An "IndexSizeError" DOMException with the message.
+    IndexSize(&'static str),
+}
+
+/// Sets the value of `input` to `value`, as the value IDL attribute's setter does.
+fn set_value(main_thread: &mut MainThread<'_>, input: NodeRef, value: &str) -> Result<(), InputException> {
+    input_state::set_value(main_thread, input, string(value))
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasnumber
+pub(crate) fn value_as_number(input: NodeRef) -> f64 {
+    let type_state = type_state(input);
+    // On getting, if the valueAsNumber attribute does not apply, as defined for the input element's type attribute's
+    // current state, then return a Not-a-Number (NaN) value.
+    if !value_as_number_applies(type_state) {
+        return f64::NAN;
+    }
+
+    // Otherwise, run the algorithm to convert a string to a number defined for that state to the element's value; if
+    // the algorithm returned a number, then return it, otherwise, return a Not-a-Number (NaN) value.
+    convert_string_to_number(type_state, &value(input).to_utf16()).unwrap_or(f64::NAN)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasnumber
+pub(crate) fn set_value_as_number(
+    main_thread: &mut MainThread<'_>,
+    input: NodeRef,
+    value: f64,
+) -> Result<(), InputException> {
+    let type_state = type_state(input);
+
+    // On setting, if the new value is infinite, then throw a TypeError exception.
+    // NB: This throws for NaN as well.
+    if !value.is_finite() {
+        return Err(InputException::TypeError("valueAsNumber: Value is infinite"));
+    }
+
+    // Otherwise, if the valueAsNumber attribute does not apply, as defined for the input element's type attribute's
+    // current state, then throw an "InvalidStateError" DOMException.
+    if !value_as_number_applies(type_state) {
+        return Err(InputException::InvalidState("valueAsNumber: Invalid input type used"));
+    }
+
+    // Otherwise, if the new value is a Not-a-Number (NaN) value, then set the value of the element to the empty string.
+    // Otherwise, run the algorithm to convert a number to a string, as defined for that state, on the new value, and
+    // set the value of the element to the resulting string.
+    set_value(main_thread, input, &convert_number_to_string(type_state, value))
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasdate
+///
+/// The time value of the Date object, or none for null.
+pub(crate) fn value_as_date(input: NodeRef) -> Option<f64> {
+    let type_state = type_state(input);
+    // On getting, if the valueAsDate attribute does not apply, as defined for the input element's type attribute's
+    // current state, then return null.
+    if !value_as_date_applies(type_state) {
+        return None;
+    }
+
+    // Otherwise, run the algorithm to convert a string to a Date object defined for that state to the element's value;
+    // if the algorithm returned a Date object, then return it, otherwise, return null.
+    convert_string_to_date(type_state, &value(input).to_utf16())
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasdate
+///
+/// `value` is the time value of the Date object, or none for null.
+pub(crate) fn set_value_as_date(
+    main_thread: &mut MainThread<'_>,
+    input: NodeRef,
+    value: Option<f64>,
+) -> Result<(), InputException> {
+    let type_state = type_state(input);
+
+    // On setting, if the valueAsDate attribute does not apply, as defined for the input element's type attribute's
+    // current state, then throw an "InvalidStateError" DOMException;
+    if !value_as_date_applies(type_state) {
+        return Err(InputException::InvalidState("valueAsDate: Invalid input type used"));
+    }
+
+    // otherwise if the new value is null or a Date object representing the NaN time value, then set the value of the
+    // element to the empty string;
+    let Some(value) = value.filter(|value| value.is_finite()) else {
+        return set_value(main_thread, input, "");
+    };
+
+    // otherwise, run the algorithm to convert a Date object to a string, as defined for that state, on the new value,
+    // and set the value of the element to the resulting string.
+    set_value(main_thread, input, &convert_date_to_string(type_state, value))
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-stepup
+///
+/// `user_interaction` is whether the user steps the value, which fires a beforeinput event first.
+pub(crate) fn step_up_or_down(
+    main_thread: &mut MainThread<'_>,
+    input: NodeRef,
+    is_down: bool,
+    n: i32,
+    user_interaction: bool,
+) -> Result<bool, InputException> {
+    let type_state = type_state(input);
+
+    // 1. If the stepDown() and stepUp() methods do not apply, as defined for the input element's type attribute's
+    //    current state, then throw an "InvalidStateError" DOMException.
+    if !step_up_or_down_applies(type_state) {
+        return Err(InputException::InvalidState(if is_down {
+            "stepDown(): Invalid input type used"
+        } else {
+            "stepUp(): Invalid input type used"
+        }));
+    }
+
+    // 2. If the element has no allowed value step, then throw an "InvalidStateError" DOMException.
+    let Some(allowed_value_step) = allowed_value_step(main_thread, input) else {
+        return Err(InputException::InvalidState("element has no allowed value step"));
+    };
+
+    // 3. If the element has a minimum and a maximum and the minimum is greater than the maximum, then return.
+    let maybe_minimum = minimum(main_thread, input);
+    let maybe_maximum = maximum(main_thread, input);
+    if let (Some(minimum), Some(maximum)) = (maybe_minimum, maybe_maximum)
+        && minimum > maximum
+    {
+        return Ok(false);
+    }
+
+    let step_base = step_base(main_thread, input);
+
+    // 4. If the element has a minimum and a maximum and there is no value greater than or equal to the element's
+    //    minimum and less than or equal to the element's maximum that, when subtracted from the step base, is an
+    //    integral multiple of the allowed value step, then return.
+    if let (Some(minimum), Some(maximum)) = (maybe_minimum, maybe_maximum)
+        && ((minimum - step_base) / allowed_value_step).ceil() > ((maximum - step_base) / allowed_value_step).floor()
+    {
+        return Ok(false);
+    }
+
+    // 5. If applying the algorithm to convert a string to a number to the string given by the element's value does
+    //    not result in an error, then let value be the result of that algorithm. Otherwise, let value be zero.
+    let maybe_value = convert_string_to_number(type_state, &value(input).to_utf16());
+    let mut value = maybe_value.unwrap_or(0.0);
+
+    // 6. Let valueBeforeStepping be value.
+    let value_before_stepping = value;
+
+    // 7. If value subtracted from the step base is not an integral multiple of the allowed value step, then set value
+    //    to the nearest value that, when subtracted from the step base, is an integral multiple of the allowed value
+    //    step, and that is less than value if the method invoked was the stepDown() method, and more than value
+    //    otherwise.
+    if !is_integral_multiple(step_base - value, allowed_value_step) {
+        let steps = (value - step_base) / allowed_value_step;
+        value = step_base + if is_down { steps.floor() } else { steps.ceil() } * allowed_value_step;
+    }
+    // Otherwise (value subtracted from the step base is an integral multiple of the allowed value step):
+    else {
+        // 1. Let n be the argument.
+        // 2. Let delta be the allowed value step multiplied by n.
+        let mut delta = allowed_value_step * f64::from(n);
+
+        // 3. If the method invoked was the stepDown() method, negate delta.
+        if is_down {
+            delta = -delta;
+        }
+
+        // 4. Let value be the result of adding delta to value.
+        value += delta;
+    }
+
+    // 8. If the element has a minimum, and value is less than that minimum, then set value to the smallest value that,
+    //    when subtracted from the step base, is an integral multiple of the allowed value step, and that is more than
+    //    or equal to that minimum.
+    if let Some(minimum) = maybe_minimum
+        && value < minimum
+    {
+        value = step_base + ((minimum - step_base) / allowed_value_step).ceil() * allowed_value_step;
+    }
+
+    // 9. If the element has a maximum, and value is greater than that maximum, then set value to the largest value
+    //    that, when subtracted from the step base, is an integral multiple of the allowed value step, and that is less
+    //    than or equal to that maximum.
+    if let Some(maximum) = maybe_maximum
+        && value > maximum
+    {
+        value = step_base + ((maximum - step_base) / allowed_value_step).floor() * allowed_value_step;
+    }
+
+    // 10. If either the method invoked was the stepDown() method and value is greater than valueBeforeStepping, or the
+    //     method invoked was the stepUp() method and value is less than valueBeforeStepping, then return.
+    // INTEROP: Browsers only do this when the element's value could be converted to a number, so stepping an element
+    //          without a value always gives it one.
+    if maybe_value.is_some()
+        && ((is_down && value > value_before_stepping) || (!is_down && value < value_before_stepping))
+    {
+        return Ok(false);
+    }
+
+    // 11. Let value as string be the result of running the algorithm to convert a number to a string, as defined for
+    //     the input element's type attribute's current state, on value.
+    let value_as_string = convert_number_to_string(type_state, value);
+
+    // INTEROP: When the user steps the value, other engines first fire a cancelable beforeinput event with the new
+    //          value, and leave the value alone if that event is canceled or makes the element's node document no
+    //          longer fully active.
+    //          We also leave it alone if the event changes the element's type or makes it immutable.
+    if user_interaction && !hooks::before_stepping_by_user_interaction(main_thread, input, string(&value_as_string)) {
+        return Ok(false);
+    }
+
+    // 12. Set the value of the element to value as string.
+    let value_before_setting = self::value(input);
+    set_value(main_thread, input, &value_as_string)?;
+    Ok(self::value(input) != value_before_setting)
+}
+
+/// The number that `number` is, or none, for C++.
+#[repr(C)]
+pub struct InputNumber {
+    pub has_value: bool,
+    pub value: f64,
+}
+
+impl From<Option<f64>> for InputNumber {
+    fn from(number: Option<f64>) -> Self {
+        Self {
+            has_value: number.is_some(),
+            value: number.unwrap_or(0.0),
+        }
+    }
+}
+
+/// The number of characters an input element in the Number state is wide: its size attribute, if that is a valid
+/// positive number, or else as many as its min, max and step take when written out as they are, or none.
+fn number_input_size_in_characters(main_thread: &MainThread<'_>, input: NodeRef) -> Option<u32> {
+    if type_state(input) != INPUT_TYPE_STATE_NUMBER {
+        return None;
+    }
+    if let Some(explicit_size) = attribute_units(main_thread, input, "size") {
+        let parsed_size = parse_non_negative_integer(&explicit_size);
+        if let Some(parsed_size) = parsed_size
+            && parsed_size > 0
+            && parsed_size <= 2147483647
+        {
+            return Some(parsed_size);
+        }
+    }
+
+    let minimum = attribute_units(main_thread, input, "min");
+    let maximum = attribute_units(main_thread, input, "max");
+    let step = attribute_units(main_thread, input, "step");
+    let (Some(minimum), Some(maximum)) = (minimum, maximum) else {
+        return None;
+    };
+    let is_any = |text: &[u16]| {
+        text.len() == 3
+            && text
+                .iter()
+                .zip(b"any")
+                .all(|(&unit, &letter)| unit < 0x80 && (unit as u8).to_ascii_lowercase() == letter)
+    };
+    if step.as_deref().is_some_and(is_any) {
+        return None;
+    }
+
+    // An invalid step, e.g. "garbage", falls back to the default step rather than reading as an exponent form.
+    let uses_exponent = |text: &[u16]| {
+        is_valid_floating_point_number(text)
+            && text
+                .iter()
+                .any(|&unit| unit == u16::from(b'e') || unit == u16::from(b'E'))
+    };
+    if uses_exponent(&minimum) || uses_exponent(&maximum) || step.as_deref().is_some_and(uses_exponent) {
+        return None;
+    }
+
+    let mut integer_columns: u32 = 1;
+    let mut fractional_columns: u32 = 0;
+    let mut include_number = |mut text: &[u16]| {
+        if !is_valid_floating_point_number(text) {
+            return false;
+        }
+        let Some(value) = parse_floating_point_number(text).filter(|value| value.is_finite()) else {
+            return false;
+        };
+        // Zero takes one column, however it's written, e.g. -0 or 0.000.
+        if value == 0.0 {
+            return true;
+        }
+
+        let negative = text.first() == Some(&u16::from(b'-'));
+        if negative {
+            text = &text[1..];
+        }
+        let point = text
+            .iter()
+            .position(|&unit| unit == u16::from(b'.'))
+            .unwrap_or(text.len());
+        let leading_zeros = text[..point]
+            .iter()
+            .take_while(|&&unit| unit == u16::from(b'0'))
+            .count();
+        let integer = &text[leading_zeros..point];
+        let fraction = if point < text.len() { &text[point + 1..] } else { &[] };
+
+        let integer_digits = integer.len().max(1);
+        integer_columns = integer_columns.max(integer_digits as u32 + u32::from(negative));
+        fractional_columns = fractional_columns.max(fraction.len() as u32);
+        true
+    };
+
+    if !include_number(&minimum) || !include_number(&maximum) {
+        return None;
+    }
+    if step.as_deref().is_none_or(|step| !include_number(step)) {
+        include_number(&[u16::from(b'1')]);
+    }
+    Some(integer_columns + fractional_columns + u32::from(fractional_columns > 0))
+}
+
+/// The number of characters `input`, an input element, is wide, as number_input_size_in_characters() works it out,
+/// or 0 if it has none, for C++.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_input_number_size_in_characters(input: &NodeCell) -> u32 {
+    // SAFETY: Guaranteed by the caller.
+    let (main_thread, input) = unsafe { main_thread_and_node(input) };
+    number_input_size_in_characters(&main_thread, input).unwrap_or(0)
+}
+
+/// The minimum of `input`, an input element, for C++.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_input_minimum(input: &NodeCell) -> InputNumber {
+    // SAFETY: Guaranteed by the caller.
+    let (main_thread, input) = unsafe { main_thread_and_node(input) };
+    minimum(&main_thread, input).into()
+}
+
+/// Where `input`, an input element, is with regard to its range limitations.
+#[repr(u8)]
+pub enum InputRangeState {
+    /// The element has no range limitations.
+    NoRangeLimitations,
+    /// The element has range limitations, and is suffering from neither an underflow nor an overflow.
+    InRange,
+    /// The element has range limitations, and is suffering from an underflow or an overflow.
+    OutOfRange,
+}
+
+/// Where `input`, an input element, is with regard to its range limitations, for C++.
+/// https://html.spec.whatwg.org/multipage/input.html#have-range-limitations
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_input_range_state(input: &NodeCell) -> InputRangeState {
+    use crate::html::constraint_validation::{VALIDITY_RANGE_OVERFLOW, VALIDITY_RANGE_UNDERFLOW};
+
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
+    // If an element has a minimum or a maximum, it has range limitations.
+    if !value_as_number_applies(type_state(input))
+        || (minimum(&main_thread, input).is_none() && maximum(&main_thread, input).is_none())
+    {
+        return InputRangeState::NoRangeLimitations;
+    }
+    if range_and_step_validity_flags(
+        &mut main_thread,
+        input,
+        VALIDITY_RANGE_UNDERFLOW | VALIDITY_RANGE_OVERFLOW,
+    ) != 0
+    {
+        InputRangeState::OutOfRange
+    } else {
+        InputRangeState::InRange
+    }
+}
+
+/// The maximum of `input`, an input element, for C++.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_input_maximum(input: &NodeCell) -> InputNumber {
+    // SAFETY: Guaranteed by the caller.
+    let (main_thread, input) = unsafe { main_thread_and_node(input) };
+    maximum(&main_thread, input).into()
+}
+
+/// The allowed value step of `input`, an input element, for C++.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_input_allowed_value_step(input: &NodeCell) -> InputNumber {
+    // SAFETY: Guaranteed by the caller.
+    let (main_thread, input) = unsafe { main_thread_and_node(input) };
+    allowed_value_step(&main_thread, input).into()
+}
+
+/// The result of the algorithm to convert a string to a number of `input`, an input element, on the string whose raw
+/// reference `string` passes in, for C++.
+///
+/// # Safety
+///
+/// The element must be live, `string` must be a raw reference to a string, and the call must be made on the main
+/// thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_input_convert_string_to_number(input: &NodeCell, string: usize) -> InputNumber {
+    // SAFETY: Guaranteed by the caller.
+    let (_, input) = unsafe { main_thread_and_node(input) };
+    // SAFETY: The caller passes one reference to the string.
+    let string = unsafe { ak::Utf16String::from_raw_owned(string) };
+    convert_string_to_number(type_state(input), &string.to_utf16()).into()
+}
+
+/// Whether the valueAsNumber attribute applies to `input`, an input element, for C++.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_input_value_as_number_applies(input: &NodeCell) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let (_, input) = unsafe { main_thread_and_node(input) };
+    value_as_number_applies(type_state(input))
+}
+
+/// The valueAsNumber of `input`, an input element, which is NaN where it does not apply, for C++.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_input_value_as_number(input: &NodeCell) -> f64 {
+    // SAFETY: Guaranteed by the caller.
+    let (_, input) = unsafe { main_thread_and_node(input) };
+    value_as_number(input)
+}

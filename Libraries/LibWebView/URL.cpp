@@ -10,6 +10,7 @@
 #include <AK/Debug.h>
 #include <AK/IPv4Address.h>
 #include <AK/IPv6Address.h>
+#include <AK/LexicalPath.h>
 #include <AK/String.h>
 #include <AK/StringBuilder.h>
 #include <LibCore/MimeData.h>
@@ -63,10 +64,17 @@ static bool has_valid_explicit_port(StringView input)
 //         localhost names (which the Secure Contexts spec treats as "potentially trustworthy", even over plain http),
 //         as well as the unspecified addresses 0.0.0.0 and [::] (which reach loopback in practice), and private-use and
 //         link-local addresses. Gecko and Blink likewise exempt all of those hosts from their HTTPS-upgrade machinery.
+//         Names without a known public suffix (a single label such as "devbox", or a name under .local, .internal,
+//         or .lan) are exempt too, as only a local network or the machine itself can resolve them.
 static bool should_guess_http_scheme_for_host(URL::Host const& host)
 {
     if (host.is_loopback_or_localhost())
         return true;
+
+    if (host.is_domain()) {
+        auto const& domain = host.get<String>();
+        return !URL::PublicSuffixData::find_matching_public_suffix(domain, URL::PublicSuffixData::IncludeStarRule::No).has_value();
+    }
 
     // NOTE: For hosts produced by the URL parser, to_u32() is the URL spec's IPv4 number — with the first octet in the
     //       most-significant byte.
@@ -102,15 +110,25 @@ static bool is_abbreviated_ipv4_hostname(StringView text)
     return parts.size() != 4 || any_of(parts, [](auto part) { return part.is_empty(); });
 }
 
+static Optional<URL::URL> file_url_for_existing_path(StringView path)
+{
+    if (!FileSystem::exists(path))
+        return {};
+    auto real_path = FileSystem::real_path(path);
+    if (real_path.is_error())
+        return {};
+    return URL::create_with_file_scheme(real_path.value());
+}
+
 ClassifiedUserInput classify_user_input(StringView location, AppendTLD append_tld)
 {
     location = location.trim_whitespace();
 
-    if (FileSystem::exists(location)) {
-        auto path = FileSystem::real_path(location);
-        if (!path.is_error())
-            return { UserInputClassification::InternalURL, URL::create_with_file_scheme(path.value()) };
-        return {};
+    // NB: Typed text names a file only by an absolute path, as the user cannot see the working directory that a
+    //     relative path is resolved against: "home" would go to /home when the browser runs from the root directory.
+    if (LexicalPath::is_absolute_path(location)) {
+        if (auto url = file_url_for_existing_path(location); url.has_value())
+            return { UserInputClassification::InternalURL, url.release_value() };
     }
 
     return classify_user_input_ignoring_local_files(location, append_tld);
@@ -288,7 +306,11 @@ Vector<URL::URL> sanitize_urls(ReadonlySpan<ByteString> raw_urls)
     sanitized_urls.ensure_capacity(raw_urls.size());
 
     for (auto const& raw_url : raw_urls) {
-        if (auto url = sanitize_url(raw_url); url.has_value())
+        // NB: A command-line argument may name a file relative to the working directory.
+        auto url = file_url_for_existing_path(raw_url);
+        if (!url.has_value())
+            url = sanitize_url(raw_url);
+        if (url.has_value())
             sanitized_urls.unchecked_append(url.release_value());
     }
 
@@ -489,6 +511,40 @@ Optional<String> normalize_url_for_history(URL::URL const& url)
     }
 
     return normalized_url;
+}
+
+URL::URL favicon_page_url(URL::URL url)
+{
+    if (url.includes_credentials()) {
+        url.set_username(""sv);
+        url.set_password(""sv);
+    }
+    return url;
+}
+
+Optional<String> favicon_site_key(URL::URL const& url)
+{
+    if (!url.scheme().is_one_of("http"sv, "https"sv))
+        return {};
+
+    auto host = url.serialized_host();
+    if (host.starts_with("www."sv))
+        host = host.substring_view(4);
+    if (host.is_empty())
+        return {};
+
+    if (auto port = url.port(); port.has_value())
+        return MUST(String::formatted("{}:{}", host, *port));
+    return MUST(String::from_utf8(host));
+}
+
+bool is_root_favicon(URL::URL const& page_url, URL::URL const& icon_url)
+{
+    if (icon_url.serialize_path() != "/favicon.ico"sv || icon_url.query().has_value() || icon_url.fragment().has_value())
+        return false;
+
+    auto icon_site = favicon_site_key(icon_url);
+    return icon_site.has_value() && icon_site == favicon_site_key(page_url);
 }
 
 }

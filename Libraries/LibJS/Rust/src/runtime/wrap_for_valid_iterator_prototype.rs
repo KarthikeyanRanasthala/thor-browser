@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -37,7 +37,7 @@ const DISPLAY_NAME: &str = "Iterator";
 impl WrapForValidIteratorPrototype {
     // 27.1.3.2.1.1 The %WrapForValidIteratorPrototype% Object, https://tc39.es/ecma262/#sec-%wrapforvaliditeratorprototype%-object
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<WrapForValidIteratorPrototype> {
-        realm.create_object(vm, |_| WrapForValidIteratorPrototype {
+        realm.create_prototype_object(vm, |_| WrapForValidIteratorPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,

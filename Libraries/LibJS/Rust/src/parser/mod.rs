@@ -49,6 +49,7 @@ use columns::FunctionIndexBuilder;
 use columns::function_flag;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::AtomicU8;
+use core::sync::atomic::AtomicU64;
 use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::Ordering;
 pub(crate) use enclosing::EnclosingCode;
@@ -82,11 +83,12 @@ static SOURCES_WITH_REPARSE_CONTEXT: Mutex<Vec<Weak<ScriptData>>> = Mutex::new(V
 
 /// How many collections the reparse context of a source stays around for without a function of the source being parsed
 /// again.
-const REPARSE_CONTEXT_IDLE_COLLECTIONS: u8 = 2;
+const REPARSE_CONTEXT_IDLE_COLLECTIONS: u8 = 1;
 
-/// Lets go of the reparse contexts that no function was parsed with for a few collections. A context holds every name
-/// of its source a second time, in tables sized for lookups, and most sources stop compiling functions once their page
-/// has loaded. The next function of such a source to be parsed again builds the context again.
+/// Lets go of the reparse contexts at the first collection after they were used, unless a compile job holds one. A
+/// context holds every name of its source a second time, in tables sized for lookups, and most sources stop
+/// compiling functions once their page has loaded. The next function of such a source to be parsed again builds the
+/// context again.
 pub(crate) fn release_idle_reparse_contexts() {
     let mut released = Vec::new();
     let mut sources = SOURCES_WITH_REPARSE_CONTEXT
@@ -139,6 +141,9 @@ pub struct ScriptData {
     retains_compiled_functions: AtomicBool,
     /// The bytes of the code kept so far, for [`ScriptData::memory_size()`].
     retained_code_size: AtomicUsize,
+    /// What the JIT hints of the functions of this source are found by (see `jit_hints::script_key()`), or 0 if the
+    /// embedder gave the source no partition and content to key them by, and its functions have no hints.
+    jit_hint_key: AtomicU64,
 }
 
 /// Checks a regular expression literal with the regex engine of the runtime, for the parser (see `ValidateRegex`).
@@ -178,6 +183,16 @@ impl ScriptData {
     pub(crate) fn set_retains_compiled_functions(&self, retains_compiled_functions: bool) {
         self.retains_compiled_functions
             .store(retains_compiled_functions, Ordering::Relaxed);
+    }
+
+    /// What the JIT hints of the functions of this source are found by (see `jit_hints::function_key()`), or 0 if they
+    /// have none.
+    pub fn jit_hint_key(&self) -> u64 {
+        self.jit_hint_key.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_jit_hint_key(&self, key: u64) {
+        self.jit_hint_key.store(key, Ordering::Relaxed);
     }
 
     /// The bytes of this source and of the tables that compile jobs read, and of the code kept for its functions so far.
@@ -653,6 +668,7 @@ fn parse_code_units<'z, U: Unit + Default, R>(
         reparse_context_idle_collections: AtomicU8::new(0),
         retains_compiled_functions: AtomicBool::new(false),
         retained_code_size: AtomicUsize::new(0),
+        jit_hint_key: AtomicU64::new(0),
     });
     let view = TreeView {
         ast: parser.ast.into_columns(),

@@ -53,6 +53,9 @@ public:
     static RefPtr<SkiaBackendContext> create_metal_context(NonnullRefPtr<MetalContext>);
 #endif
 
+    // Lets Skia pick the raster pipelines for the CPU's instruction set, such as AVX2 or AVX-512 over the SSE2 baseline.
+    static void initialize_cpu_raster_for_this_cpu();
+
     // The preferred GPU is used when there is one, so that the backing stores can be shared with the presentation.
     static void initialize_gpu_backend(Optional<GpuDeviceIdentity> const& preferred_device = {});
     static RefPtr<SkiaBackendContext> create_independent_gpu_backend(Optional<GpuDeviceIdentity> const& preferred_device = {});
@@ -66,6 +69,8 @@ public:
     // Flushes the work drawn into every surface.
     void flush_and_submit_async(Function<void()>&&);
     void check_async_work_completion();
+    // Purges the resources nothing uses once no work was flushed for a while, as after a flush.
+    void purge_unused_resources_once_idle();
     size_t resource_cache_bytes() const;
     // Whether a texture of this size fits within the largest the GPU allows. On macOS, asking Metal for a larger
     // texture over an IOSurface aborts the process, rather than failing.

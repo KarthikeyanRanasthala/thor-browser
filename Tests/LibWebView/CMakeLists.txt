@@ -1,3 +1,5 @@
+ladybird_python_test(test-private-window-options.py ARGS $<TARGET_FILE:ladybird>)
+
 if (BUILD_TESTING AND NOT WIN32)
     if (APPLE OR LINUX)
         ladybird_python_test(test-devtools-catch-up-layout.py ARGS $<TARGET_FILE:ladybird>)
@@ -8,18 +10,24 @@ if (BUILD_TESTING AND NOT WIN32)
         ladybird_python_test(test-console-output-escapes-control-characters.py ARGS $<TARGET_FILE:ladybird>)
         ladybird_python_test(test-message-port-collection.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-shared-stylesheet-memory.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 180)
+        ladybird_python_test(test-stderr-gone.py ARGS $<TARGET_FILE:ladybird>)
         ladybird_python_test(test-user-agent-preset-reaches-child-frames.py ARGS $<TARGET_FILE:ladybird>)
         ladybird_python_test(test-webdriver-browser-crash-recovery.py ARGS $<TARGET_FILE:WebDriver>)
+        ladybird_python_test(test-webdriver-canvas-before-compositor.py ARGS $<TARGET_FILE:WebDriver>)
+        ladybird_python_test(test-webdriver-compositor-dies-as-a-process-connects.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-webdriver-compositor-reconnect.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-webdriver-crash-report.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-webdriver-worker-terminated-while-starting.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-window-size-reaches-every-page.py ARGS $<TARGET_FILE:ladybird>)
         ladybird_python_test(test-worker-error-console.py ARGS $<TARGET_FILE:ladybird>)
 
-        foreach(helper IN ITEMS Compositor ImageDecoder RequestServer)
+        foreach(helper IN ITEMS Compositor:ladybird-gpu ImageDecoder:ladybird-image RequestServer:ladybird-net)
+            string(REPLACE ":" ";" helper "${helper}")
+            list(GET helper 0 test_name)
+            list(GET helper 1 process_name)
             ladybird_python_test(test-webdriver-crash-report.py
-                NAME Test${helper}CrashReport
-                ARGS $<TARGET_FILE:WebDriver> --process ${helper}
+                NAME Test${test_name}CrashReport
+                ARGS $<TARGET_FILE:WebDriver> --process ${process_name}
             )
         endforeach()
     endif()
@@ -31,6 +39,7 @@ if (BUILD_TESTING AND NOT WIN32)
     endif()
 
     ladybird_python_test(test-webdriver-bidi.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-click-count-across-commands.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-command-privileges.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-content-blockers.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 180)
     ladybird_python_test(test-webdriver-default-browser.py ARGS $<TARGET_FILE:WebDriver>)
@@ -39,15 +48,18 @@ if (BUILD_TESTING AND NOT WIN32)
     ladybird_python_test(test-webdriver-element-send-keys-files.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-error-keep-alive.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-force-dark.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-network-error-pages.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-permissions-settings.py ARGS $<TARGET_FILE:WebDriver>)
     if (PDFJS_FOUND)
         ladybird_python_test(test-webdriver-pdf-viewer-ignores-the-csp-of-its-pdf.py ARGS $<TARGET_FILE:WebDriver>)
+        ladybird_python_test(test-webdriver-pdf-viewer-has-no-storage.py ARGS $<TARGET_FILE:WebDriver>)
     endif()
     ladybird_python_test(test-webdriver-rejects-web-page-requests.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-screenshot-with-cross-site-iframe.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-search-engine-settings.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-set-permission.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-settings-changes.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-settings-save-failure.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-site-zoom.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-web-ui-pages-share-a-process.py ARGS $<TARGET_FILE:WebDriver>)
 
@@ -55,6 +67,10 @@ if (BUILD_TESTING AND NOT WIN32)
         ARGS $<TARGET_FILE:WebDriver>
         ENVIRONMENT "XDG_DATA_HOME=${CMAKE_CURRENT_BINARY_DIR}/session-history-data"
     )
+endif()
+
+if (BUILD_TESTING AND WIN32)
+    ladybird_python_test(test-webdriver-crash-report.py ARGS $<TARGET_FILE:WebDriver>)
 endif()
 
 if (BUILD_BROWSER_TESTS_ONLY)
@@ -83,6 +99,8 @@ set(TEST_SOURCES
     TestHelperProcessPaths.cpp
     TestHistoryStore.cpp
     TestHSTSStore.cpp
+    TestIndexedDBStore.cpp
+    TestInternalPageInfo.cpp
     TestLingeringIndicator.cpp
     TestMediaSessionCoordinator.cpp
     TestNavigationLoader.cpp
@@ -94,17 +112,22 @@ set(TEST_SOURCES
     TestPictureInPictureWindow.cpp
     TestPlatformFeatures.cpp
     TestProfile.cpp
+    TestRecentLossCounter.cpp
+    TestScrollbarSettings.cpp
+    TestServiceWorkerCacheStorage.cpp
+    TestServiceWorkerStore.cpp
     TestSessionHistory.cpp
     TestSessionHistoryTraversalQueue.cpp
     TestSiteCompatibilityDataLoading.cpp
+    TestSleepInhibitionReason.cpp
     TestStartupSettings.cpp
     TestStorageAreaRegistry.cpp
     TestStorageJar.cpp
+    TestSystemDescription.cpp
     TestTabIndicators.cpp
     TestTabPerformanceStats.cpp
     TestWebDriverBiDiNetwork.cpp
     TestWebViewURL.cpp
-    TestWebWorkerClient.cpp
 )
 
 if (LADYBIRD_ENABLE_UPDATE_CHECK)
@@ -117,7 +140,6 @@ if (APPLE OR LINUX)
         TestCrashReportReview.cpp
         TestCrashReportStore.cpp
         TestFontService.cpp
-        TestLocalFileRoot.cpp
         TestOpenLocalFileForRenderer.cpp
         TestRendererFontService.cpp
     )
@@ -128,7 +150,13 @@ if (APPLE)
 endif()
 
 if (LINUX)
-    list(APPEND TEST_SOURCES TestAudioDaemonSocket.cpp)
+    list(APPEND TEST_SOURCES TestAudioDaemonSocket.cpp TestCameraDaemonSocket.cpp TestDesktopPortals.cpp)
+endif()
+
+if (WIN32)
+    list(APPEND TEST_SOURCES TestCrashReportStore.cpp TestCrashReportWindows.cpp)
+
+    add_dependencies(TestLibWebView TestLibCoreCrashHandlerChild)
 endif()
 
 if ((APPLE AND NOT IOS) OR LINUX)
@@ -155,12 +183,18 @@ if (NOT WIN32)
         TestAutocomplete.cpp
         TestBeforeUnload.cpp
         TestBrowserHistoryTraversal.cpp
+        TestChildFrameReports.cpp
+        TestCompositorRelaunchFailure.cpp
         TestCompositorStartup.cpp
         TestCrashOverlay.cpp
         TestCrashReportSubmission.cpp
         TestFavicon.cpp
         TestFileDownloader.cpp
+        TestFindInPageResults.cpp
         TestFocusWithoutSystemFocus.cpp
+        TestFormValidationMessage.cpp
+        TestFreshTabNavigatesRemoteFrame.cpp
+        TestFullPageScreenshot.cpp
         TestGamepadExposure.cpp
         TestImageDecoderIsolation.cpp
         TestInputMethodState.cpp
@@ -168,6 +202,9 @@ if (NOT WIN32)
         TestLinkHoverStatus.cpp
         TestLocalFileNavigation.cpp
         TestNavigationDownloads.cpp
+        TestNavigationFetch.cpp
+        TestNavigationRequestServerClients.cpp
+        TestNavigationStop.cpp
         TestPictureInPictureUserActivation.cpp
         TestPictureInPictureWindowControls.cpp
         TestPictureInPictureWindowLifetime.cpp
@@ -179,13 +216,17 @@ if (NOT WIN32)
         TestRendererViolationReports.cpp
         TestRequestServerClientSessions.cpp
         TestRequestServerDiskCaches.cpp
+        TestRequestServerRelaunchFailure.cpp
+        TestServiceWorkerRegistry.cpp
         TestShadowTreeTooltipsAndLinks.cpp
         TestSharedWorkerHost.cpp
         TestSpareWebContentProcess.cpp
+        TestTabOpenFailure.cpp
         TestTitleElementChanges.cpp
         TestUserActivation.cpp
         TestViewSource.cpp
         TestWebCompatReport.cpp
+        TestWebContentRelaunchFailure.cpp
     )
     list(APPEND TEST_SOURCES ${HEADLESS_TEST_SOURCES})
 endif()
@@ -198,6 +239,9 @@ if (APPLE)
 endif()
 
 if (LINUX)
+    pkg_check_modules(DBUS REQUIRED IMPORTED_TARGET dbus-1)
+    target_link_libraries(TestLibWebView PRIVATE PkgConfig::DBUS)
+
     include(audio)
     if (LADYBIRD_AUDIO_BACKEND STREQUAL "PULSE")
         set_property(SOURCE TestAudioDaemonSocket.cpp APPEND PROPERTY COMPILE_DEFINITIONS HAVE_PULSEAUDIO=1)
@@ -213,6 +257,16 @@ if (LINUX AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
     add_dependencies(TestLibWebView CrashReportLateLibrary)
     set_property(SOURCE TestCrashReport.cpp APPEND PROPERTY COMPILE_DEFINITIONS TEST_CRASH_REPORT_LATE_LIBRARY="$<TARGET_FILE:CrashReportLateLibrary>")
     target_link_libraries(TestLibWebView PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
+if (TARGET wasm_callback_test)
+    ladybird_test(TestCrashReportGeneratedCode.cpp LibWebView LIBS LibGC LibJS LibWebView wasm_callback_test)
+    # The reports name this executable's frames from its dynamic symbol table.
+    set_target_properties(TestCrashReportGeneratedCode PROPERTIES ENABLE_EXPORTS ON)
+    set_tests_properties(TestCrashReportGeneratedCode PROPERTIES TIMEOUT 120)
+    if (cpptrace_FOUND AND LADYBIRD_ENABLE_CPPTRACE)
+        target_compile_definitions(TestCrashReportGeneratedCode PRIVATE TEST_HAS_CPPTRACE=1)
+    endif()
 endif()
 
 if (APPLE OR LINUX)
@@ -249,7 +303,7 @@ endif()
 
 if (NOT WIN32)
     target_sources(TestLibWebView PRIVATE HeadlessTest.cpp)
-    target_link_libraries(TestLibWebView PRIVATE LibCrypto LibDiff LibImageDecoders LibImageDecoderClient LibJS)
+    target_link_libraries(TestLibWebView PRIVATE LibCrypto LibDiff LibImageDecoders LibImageDecoderClient LibJS ZLIB::ZLIB)
     add_dependencies(TestLibWebView ladybird_build_resource_files ${ladybird_helper_processes})
     set_tests_properties(TestLibWebView PROPERTIES TIMEOUT 1800 ENVIRONMENT LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR})
     if (APPLE)

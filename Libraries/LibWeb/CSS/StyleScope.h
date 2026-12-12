@@ -6,18 +6,18 @@
 
 #pragma once
 
-#include <AK/FlyString.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
+#include <AK/Noncopyable.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
 #include <AK/RefPtr.h>
 #include <AK/Utf16FlyString.h>
+#include <AK/Utf16String.h>
 #include <AK/Vector.h>
+#include <LibGC/Cell.h>
 #include <LibGC/Ptr.h>
-#include <LibWeb/Animations/KeyframeSetHandle.h>
 #include <LibWeb/CSS/CascadeOrigin.h>
-#include <LibWeb/CSS/ContainerQuery.h>
 #include <LibWeb/CSS/RustDeclarationBlock.h>
 #include <LibWeb/CSS/RustRule.h>
 #include <LibWeb/CSS/Selector.h>
@@ -27,6 +27,19 @@
 namespace Web::CSS::Parser::ValueParserFFI {
 
 struct RegisteredCounterStyles;
+
+}
+
+namespace Web::CSS::StyleEngineFFI {
+
+struct PublishedPositionTryRules;
+struct StyleRuleCache;
+
+}
+
+namespace Web::CSS::StyleValueFFI {
+
+union StyleValueData;
 
 }
 
@@ -49,32 +62,29 @@ struct StyleEngineRuleTarget {
 // The precedence of a cascade origin among rules that are not cascaded: user agent, then user, then author.
 u8 cascade_origin_precedence(CascadeOrigin);
 
-struct CachedFunctionRule {
-    RustCompiledFunction rule;
-    Utf16FlyString qualified_layer_name;
-    CascadeOrigin cascade_origin { CascadeOrigin::Author };
-};
+// What one style scope holds that is about the program rather than about any element, which Rust collects and keeps.
+class StyleRuleCache {
+    AK_MAKE_NONCOPYABLE(StyleRuleCache);
+    AK_MAKE_NONMOVABLE(StyleRuleCache);
 
-// What one style scope holds that is about the program rather than about any element: the keyframes
-// each `@keyframes` name resolves to, the visible `@function` rules, and whether a size container query
-// is in play. Which rules match and how cascade layers are ordered are StyleEngine's answers and are
-// not filed here. A scope's cache is what each of its sheets defines, taken in sheet order.
-struct StyleRuleCache {
+public:
     AK_ALLOC_WITH_KMALLOC;
 
-    // Take in what the effective rules of a later sheet define: its keyframes replace those of the same name.
+    StyleRuleCache();
+    ~StyleRuleCache();
+
+    // Take in what the effective rules of a later sheet define.
     void add_rules_from_sheet(StyleSheetState&, CascadeOrigin);
     // Take in what another cache collected, as if from a later sheet.
     void add_rules_from_cache(StyleRuleCache const&);
 
-    HashMap<Utf16FlyString, Animations::KeyframeSetHandle> rules_by_animation_keyframes;
-    // https://drafts.csswg.org/css-anchor-position-1/#fallback-rule
-    // If multiple @position-try rules are declared with the same name, they cascade (overriding each other) the same
-    // as @keyframes rules do.
-    // NB: These are the declarations of the @position-try rule each name resolves to.
-    HashMap<Utf16FlyString, RustDeclarationBlockSnapshot> rules_by_position_try;
-    Vector<CachedFunctionRule> function_rules;
-    bool has_size_container_queries { false };
+    bool has_functions() const;
+    bool has_starting_style_rules() const;
+
+    StyleEngineFFI::StyleRuleCache const* handle() const { return m_cache; }
+
+private:
+    StyleEngineFFI::StyleRuleCache* m_cache;
 };
 
 class StyleScope {
@@ -116,6 +126,28 @@ public:
     void publish_position_try_rules();
     void invalidate_user_style_sheet();
 
+    // Style sheets that are added to a document from outside of it, such as by a WebExtension. They take part in the
+    // cascade with their origin, but are not in any StyleSheetList and no script of the document can reach them. Those
+    // of the user origin follow the user style sheet, and apply in shadow trees as it does. Those of the author origin
+    // follow every author style sheet of the document, the adopted ones included, and apply to the document tree only.
+    // Only a document's scope holds them.
+    struct InjectedStyleSheet {
+        u64 handle { 0 };
+        CascadeOrigin origin { CascadeOrigin::Author };
+        Utf16String text;
+        NonnullRefPtr<StyleSheetState> sheet;
+    };
+    // Parses and adds a sheet, and returns the handle that removes it, which no other sheet of the process has.
+    u64 add_injected_style_sheet(Utf16String text, CascadeOrigin);
+    // Removes the sheet with the handle, and returns whether there was one.
+    bool remove_injected_style_sheet(u64 handle);
+    // Removes every sheet added with the text and origin, and returns whether there was one.
+    bool remove_injected_style_sheets(Utf16View text, CascadeOrigin);
+    void for_each_injected_style_sheet(CascadeOrigin, Function<void(StyleSheetState&)> const&) const;
+    [[nodiscard]] StyleSheetState* first_injected_author_style_sheet() const;
+    // Changes whenever the injected sheets of the user origin do.
+    [[nodiscard]] u64 injected_user_style_sheets_version() const { return m_injected_user_style_sheets_version; }
+
     // The rows a shadow root's scope published to the style engine, taken from the scope as the root leaves its
     // document, to be given up before the next style update.
     struct DepartedAnimationKeyframes {
@@ -150,7 +182,7 @@ public:
     u64 counter_style_environment_identity(Layout::BegunRead const& read) const;
     void publish_counter_style_lookup_chain(Layout::BegunRead const& read) const;
     // Whether the marker text of a list item with this `list-style-type` value differs between counter values.
-    bool list_style_type_depends_on_counter_value(void const* list_style_type) const;
+    bool list_style_type_depends_on_counter_value(StyleValueFFI::StyleValueData const* list_style_type) const;
 
     // https://drafts.csswg.org/css-shadow-1/#tree-scoped-name-global
     // The scope a global tree-scoped name this scope does not define is looked up in next, if any.
@@ -161,15 +193,16 @@ public:
     // Whether the style engine holds a `@keyframes` row this scope published.
     bool m_has_published_animation_keyframes { false };
 
-    // The names and declarations of the @position-try rules this scope last published.
-    Vector<Utf16FlyString> m_published_position_try_names;
-    Vector<void const*> m_published_position_try_declarations;
+    // The @position-try rules the style engine holds of this scope; null when it holds none.
+    StyleEngineFFI::PublishedPositionTryRules* m_published_position_try_rules { nullptr };
 
     RefPtr<StyleSheetState> m_user_style_sheet;
+    bool m_user_style_sheet_needs_update { true };
 
     bool m_needs_counter_style_cache_update : 1 { true };
     bool m_is_doing_counter_style_cache_update : 1 { false };
     bool m_sheets_define_counter_styles : 1 { false };
+    bool m_has_built_counter_style_cache : 1 { false };
     bool m_has_published_named_layer_order : 1 { false };
     // Whether the style engine holds this scope's layer order and keyframes as the rule cache resolved them.
     bool m_has_published_rule_cache : 1 { false };
@@ -185,6 +218,7 @@ public:
 
 private:
     void build_rule_cache();
+    [[nodiscard]] bool has_active_author_sheets() const;
     void add_rules_to_rule_cache(CascadeOrigin);
 
     Optional<StyleRuleCache> m_rule_cache;
@@ -193,12 +227,16 @@ private:
     [[nodiscard]] CounterStyleLookupChain counter_style_lookup_chain(Layout::BegunRead const& read) const;
     void publish_counter_styles_if_changed() const;
 
+    void injected_user_style_sheets_did_change();
+
     void add_sheet(StyleSheetState&, StyleEngineUpdate);
     void remove_sheet(StyleSheetState&, StyleEngineUpdate);
     void insert_sheet_in_tree_order(StyleSheetState&);
     StyleSheetState* following_sheet(StyleSheetState&);
 
     Vector<NonnullRefPtr<StyleSheetState>> m_style_sheets;
+    Vector<InjectedStyleSheet> m_injected_style_sheets;
+    u64 m_injected_user_style_sheets_version { 0 };
     // https://www.w3.org/TR/cssom/#preferred-css-style-sheet-set-name
     Utf16String m_preferred_css_style_sheet_set_name;
     // https://www.w3.org/TR/cssom/#last-css-style-sheet-set-name

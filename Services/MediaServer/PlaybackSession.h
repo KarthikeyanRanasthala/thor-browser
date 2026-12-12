@@ -14,6 +14,7 @@
 #include <AK/Time.h>
 #include <AK/Vector.h>
 #include <LibAudio/OutputSession.h>
+#include <LibMedia/LiveDemuxer.h>
 #include <LibMedia/MediaSourceExtensions/SourceBufferProcessor.h>
 #include <LibMedia/PlaybackManager.h>
 #include <LibMedia/Track.h>
@@ -31,7 +32,7 @@ class PlaybackSession {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    PlaybackSession(ConnectionFromClient&, u64 id, Audio::PlaybackGroupId audio_group);
+    PlaybackSession(ConnectionFromClient&, u64 id, Audio::PlaybackGroupId audio_group, Media::PlaybackMode);
     ~PlaybackSession();
 
     u64 id() const { return m_id; }
@@ -46,8 +47,20 @@ public:
     void reserve_video_sink(u64 seek_request_id, Media::Track const&, Media::VideoSinkHandle, bool resume_ended_playback);
     void disable_video_sink(u64 seek_request_id, Media::VideoSinkHandle);
 
+    // While reporting, the manager's description of the playback is sent to the renderer at an interval.
+    void set_reports_debug_info(bool);
+
+    void add_live_audio_source(u64 source_id, Audio::SampleSpecification, Utf16String const& label);
+    void add_live_video_source(u64 source_id, Utf16String const& label);
+    void add_to_live_audio_source(u64 source_id, MonotonicTime captured_at, ReadonlyBytes interleaved_samples);
+    void add_to_live_video_source(u64 source_id, Media::CodecID, bool is_keyframe, MonotonicTime captured_at, ReadonlyBytes data);
+    void end_live_source(u64 source_id);
+    void set_live_source_enabled(u64 source_id, bool enabled, Optional<Gfx::IntSize> picture_size);
+    void remove_live_source(u64 seek_request_id, u64 source_id);
+
     void create_source_buffer(u64 source_buffer_id);
     void destroy_source_buffer(u64 source_buffer_id);
+    void remove_source_buffer_media_source(u64 seek_request_id, u64 source_buffer_id);
     void set_source_buffer_content_type(u64 source_buffer_id, StringView subtype);
     void add_to_source_buffer_input(u64 source_buffer_id, ReadonlyBytes);
     void run_source_buffer_append(u64 source_buffer_id, u64 append_generation);
@@ -66,6 +79,7 @@ private:
     enum class TrackAdditionOutcome {
         Added,
         Failed,
+        Abandoned,
     };
 
     struct HeldMessage {
@@ -76,11 +90,15 @@ private:
 
     struct SourceBuffer {
         NonnullRefPtr<Media::MediaSourceExtensions::SourceBufferProcessor> processor;
+        // The renderer chooses the ID and can use it again for a new source buffer after it destroys this one. Work
+        // that finishes later uses this to check that the source buffer it finds is still the one it started for.
+        u64 instance_id { 0 };
         // The data of the next append, which arrives in pieces small enough for one message each.
         ByteBuffer pending_append_data;
         AppendOutcome append_outcome { AppendOutcome::Pending };
         u64 append_generation { 0 };
         bool has_parser { false };
+        RefPtr<Media::Demuxer> demuxer_in_playback {};
 
         // Until the manager has added the first initialization segment's tracks, the renderer's messages wait, so
         // that it knows the tracks before it processes the segment.
@@ -96,10 +114,12 @@ private:
 
     void report_media_stream_scan_states();
 
+    void add_live_source(u64 source_id, NonnullRefPtr<Media::LiveDemuxer>);
+
     SourceBuffer* find_source_buffer(u64 source_buffer_id);
     Media::MediaSourceExtensions::PublishedState published_state_for_renderer(SourceBuffer const&) const;
-    void add_source_buffer_demuxer(u64 source_buffer_id, NonnullRefPtr<Media::Demuxer> const&);
-    void finish_source_buffer_track_addition(u64 source_buffer_id, TrackAdditionOutcome);
+    void add_source_buffer_demuxer(u64 source_buffer_id, u64 instance_id, NonnullRefPtr<Media::Demuxer> const&);
+    void finish_source_buffer_track_addition(u64 source_buffer_id, u64 instance_id, TrackAdditionOutcome);
     static void send_or_hold(SourceBuffer&, Optional<u64> append_generation, Function<void()>);
     void report_playback_state();
 
@@ -112,6 +132,9 @@ private:
 
     HashMap<u64, MediaStreamSource> m_media_stream_sources;
     HashMap<u64, SourceBuffer> m_source_buffers;
+    u64 m_next_source_buffer_instance_id { 1 };
+    // A source stays here until the renderer removes it, even one that could not be added to playback.
+    HashMap<u64, NonnullRefPtr<Media::LiveDemuxer>> m_live_sources;
 };
 
 }

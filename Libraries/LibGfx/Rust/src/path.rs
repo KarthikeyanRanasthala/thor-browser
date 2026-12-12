@@ -4,13 +4,18 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use crate::geometry::{FloatPoint, FloatSize};
+use foldhash::fast::RandomState;
+use hashbrown::HashMap;
+
+use crate::geometry::{FloatPoint, FloatRect, FloatSize};
 use crate::matrix::AffineTransform;
 use crate::paint_enums::WindingRule;
 use geometry::PathGeometry;
+pub use geometry::PathVerb;
 pub use measure::PathVertex;
 
 mod arcs;
@@ -40,22 +45,80 @@ pub struct GlyphRun {
     pub glyphs: crate::text_layout::GlyphBuffer,
 }
 
-struct GlyphOutlineSink<'a> {
-    geometry: &'a mut PathGeometry,
-    transforms: &'a [AffineTransform],
+const MAX_CACHED_GLYPH_OUTLINES: usize = 4096;
+
+struct CachedGlyphOutline {
+    verbs: Box<[PathVerb]>,
+    points: Box<[FloatPoint]>,
+    conic_weights: Box<[f32]>,
 }
 
-unsafe extern "C" fn append_glyph_outline(
+type GlyphOutlineCache = HashMap<(u64, u16), CachedGlyphOutline, RandomState>;
+
+thread_local! {
+    static GLYPH_OUTLINE_CACHE: RefCell<GlyphOutlineCache> = RefCell::new(HashMap::with_hasher(RandomState::default()));
+}
+
+struct GlyphOutlineCacheSink<'a> {
+    cache: &'a mut GlyphOutlineCache,
+    font_id: u64,
+    glyphs: &'a [crate::text_layout::DrawGlyph],
+}
+
+unsafe extern "C" fn insert_cached_glyph_outline(
     context: *mut c_void,
     glyph_index: usize,
     outline: *const ffi::PathGeometryData,
 ) {
-    // SAFETY: `context` is the sink that append_glyph_outlines() passes, and the outline is a live path for this
-    // synchronous call.
+    // SAFETY: `context` is the sink that populate_missing_glyph_outlines() passes, and the outline is a live path for
+    // this synchronous call.
     unsafe {
-        let sink = &mut *context.cast::<GlyphOutlineSink<'_>>();
-        let transform = sink.transforms[glyph_index];
-        (*outline).append_mapped_to(sink.geometry, |point| transform.map_point(point));
+        let sink = &mut *context.cast::<GlyphOutlineCacheSink<'_>>();
+        let (verbs, points, conic_weights) = (*outline).as_slices();
+        sink.cache.insert(
+            (sink.font_id, sink.glyphs[glyph_index].glyph_id),
+            CachedGlyphOutline {
+                verbs: verbs.into(),
+                points: points.into(),
+                conic_weights: conic_weights.into(),
+            },
+        );
+    }
+}
+
+fn populate_missing_glyph_outlines(
+    cache: &mut GlyphOutlineCache,
+    font: &crate::font::FontHandle,
+    glyphs: &[crate::text_layout::DrawGlyph],
+) {
+    let font_id = font.id().0;
+    if cache.len() >= MAX_CACHED_GLYPH_OUTLINES {
+        cache.clear();
+    }
+    let mut missing: Vec<crate::text_layout::DrawGlyph> = glyphs
+        .iter()
+        .filter(|glyph| !cache.contains_key(&(font_id, glyph.glyph_id)))
+        .copied()
+        .collect();
+    missing.sort_unstable_by_key(|glyph| glyph.glyph_id);
+    missing.dedup_by_key(|glyph| glyph.glyph_id);
+    if missing.is_empty() {
+        return;
+    }
+    let mut sink = GlyphOutlineCacheSink {
+        cache,
+        font_id,
+        glyphs: &missing,
+    };
+    // SAFETY: The handle keeps the font live, and the glyphs and the sink stay valid for the synchronous call.
+    unsafe {
+        ladybird_gfx_font_glyph_outlines(
+            font.as_raw(),
+            missing.as_ptr(),
+            missing.len(),
+            insert_cached_glyph_outline,
+            (&raw mut sink).cast(),
+        );
     }
 }
 
@@ -71,17 +134,19 @@ fn append_glyph_outlines(
     if glyphs.is_empty() {
         return;
     }
-    let mut sink = GlyphOutlineSink { geometry, transforms };
-    // SAFETY: The handle keeps the font live, and the glyphs and the sink stay valid for the synchronous call.
-    unsafe {
-        ladybird_gfx_font_glyph_outlines(
-            font.as_raw(),
-            glyphs.as_ptr(),
-            glyphs.len(),
-            append_glyph_outline,
-            (&raw mut sink).cast(),
-        );
-    }
+    let font_id = font.id().0;
+    GLYPH_OUTLINE_CACHE.with_borrow_mut(|cache| {
+        populate_missing_glyph_outlines(cache, font, glyphs);
+        for (glyph, transform) in glyphs.iter().zip(transforms) {
+            if let Some(outline) = cache.get(&(font_id, glyph.glyph_id))
+                && !outline.verbs.is_empty()
+            {
+                geometry.append_mapped_contours(&outline.verbs, &outline.points, &outline.conic_weights, |point| {
+                    transform.map_point(point)
+                });
+            }
+        }
+    });
 }
 
 /// How a path is stroked, as `Path::stroke_to_fill()` takes it.
@@ -135,6 +200,11 @@ impl Path {
         &mut self.geometry
     }
 
+    /// Empties the path, which stays ready to be built again.
+    pub fn clear(&mut self) {
+        self.geometry_mut().clear();
+    }
+
     #[inline]
     pub fn identity(&self) -> u64 {
         // The counter is LibGfx's: this crate is compiled into more than one library, and a counter
@@ -176,6 +246,26 @@ impl Path {
 
     pub fn arc_to(&mut self, point: FloatPoint, radius: f32, large_arc: bool, sweep: bool) {
         self.geometry_mut().arc_to(point, radius, large_arc, sweep);
+    }
+
+    /// An arc of an ellipse, from the current point on it to the given point, with the center of the ellipse and the
+    /// angle that the arc turns by on the unit circle that the ellipse is a mapping of, as a caller that knows them
+    /// gives them. A positive angle turns from the x axis to the y axis. The rotation is in radians.
+    pub fn elliptical_arc_around_center_to(
+        &mut self,
+        point: FloatPoint,
+        center: FloatPoint,
+        radii: FloatSize,
+        x_axis_rotation: f32,
+        sweep_angle: f64,
+    ) {
+        self.geometry_mut().elliptical_arc_around_center_to(
+            point,
+            center,
+            (radii.width, radii.height),
+            x_axis_rotation,
+            sweep_angle,
+        );
     }
 
     pub fn close(&mut self) {
@@ -223,6 +313,11 @@ impl Path {
         hit_test::contains(&self.geometry, x, y, winding_rule)
     }
 
+    /// Whether the fill of the path surely covers all of the rect (see [`hit_test::surely_covers_rect`]).
+    pub fn surely_covers_rect(&self, rect: FloatRect, winding_rule: WindingRule) -> bool {
+        hit_test::surely_covers_rect(&self.geometry, rect, winding_rule)
+    }
+
     /// The outline of the area that stroking this path with the given style covers, as a path to fill with the
     /// nonzero winding rule.
     pub fn stroke_to_fill(&self, style: &StrokeStyle) -> Path {
@@ -254,6 +349,11 @@ impl Path {
         encoding::encode(&self.geometry)
     }
 
+    /// Appends the bytes that `serialize_to_bytes()` gives to `bytes`.
+    pub fn serialize_into(&self, bytes: &mut Vec<u8>) {
+        encoding::encode_into(&self.geometry, bytes);
+    }
+
     /// The path that the bytes describe. Bytes that describe no path give an empty path.
     pub fn from_serialized_bytes(bytes: &[u8]) -> Path {
         Self::from_geometry(encoding::decode(bytes).unwrap_or_default())
@@ -262,20 +362,33 @@ impl Path {
     /// The outlines of the given glyphs, as one path.
     pub fn from_glyph_runs(runs: &[GlyphRun]) -> Path {
         let mut geometry = PathGeometry::new();
-        for run in runs {
-            if run.font.is_invisible() {
-                continue;
+        GLYPH_OUTLINE_CACHE.with_borrow_mut(|cache| {
+            for run in runs {
+                if run.font.is_invisible() || run.glyphs.is_empty() {
+                    continue;
+                }
+                let ascent = run.font.facts().ascent;
+                let font_id = run.font.id().0;
+                populate_missing_glyph_outlines(cache, &run.font, &run.glyphs);
+                for placed in run.glyphs.placed() {
+                    if let Some(outline) = cache.get(&(font_id, placed.glyph.glyph_id))
+                        && !outline.verbs.is_empty()
+                    {
+                        let dx = placed.x;
+                        let dy = placed.y + ascent;
+                        geometry.append_mapped_contours(
+                            &outline.verbs,
+                            &outline.points,
+                            &outline.conic_weights,
+                            |point| FloatPoint {
+                                x: point.x + dx,
+                                y: point.y + dy,
+                            },
+                        );
+                    }
+                }
             }
-            let ascent = run.font.facts().ascent;
-            let transforms: Vec<_> = run
-                .glyphs
-                .placed()
-                .map(|glyph| AffineTransform {
-                    values: [1.0, 0.0, 0.0, 1.0, glyph.x, glyph.y + ascent],
-                })
-                .collect();
-            append_glyph_outlines(&mut geometry, &run.font, &run.glyphs, &transforms);
-        }
+        });
         geometry.update_state_from_contours();
         Self::from_geometry(geometry)
     }
@@ -327,6 +440,20 @@ impl Path {
         }
         geometry.update_state_from_contours();
         Self::from_geometry(geometry)
+    }
+
+    /// The verbs of the contours of the path, each of which takes as many of the points as it stores.
+    pub fn verbs(&self) -> &[PathVerb] {
+        self.geometry.verbs()
+    }
+
+    pub fn points(&self) -> &[FloatPoint] {
+        self.geometry.points()
+    }
+
+    /// The weight of each conic of the contours, in order.
+    pub fn conic_weights(&self) -> &[f32] {
+        self.geometry.conic_weights()
     }
 
     /// The contours of the path, as C++ reads them, valid until the path changes or is dropped.
@@ -525,6 +652,38 @@ mod tests {
         assert_approximately(vertices.first().unwrap().point.x, 10.0, 0.000_000_5);
         assert_approximately(vertices.last().unwrap().point.x, 10.0, 0.000_000_5);
         assert_approximately(vertices.last().unwrap().distance, 20.0 * std::f32::consts::PI, 0.05);
+    }
+
+    #[test]
+    fn half_turns_around_the_center_of_a_circle_are_the_arcs_between_their_end_points() {
+        let mut by_end_points = Path::new();
+        by_end_points.move_to(point(8.0, 7.0));
+        by_end_points.arc_to(point(2.0, 7.0), 3.0, false, true);
+        by_end_points.arc_to(point(8.0, 7.0), 3.0, false, true);
+
+        let mut around_center = Path::new();
+        around_center.move_to(point(8.0, 7.0));
+        let radii = FloatSize {
+            width: 3.0,
+            height: 3.0,
+        };
+        around_center.elliptical_arc_around_center_to(
+            point(2.0, 7.0),
+            point(5.0, 7.0),
+            radii,
+            0.0,
+            std::f64::consts::PI,
+        );
+        around_center.elliptical_arc_around_center_to(
+            point(8.0, 7.0),
+            point(5.0, 7.0),
+            radii,
+            0.0,
+            std::f64::consts::PI,
+        );
+
+        assert_eq!(around_center.verbs().len(), 5);
+        assert!(around_center == by_end_points);
     }
 
     #[test]

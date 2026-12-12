@@ -6,7 +6,7 @@
 
 use core::cell::Cell;
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -177,7 +177,7 @@ pub fn new_promise_capability(vm: &Vm, constructor: Value) -> ThrowCompletionOr<
             realm,
             constructor.as_function(),
             |intrinsics, vm| intrinsics.promise_prototype(vm),
-            |defer_gc, prototype| Promise::new(defer_gc, vm, realm, Promise::CLASS, prototype),
+            |defer_gc, prototype| Promise::new(defer_gc, vm, realm, prototype),
         )?;
         let resolving_functions = promise.create_resolving_functions(vm);
         return Ok(PromiseCapability::create(

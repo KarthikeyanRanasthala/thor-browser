@@ -73,6 +73,7 @@ struct RestyleWalk<'a> {
     records: &'a RetainedRecords,
     matcher: Matcher<'a>,
     filter: AncestorFilter,
+    ancestors: Vec<(StyleNodeID, SmallVec<[u32; 8]>)>,
     matches: Vec<ElementMatch>,
     /// NB: Match lists are interned, and a run of alike elements holds one of them.
     last_list: Option<(&'a MatchList, bool)>,
@@ -89,17 +90,19 @@ impl<'a> RestyleWalk<'a> {
         index: &'a RuleIndex,
         records: &'a RetainedRecords,
     ) -> Self {
-        // NB: The arrived entries are few, and each is evaluated where an element reaches its
-        //     bucket, without the ancestor filter of a traversal.
-        let mut filter = AncestorFilter::new();
-        filter.fill();
         Self {
             changes,
             state,
             index,
             records,
-            matcher: Matcher::reaching(index, &changes.arrived, state),
-            filter,
+            matcher: Matcher::reaching_from(
+                index,
+                &changes.arrived,
+                state,
+                changes.first_arrived_entry.unwrap_or(0) as usize,
+            ),
+            filter: AncestorFilter::new(),
+            ancestors: Vec::new(),
             matches: Vec::new(),
             last_list: None,
             // NB: Entries numbered anew leave no list of them to keep.
@@ -113,6 +116,69 @@ impl<'a> RestyleWalk<'a> {
                 false => changes.arrived.bucket_key_bits(),
             },
         }
+    }
+
+    /// Make the filter hold exactly the keys of `parent` and its ancestors.
+    fn enter_parent(&mut self, parent: Option<StyleNodeID>) {
+        let held = self.ancestors.last().map(|(node, _)| *node);
+        if held == parent {
+            return;
+        }
+        let tree = &self.state.projection;
+        if let Some(node) = parent
+            && tree.parent(node) == held
+        {
+            self.hold_ancestor(node);
+            return;
+        }
+        // NB: The ancestors held run down from a root, so a parent held among them is held with
+        //     all of its own; ascending to it only lets go of those under it.
+        if let Some(node) = parent
+            && let Some(position) = self.ancestors.iter().rposition(|(held, _)| *held == node)
+        {
+            self.let_go_of_ancestors_after(position + 1);
+            return;
+        }
+        let mut chain: SmallVec<[StyleNodeID; 32]> = SmallVec::new();
+        let mut ancestor = parent;
+        while let Some(node) = ancestor {
+            chain.push(node);
+            ancestor = tree.parent(node);
+        }
+        chain.reverse();
+        let common = self
+            .ancestors
+            .iter()
+            .zip(&chain)
+            .take_while(|((held, _), wanted)| held == *wanted)
+            .count();
+        self.let_go_of_ancestors_after(common);
+        for &node in &chain[common..] {
+            self.hold_ancestor(node);
+        }
+    }
+
+    /// Take the keys of every ancestor held past the first `count` out of the filter.
+    fn let_go_of_ancestors_after(&mut self, count: usize) {
+        while self.ancestors.len() > count {
+            let (_, keys) = self.ancestors.pop().expect("an ancestor was held");
+            for key in keys {
+                self.filter.remove(key);
+            }
+        }
+    }
+
+    /// Put the keys of `node`, a child of the last ancestor held, into the filter.
+    fn hold_ancestor(&mut self, node: StyleNodeID) {
+        let keys = self
+            .state
+            .projection
+            .row_of(node)
+            .map_or_else(SmallVec::new, super::ancestor_keys_of);
+        for &key in &keys {
+            self.filter.insert(key);
+        }
+        self.ancestors.push((node, keys));
     }
 
     fn walk(&mut self, elements: &[StyleNodeID]) -> Vec<(StyleNodeID, Restyled)> {
@@ -135,6 +201,7 @@ impl<'a> RestyleWalk<'a> {
         if changes.arrived_entries == 0 || facts.dispatch_bloom(true) & self.reaching_bits == 0 {
             return false;
         }
+        self.enter_parent(self.state.projection.parent(node));
         self.matches.clear();
         let matching = self.matcher.match_element(node, facts, &self.filter, &mut self.matches);
         matching.is_err() || !self.matches.is_empty()
@@ -160,15 +227,16 @@ impl<'a> RestyleWalk<'a> {
             };
         }
         self.matches.clear();
-        if changes.arrived_entries > 0
-            && facts.dispatch_bloom(true) & self.reaching_bits != 0
+        if changes.arrived_entries > 0 && facts.dispatch_bloom(true) & self.reaching_bits != 0 {
+            self.enter_parent(self.state.projection.parent(node));
             // NB: An element whose match is not known is restyled, which finds out.
-            && self
+            if self
                 .matcher
                 .match_element(node, facts, &self.filter, &mut self.matches)
                 .is_err()
-        {
-            return Some(Restyled::Anew);
+            {
+                return Some(Restyled::Anew);
+            }
         }
         if !matched_one && self.matches.is_empty() {
             return None;
@@ -374,7 +442,56 @@ impl RuleIndexChanges {
         pool: Option<&rayon::ThreadPool>,
         mut visit: impl FnMut(StyleNodeID, Restyled),
     ) {
-        const ELEMENTS_PER_TASK: usize = 512;
+        if self.arrived_entries == 0 && self.regrouped.is_empty() {
+            if !self.left_any {
+                return;
+            }
+            let keeps_styles = self.conditions_moved_alone && !index.wants_compaction();
+            // NB: Match lists are interned, so elements sharing a MatchList pointer have identical
+            //     left/kept outcomes when no new entries arrived.
+            enum LeftOutcome {
+                Unchanged,
+                Restyle,
+                Kept(MatchList),
+            }
+            let mut by_list: HashMap<usize, LeftOutcome> = HashMap::default();
+            let mut interned: HashSet<MatchList> = HashSet::default();
+            let mut intern = |matches: MatchList| match interned.get(&matches) {
+                Some(held) => held.clone(),
+                None => {
+                    interned.insert(matches.clone());
+                    matches
+                }
+            };
+            for &root in roots {
+                for node in state.projection.style_preorder(root) {
+                    if records.get(node).is_none() {
+                        continue;
+                    }
+                    let Some(matched) = records.matches_of(node) else {
+                        visit(node, Restyled::Anew);
+                        continue;
+                    };
+                    let key = std::sync::Arc::as_ptr(matched) as *const () as usize;
+                    let outcome = by_list.entry(key).or_insert_with(|| {
+                        if !matched.iter().any(|&entry| self.before[entry as usize]) {
+                            return LeftOutcome::Unchanged;
+                        }
+                        if keeps_styles && let Some(kept) = self.matches_keeping_style(state, index, matched, &[]) {
+                            return LeftOutcome::Kept(intern(kept));
+                        }
+                        LeftOutcome::Restyle
+                    });
+                    match outcome {
+                        LeftOutcome::Unchanged => {}
+                        LeftOutcome::Restyle => visit(node, Restyled::Arrived(SmallVec::new())),
+                        LeftOutcome::Kept(kept) => visit(node, Restyled::Kept(kept.clone())),
+                    }
+                }
+            }
+            return;
+        }
+        const ELEMENTS_PER_TASK: usize = 128;
         let elements: Vec<StyleNodeID> = roots
             .iter()
             .flat_map(|&root| state.projection.style_preorder(root))
@@ -412,10 +529,19 @@ impl RuleIndexChanges {
         }
         let mut filter = AncestorFilter::new();
         filter.fill();
+        let mut joined_buckets = HashMap::default();
         for regrouped in &self.regrouped {
-            Self::for_each_regrouped(regrouped, state, index, records, &filter, &mut |node| {
-                visit(node, Restyled::Anew);
-            });
+            Self::for_each_regrouped(
+                regrouped,
+                state,
+                index,
+                records,
+                &filter,
+                &mut joined_buckets,
+                &mut |node| {
+                    visit(node, Restyled::Anew);
+                },
+            );
         }
     }
 
@@ -452,6 +578,7 @@ impl RuleIndexChanges {
         index: &RuleIndex,
         records: &RetainedRecords,
         filter: &AncestorFilter,
+        joined_buckets: &mut HashMap<ScopeGroupID, RuleIndex>,
         visit: &mut impl FnMut(StyleNodeID),
     ) {
         let tree = &state.projection;
@@ -463,33 +590,42 @@ impl RuleIndexChanges {
         else {
             return;
         };
-        let joined = regrouped
-            .joined
-            .map(|group| index.buckets_of(&index.live_entries_of(group)));
-        let mut matcher = joined.as_ref().map(|joined| Matcher::reaching(index, joined, state));
-        let mut matches = Vec::new();
-        for node in tree.style_preorder(host) {
-            let Some(facts) = tree.facts(node) else {
-                continue;
-            };
-            if records.get(node).is_none() {
-                continue;
-            }
-            let left_one = regrouped.left.is_some_and(|left| {
-                records.matches_of(node).is_none_or(|matched| {
-                    matched.iter().any(|&entry| {
-                        index
-                            .entries
-                            .get(entry as usize)
-                            .is_none_or(|_| index.entries.placement(entry as usize).group == left)
+        // The elements of the tree that hold a record, with whether each matched an entry of the group the tree left.
+        // NB: A tree that just arrived holds none, and many trees arriving at once join one group: the buckets of a
+        //     group are made once, and only where an element is there to match against them.
+        let held: Vec<(StyleNodeID, bool)> = tree
+            .style_preorder(host)
+            .filter(|&node| tree.facts(node).is_some() && records.get(node).is_some())
+            .map(|node| {
+                let left_one = regrouped.left.is_some_and(|left| {
+                    records.matches_of(node).is_none_or(|matched| {
+                        matched.iter().any(|&entry| {
+                            index
+                                .entries
+                                .get(entry as usize)
+                                .is_none_or(|_| index.entries.placement(entry as usize).group == left)
+                        })
                     })
-                })
-            });
+                });
+                (node, left_one)
+            })
+            .collect();
+        let joined = match held.iter().all(|&(_, left_one)| left_one) {
+            true => None,
+            false => regrouped.joined.map(|group| {
+                &*joined_buckets
+                    .entry(group)
+                    .or_insert_with(|| index.buckets_of(&index.live_entries_of(group)))
+            }),
+        };
+        let mut matcher = joined.map(|joined| Matcher::reaching(index, joined, state));
+        let mut matches = Vec::new();
+        for (node, left_one) in held {
             if left_one {
                 visit(node);
                 continue;
             }
-            let Some(matcher) = matcher.as_mut() else {
+            let (Some(matcher), Some(facts)) = (matcher.as_mut(), tree.facts(node)) else {
                 continue;
             };
             matches.clear();
@@ -563,33 +699,71 @@ fn loses_every_longhand(
         return false;
     }
     let declared = state.rules.declared_properties_of(rule);
-    let priority = cascade_key(entries, view, Ranks::of_view(entries, view), false);
-    !declared.is_empty()
-        && declared.iter().all(|declaration| {
+    if declared.is_empty()
+        || !declared.iter().all(|declaration| {
             (FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID).contains(&declaration.property())
-                // NB: What decides an element mostly comes late in the cascade.
-                && stayed.iter().rev().any(|&other| {
-                    if *reads_left == 0 {
-                        return false;
-                    }
-                    *reads_left -= 1;
-                    let other_view = entries.view(other as usize);
-                    let other_placement = entries.placement_of(other_view);
-                    if !holds_by_its_rule(other_view)
-                        || other_placement.group != placement.group
-                        || other_placement.origin != placement.origin
-                        || other_placement.layer_rank != placement.layer_rank
-                        || cascade_key(entries, other_view, Ranks::of_view(entries, other_view), false) <= priority
-                    {
-                        return false;
-                    }
-                    let above = state.rules.declared_properties_of(index.rule_of_view(other_view));
-                    *reads_left = reads_left.saturating_sub(above.len());
-                    above
-                        .iter()
-                        .any(|above| above.property() == declaration.property() && !above.important())
-                })
         })
+    {
+        return false;
+    }
+    let priority = cascade_key_of(placement, view, false);
+    // NB: Collect only the stayed entries that outrank `entry` once rather than re-reading views
+    //     and placements for every declaration in `declared`.
+    let mut above_rules: SmallVec<[RuleID; 8]> = SmallVec::new();
+    for &other in stayed.iter().rev() {
+        if *reads_left == 0 {
+            return false;
+        }
+        *reads_left -= 1;
+        let other_view = entries.view(other as usize);
+        let other_placement = entries.placement_of(other_view);
+        if !holds_by_its_rule(other_view)
+            || other_placement.group != placement.group
+            || other_placement.origin != placement.origin
+            || other_placement.layer_rank != placement.layer_rank
+            || cascade_key_of(other_placement, other_view, false) <= priority
+        {
+            continue;
+        }
+        above_rules.push(index.rule_of_view(other_view));
+    }
+    if above_rules.is_empty() {
+        return false;
+    }
+    declared.iter().all(|declaration| {
+        let property = declaration.property();
+        above_rules.iter().any(|&above_rule| {
+            if *reads_left == 0 {
+                return false;
+            }
+            let above = state.rules.declared_properties_of(above_rule);
+            *reads_left = reads_left.saturating_sub(above.len());
+            above
+                .iter()
+                .any(|above| above.property() == property && !above.important())
+        })
+    })
+}
+
+fn cascade_key_of(
+    placement: &super::rules::EntryPlacement,
+    entry: super::rules::EntryView<'_>,
+    important: bool,
+) -> (ScopeGroupID, CascadePriority) {
+    (
+        placement.group,
+        CascadePriority::new(PriorityInputs {
+            origin: placement.origin,
+            important,
+            context_depth: 0,
+            element_attachment: ElementAttachment::Rule,
+            layer_rank: placement.layer_rank,
+            specificity: entry.specificity(),
+            scope_proximity: u32::MAX,
+            sheet_rank: placement.sheet_rank,
+            rule_rank: entry.rule_rank(),
+        }),
+    )
 }
 
 /// Where the declarations of `entry` of the given importance stand in the cascade order against

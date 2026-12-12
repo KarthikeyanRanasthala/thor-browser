@@ -35,8 +35,18 @@ def rust_to_js_value(
     idl_type: IDLType, expression: str, call_context: str, context: GenerationContext, what: str
 ) -> str:
     """An expression of type ThrowCompletionOr<Value> that converts the IDL value to a JS value. The call context is an
-    expression of type &CallContext. Nullable types and unions with undefined both have an Option as their Rust type,
-    so the conversion follows from the IDL type and not from the Rust one."""
+    expression of type &BrandedCallContext, or `&cx` for a CallContext named `cx`, which the conversion brands."""
+    if call_context == "&cx":
+        return f"cx.with_brand(|cx| {converted_to_js_value(idl_type, expression, 'cx', context, what)})"
+    return converted_to_js_value(idl_type, expression, call_context, context, what)
+
+
+def converted_to_js_value(
+    idl_type: IDLType, expression: str, call_context: str, context: GenerationContext, what: str
+) -> str:
+    """rust_to_js_value() with a call context that is an expression of type &BrandedCallContext. Nullable types and
+    unions with undefined both have an Option as their Rust type, so the conversion follows from the IDL type and not
+    from the Rust one."""
     rust_type(idl_type, context, what, is_result=True)
 
     def inner(inner_type: IDLType) -> str:
@@ -89,14 +99,14 @@ def write_enumeration_to_js(out: TextIO, context: GenerationContext, enumeration
     """The conversion of the enum of an enumeration, which matches every variant, so that an enum that does not match
     the values of the enumeration does not compile."""
     arms = "".join(
-        f'                Self::{rust_enumeration_variant(value, enumeration)} => "{value}",\n'
+        f'                Self::{rust_enumeration_variant(value, enumeration)} => const {{ EnumerationValue::new("{value}") }},\n'
         for value in enumeration.values
     )
     out.write(
         f"""
     /// The conversion of the enumeration {enumeration.name}, https://webidl.spec.whatwg.org/#js-enumeration
     impl ToJs for {rust_enumeration_path(enumeration, context)} {{
-        fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {{
+        fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {{
             let enumeration_value = match self {{
 {arms}            }};
             Ok(enumeration_value_to_js(cx, enumeration_value))
@@ -120,7 +130,7 @@ def write_union_to_js(out: TextIO, context: GenerationContext, union_type: IDLUn
         f"""
     /// The conversion of the union {union_type}, https://webidl.spec.whatwg.org/#js-union
     impl ToJs for {path} {{
-        fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {{
+        fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {{
             match self {{
 {arms}            }}
         }}
@@ -214,7 +224,7 @@ def write_dictionary_to_js(out: TextIO, context: GenerationContext, dictionary: 
         f"""
     /// The conversion of the dictionary {dictionary.name}, a struct with the fields:
 {"".join(fields)}    impl ToJs for {impl_type} {{
-        fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {{
+        fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {{
 {"".join(keys)}            let {pattern} = self;
 {"".join(prepared_members)}            let object = create_dictionary_object(cx);
 {"".join(conversions)}            Ok(Value::from_object(object))

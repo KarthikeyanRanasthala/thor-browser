@@ -7,13 +7,14 @@
 #pragma once
 
 #include <AK/Utf16String.h>
-#include <LibGC/Forward.h>
+#include <LibGC/HoldsNoCellEdges.h>
 #include <LibIPC/Forward.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Export.h>
 #include <LibWebCommon/HTML/CrossOriginIsolationMode.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
+#include <LibWebCommon/HTML/Scripting/SerializedEnvironment.h>
 #include <LibWebCommon/HTML/SerializedPolicyContainer.h>
 #include <LibWebCommon/MixedContent/ProhibitsMixedSecurityContexts.h>
 
@@ -54,13 +55,12 @@ using SerializedGlobal = Variant<SerializedWindow, SerializedWorkerGlobalScope>;
 
 struct SerializedEnvironmentSettingsObject {
     EnvironmentId id;
-    URL::URL creation_url;
-    Optional<URL::URL> top_level_creation_url;
-    Optional<URL::Origin> top_level_origin;
+    SerializedEnvironment environment;
 
     URL::URL api_base_url;
     URL::Origin origin;
     bool has_cross_site_ancestor;
+    bool is_part_of_the_browser;
     SerializedPolicyContainer policy_container;
     CanUseCrossOriginIsolatedAPIs cross_origin_isolated_capability;
 

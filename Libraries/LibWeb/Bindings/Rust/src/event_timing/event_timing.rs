@@ -4,33 +4,36 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::bindings::world::on_main_thread;
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 
 use ak::Utf16String;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
 
-use crate::bindings::cpp_cell::CppCell;
+use libweb_rust::dom::bindings::{self as dom_bindings, EventTargetCell};
+
+use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::event_target::CppEvent;
 use crate::bindings::global_object::CppWindow;
-use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
+use crate::bindings::interface::{InterfaceCell, Ref, cell_into_abi};
 use crate::event_timing::event_counts::EventCounts;
 use crate::event_timing::performance_event_timing::PerformanceEventTiming;
 use crate::performance_timeline::performance_entry::AnyPerformanceEntry;
 use crate::performance_timeline::performance_timeline::PerformanceTimeline;
-use crate::ui_events::input_event::CppInputEvent;
-use crate::ui_events::keyboard_event::CppKeyboardEvent;
+use crate::ui_events::input_event::InputEvent;
+use crate::ui_events::keyboard_event::KeyboardEvent;
 use crate::ui_events::mouse_event::is_mouse_event;
-use crate::ui_events::pointer_event::{CppPointerEvent, MOUSE_POINTER_ID};
+use crate::ui_events::pointer_event::{MOUSE_POINTER_ID, NON_POINTER_ID, PointerEvent};
 
 unsafe extern "C" {
     fn web_event_timing_request_frame(window: *mut c_void);
-    fn web_high_resolution_time_current_high_resolution_time(global_object: *mut c_void) -> f64;
+    fn web_high_resolution_time_current_high_resolution_time(settings_object: *mut c_void) -> f64;
 }
 
 /// https://w3c.github.io/event-timing/#sec-modifications-HTML
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct WindowEventTimingState {
     // entries to be queued, a list that stores PerformanceEventTiming objects, which will initially be empty.
     entries_to_be_queued: GcRefCell<Vec<Ref<PerformanceEventTiming>>>,
@@ -47,6 +50,11 @@ pub(crate) struct WindowEventTimingState {
     pending_pointer_downs: GcRefCell<Vec<(i32, Ref<PerformanceEventTiming>)>>,
     // is contextmenu triggered, a boolean which is initially set to false.
     is_contextmenu_triggered: Cell<bool>,
+    // AD-HOC: The interactionId of the last keydown, which its keypress and a click that it simulates share.
+    //         Spec issue: https://github.com/w3c/event-timing/issues/149
+    last_key_down_interaction_value: Cell<Option<u64>>,
+    // AD-HOC: The interactionId that the last click without a pointer took, which a keyup does not hand on again.
+    last_click_interaction_value: Cell<Option<u64>>,
     // eventCounts, a map with entries of the form type → numEvents.
     // NB: This is created when it is first asked for.
     event_counts: Cell<Option<Ref<EventCounts>>>,
@@ -68,7 +76,7 @@ impl WindowEventTimingState {
     pub(crate) fn create(vm: &Vm) -> WindowEventTimingStateRef {
         // NB: The user interaction value is initially set to a random integer between 100 and 10000.
         let mut random_bytes = [0u8; 8];
-        libcrypto_rust::fill_with_random(&mut random_bytes);
+        libcrypto_rust::fill_with_random(&mut random_bytes).expect("OpenSSL produces random bytes");
         let user_interaction_value = 100 + u64::from_ne_bytes(random_bytes) % 9901;
 
         WINDOW_EVENT_TIMING_STATE_CLASS.allocate(vm, |_| Self {
@@ -79,6 +87,8 @@ impl WindowEventTimingState {
             pointer_interaction_value_map: RefCell::default(),
             pending_pointer_downs: GcRefCell::default(),
             is_contextmenu_triggered: Cell::new(false),
+            last_key_down_interaction_value: Cell::new(None),
+            last_click_interaction_value: Cell::new(None),
             event_counts: Cell::new(None),
             interaction_count: Cell::new(0),
         })
@@ -189,7 +199,10 @@ fn compute_interaction_id(vm: &Vm, event: &CppEvent, window: &CppWindow) -> u64 
     let r#type = event.r#type();
     // 3. If type is not one among keyup, compositionstart, input, pointercancel, pointerup, click, or contextmenu,
     //    return 0.
+    // AD-HOC: keydown and keypress get an interactionId too, see below.
     if ![
+        "keydown",
+        "keypress",
         "keyup",
         "compositionstart",
         "input",
@@ -199,7 +212,7 @@ fn compute_interaction_id(vm: &Vm, event: &CppEvent, window: &CppWindow) -> u64 
         "contextmenu",
     ]
     .iter()
-    .any(|event_type| r#type == Utf16String::from_utf8(event_type))
+    .any(|event_type| r#type == *event_type)
     {
         return 0;
     }
@@ -212,19 +225,42 @@ fn compute_interaction_id(vm: &Vm, event: &CppEvent, window: &CppWindow) -> u64 
     // 6. Let pointerMap be window's pointer interaction value map.
     // 7. Let pendingPointerDowns be window's pending pointer downs.
 
+    // AD-HOC: A keydown gets its interactionId as it is dispatched, not once its keyup is, so that the keypress and a
+    //         click that the keydown simulates, which are dispatched before the keyup, can share it. The interaction
+    //         is counted here instead of at the keyup. This matches other engines.
+    //         Spec issue: https://github.com/w3c/event-timing/issues/153
+    if r#type == "keydown" {
+        let Some(keyboard_event) = KeyboardEvent::of_event(event) else {
+            return 0;
+        };
+        if keyboard_event.is_composing_flag() {
+            return 0;
+        }
+        increase_interaction_count(&state);
+        let interaction_id = state.user_interaction_value.get();
+        state.last_key_down_interaction_value.set(Some(interaction_id));
+        return interaction_id;
+    }
+
+    // AD-HOC: A keypress shares the interactionId of the keydown before it.
+    //         Spec issue: https://github.com/w3c/event-timing/issues/149
+    if r#type == "keypress" {
+        return state.last_key_down_interaction_value.get().unwrap_or(0);
+    }
+
     // 8. If type is keyup:
-    if r#type == Utf16String::from_utf8("keyup") {
-        let Some(keyboard_event) = CppKeyboardEvent::from_event(event) else {
+    if r#type == "keyup" {
+        let Some(keyboard_event) = KeyboardEvent::of_event(event) else {
             return 0;
         };
 
         // 1. If event's isComposing attribute value is true, return 0.
-        if keyboard_event.is_composing() {
+        if keyboard_event.is_composing_flag() {
             return 0;
         }
 
         // 2. Let code be event's keyCode attribute value.
-        let code = keyboard_event.key_code();
+        let code = keyboard_event.key_code_value();
 
         // 3. If pendingKeyDowns[code] does not exist, return 0.
         // 4. Let entry be pendingKeyDowns[code].
@@ -234,13 +270,18 @@ fn compute_interaction_id(vm: &Vm, event: &CppEvent, window: &CppWindow) -> u64 
         };
 
         // 5. Increase interaction count on window.
-        increase_interaction_count(&state);
-
         // 6. Let interactionId be window's user interaction value value.
-        let interaction_id = state.user_interaction_value.get();
-
         // 7. Set entry's interactionId to interactionId.
-        entry.set_interaction_id(interaction_id);
+        // AD-HOC: The keydown has its interactionId already, see above.
+        let interaction_id = entry.interaction_id.get();
+
+        // AD-HOC: A click that the release of a key simulates, such as that of the space key on a button, comes after
+        //         its keyup, and shares the interactionId of that key, even if another key was pressed since. This does
+        //         not hand it on once a click took it, such as one that the enter key simulates as it is pressed, but
+        //         still does where a click took the interactionId of another key.
+        if state.last_click_interaction_value.get() != Some(interaction_id) {
+            state.last_key_down_interaction_value.set(Some(interaction_id));
+        }
 
         // 8. Add entry to window's entries to be queued.
         state.entries_to_be_queued.borrow_mut(vm).push(entry);
@@ -250,11 +291,13 @@ fn compute_interaction_id(vm: &Vm, event: &CppEvent, window: &CppWindow) -> u64 
     }
 
     // 9. If type is compositionstart:
-    if r#type == Utf16String::from_utf8("compositionstart") {
+    if r#type == "compositionstart" {
         // 1. For each entry in the values of pendingKeyDowns:
         // 2. Clear pendingKeyDowns.
         let mut pending_key_downs = state.pending_key_downs.borrow_mut(vm);
         for (_, entry) in pending_key_downs.drain(..) {
+            // NB: The keydown keeps the interactionId it got as it was dispatched, which its keypress shares.
+
             // 1. Append entry to window's entries to be queued.
             state.entries_to_be_queued.borrow_mut(vm).push(entry);
         }
@@ -264,16 +307,16 @@ fn compute_interaction_id(vm: &Vm, event: &CppEvent, window: &CppWindow) -> u64 
     }
 
     // 10. If type is input:
-    if r#type == Utf16String::from_utf8("input") {
+    if r#type == "input" {
         // 1. If event is not an instance of InputEvent, return 0.
         // NOTE: This check is done to exclude Events for which the type is input but that are not about modified text
         //       content.
-        let Some(input_event) = CppInputEvent::from_event(event) else {
+        let Some(input_event) = InputEvent::of_event(event) else {
             return 0;
         };
 
         // 2. If event's isComposing attribute value is false, return 0.
-        if !input_event.is_composing() {
+        if !input_event.is_composing_value() {
             return 0;
         }
 
@@ -288,8 +331,8 @@ fn compute_interaction_id(vm: &Vm, event: &CppEvent, window: &CppWindow) -> u64 
     // 1. Let pointerId be event's pointerId attribute value.
     // AD-HOC: We dispatch click and contextmenu events as MouseEvents rather than PointerEvents, so they have no
     //         pointerId. They come from the mouse, so they use the pointerId of the mouse instead.
-    let pointer_id = if let Some(pointer_event) = CppPointerEvent::from_event(event) {
-        pointer_event.pointer_id()
+    let pointer_id = if let Some(pointer_event) = PointerEvent::of_event(event) {
+        pointer_event.pointer_id_value()
     } else if is_mouse_event(event) {
         MOUSE_POINTER_ID
     } else {
@@ -297,7 +340,16 @@ fn compute_interaction_id(vm: &Vm, event: &CppEvent, window: &CppWindow) -> u64 
     };
 
     // 2. If type is click:
-    if r#type == Utf16String::from_utf8("click") {
+    if r#type == "click" {
+        // AD-HOC: A click that a keydown simulates, which has no pointer, shares the interactionId of that keydown.
+        //         This matches other engines.
+        //         Spec issue: https://github.com/w3c/event-timing/issues/149
+        if pointer_id == NON_POINTER_ID {
+            let interaction_id = state.last_key_down_interaction_value.take();
+            state.last_click_interaction_value.set(interaction_id);
+            return interaction_id.unwrap_or(0);
+        }
+
         // 1. If pointerMap[pointerId] does not exist, return 0.
         // 2. Let value be pointerMap[pointerId].
         let Some(value) = state.pointer_interaction_value(pointer_id) else {
@@ -312,29 +364,31 @@ fn compute_interaction_id(vm: &Vm, event: &CppEvent, window: &CppWindow) -> u64 
     }
 
     // 3. Assert that type is pointerup, pointercancel, or contextmenu.
-    assert!(
-        r#type == Utf16String::from_utf8("pointerup")
-            || r#type == Utf16String::from_utf8("pointercancel")
-            || r#type == Utf16String::from_utf8("contextmenu")
-    );
+    assert!(r#type == "pointerup" || r#type == "pointercancel" || r#type == "contextmenu");
 
     // 4. If pendingPointerDowns[pointerId] does not exist:
     // 5. Let pointerDownEntry be pendingPointerDowns[pointerId].
     // 6. Assert that pointerDownEntry is a PerformanceEventTiming entry.
     // 9. Remove pendingPointerDowns[pointerId].
     let Some(pointer_down_entry) = state.take_pending_pointer_down(vm, pointer_id) else {
+        // AD-HOC: A keydown since can have moved the user interaction value on, see above, so this returns the
+        //         interactionId of the pointer where there is one.
+        let user_interaction_value = state
+            .pointer_interaction_value(pointer_id)
+            .unwrap_or(state.user_interaction_value.get());
+
         // 1. If type is contextmenu, return window's user interaction value.
-        if r#type == Utf16String::from_utf8("contextmenu") {
-            return state.user_interaction_value.get();
+        if r#type == "contextmenu" {
+            return user_interaction_value;
         }
 
         // 2. If type is pointerup and window's is contextmenu triggered flag is true:
-        if r#type == Utf16String::from_utf8("pointerup") && state.is_contextmenu_triggered.get() {
+        if r#type == "pointerup" && state.is_contextmenu_triggered.get() {
             // 1. Set window's is contextmenu triggered flag to false.
             state.is_contextmenu_triggered.set(false);
 
             // 2. Return window's user interaction value.
-            return state.user_interaction_value.get();
+            return user_interaction_value;
         }
 
         // 3. Otherwise, return 0.
@@ -342,7 +396,7 @@ fn compute_interaction_id(vm: &Vm, event: &CppEvent, window: &CppWindow) -> u64 
     };
 
     // 7. If type is pointerup or contextmenu:
-    if r#type == Utf16String::from_utf8("pointerup") || r#type == Utf16String::from_utf8("contextmenu") {
+    if r#type == "pointerup" || r#type == "contextmenu" {
         // 1. Increase interaction count on window.
         increase_interaction_count(&state);
 
@@ -357,12 +411,12 @@ fn compute_interaction_id(vm: &Vm, event: &CppEvent, window: &CppWindow) -> u64 
     state.entries_to_be_queued.borrow_mut(vm).push(pointer_down_entry);
 
     // 10. If type is contextmenu, set window's is contextmenu triggered to true.
-    if r#type == Utf16String::from_utf8("contextmenu") {
+    if r#type == "contextmenu" {
         state.is_contextmenu_triggered.set(true);
     }
 
     // 11. If type is pointercancel, return 0.
-    if r#type == Utf16String::from_utf8("pointercancel") {
+    if r#type == "pointercancel" {
         return 0;
     }
 
@@ -432,10 +486,10 @@ fn finalize_event_timing(
 
     // 8. If event's type attribute value is pointerdown:
     let r#type = event.r#type();
-    if r#type == Utf16String::from_utf8("pointerdown") {
+    if r#type == "pointerdown" {
         // 1. Let pendingPointerDowns be relevantGlobal's pending pointer downs.
         // 2. Let pointerId be event's pointerId.
-        let pointer_id = CppPointerEvent::from_event(event).map_or(0, |pointer_event| pointer_event.pointer_id());
+        let pointer_id = PointerEvent::of_event(event).map_or(0, |pointer_event| pointer_event.pointer_id_value());
 
         // 3. If pendingPointerDowns[pointerId] exists:
         if let Some(previous_pointer_down_entry) = state.pending_pointer_down(pointer_id) {
@@ -454,11 +508,11 @@ fn finalize_event_timing(
         state.is_contextmenu_triggered.set(false);
     }
     // 9. Otherwise, if event's type attribute value is keydown:
-    else if let Some(keyboard_event) = CppKeyboardEvent::from_event(event)
-        && r#type == Utf16String::from_utf8("keydown")
+    else if r#type == "keydown"
+        && let Some(keyboard_event) = KeyboardEvent::of_event(event)
     {
         // 1. If event's isComposing attribute value is true:
-        if keyboard_event.is_composing() {
+        if keyboard_event.is_composing_flag() {
             // 1. Append timingEntry to relevantGlobal's entries to be queued.
             state.entries_to_be_queued.borrow_mut(vm).push(timing_entry);
 
@@ -468,22 +522,15 @@ fn finalize_event_timing(
 
         // 2. Let pendingKeyDowns be relevantGlobal's pending key downs.
         // 3. Let code be event's keyCode attribute value.
-        let code = keyboard_event.key_code();
+        let code = keyboard_event.key_code_value();
 
         // 4. If pendingKeyDowns[code] exists:
         if let Some(previous_key_down_entry) = state.pending_key_down(code) {
             // 1. Let previousKeyDownEntry be pendingKeyDowns[code].
             // 2. If code is not 229:
-            if code != 229 {
-                // 1. Increase relevantGlobal's user interaction value value by a small number chosen by the user
-                //    agent.
-                state.user_interaction_value.set(state.user_interaction_value.get() + 7);
-
-                // 2. Set previousKeyDownEntry's interactionId to relevantGlobal's user interaction value.
-                previous_key_down_entry.set_interaction_id(state.user_interaction_value.get());
-            }
-            // NOTE: 229 is a special case since it corresponds to IME keyboard events. Sometimes multiple of these
-            //       are sent by the user agent, and they do not correspond to holding a key down repeatedly.
+            //    1. Increase relevantGlobal's user interaction value value by a small number chosen by the user agent.
+            //    2. Set previousKeyDownEntry's interactionId to relevantGlobal's user interaction value.
+            // AD-HOC: Each keydown gets its own interactionId as it is dispatched, see compute interactionId.
 
             // 3. Add previousKeyDownEntry to relevantGlobal's entries to be queued.
             state.entries_to_be_queued.borrow_mut(vm).push(previous_key_down_entry);
@@ -509,10 +556,10 @@ fn set_event_timing_entry_duration(
     vm: &Vm,
     timing_entry: Ref<PerformanceEventTiming>,
     window: &CppWindow,
+    state: &WindowEventTimingStateRef,
     rendering_timestamp: f64,
+    first_input_candidate: Option<Ref<PerformanceEventTiming>>,
 ) {
-    let state = window.event_timing_state(vm);
-
     // 1. If timingEntry's duration attribute value is nonzero, return.
     // AD-HOC: A duration that rounds to zero is a duration that has been set all the same. Otherwise, a pending
     //         pointerdown or keydown entry would be given a duration again by every later rendering update until its
@@ -541,7 +588,10 @@ fn set_event_timing_entry_duration(
 
     // 6. If window's has dispatched input event is false, and timingEntry's interactionId is not 0, run the following
     //    steps:
-    if !state.has_dispatched_input_event.get() && timing_entry.interaction_id.get() != 0 {
+    if !state.has_dispatched_input_event.get()
+        && timing_entry.interaction_id.get() != 0
+        && first_input_candidate == Some(timing_entry)
+    {
         // 1. Let firstInputEntry be a copy of timingEntry.
         // 2. Set firstInputEntry's entryType to "first-input".
         let first_input_entry = AnyPerformanceEntry::PerformanceEventTiming(
@@ -591,7 +641,32 @@ fn dispatch_pending_event_timing_entries(vm: &Vm, window: &CppWindow) {
     // 2. Let renderingTimestamp be the current high resolution time.
     // SAFETY: The Window's global object is live.
     let rendering_timestamp = unsafe {
-        web_high_resolution_time_current_high_resolution_time(window.realm().global_object().as_ptr().cast())
+        web_high_resolution_time_current_high_resolution_time(
+            relevant_settings_object(window.realm().global_object()).as_ptr(),
+        )
+    };
+
+    // AD-HOC: A keydown shares its interactionId with the keypress that follows it, see compute interactionId, and a
+    //         keydown is handled after the keypress here, both as a pending keydown and as an entry queued by its
+    //         keyup. So the first-input entry is a copy of the earliest entry with an interactionId that gets its
+    //         duration in this update, rather than of the first one handled.
+    let first_input_candidate = if state.has_dispatched_input_event.get() {
+        None
+    } else {
+        state
+            .entries_to_be_queued
+            .borrow()
+            .iter()
+            .copied()
+            .chain(state.pending_key_downs.borrow().iter().map(|(_, entry)| *entry))
+            .filter(|entry| !entry.has_duration() && entry.interaction_id.get() != 0)
+            .min_by(|lhs, rhs| {
+                // NB: Entries can have the same coarsened startTime, so those break ties by dispatch order.
+                AnyPerformanceEntry::PerformanceEventTiming(*lhs)
+                    .start_time()
+                    .total_cmp(&AnyPerformanceEntry::PerformanceEventTiming(*rhs).start_time())
+                    .then_with(|| lhs.dispatch_order.cmp(&rhs.dispatch_order))
+            })
     };
 
     // 3. For each timingEntry in window's entries to be queued:
@@ -602,7 +677,14 @@ fn dispatch_pending_event_timing_entries(vm: &Vm, window: &CppWindow) {
     let timeline = PerformanceTimeline::of(vm, window.realm());
     for timing_entry in entries_to_be_queued.values().iter().copied() {
         // 1. Set event timing entry duration passing timingEntry, window, and renderingTimestamp.
-        set_event_timing_entry_duration(vm, timing_entry, window, rendering_timestamp);
+        set_event_timing_entry_duration(
+            vm,
+            timing_entry,
+            window,
+            &state,
+            rendering_timestamp,
+            first_input_candidate,
+        );
 
         // 2. If timingEntry's duration attribute value is greater than or equal to 16, then queue timingEntry.
         let entry = AnyPerformanceEntry::PerformanceEventTiming(timing_entry);
@@ -619,7 +701,14 @@ fn dispatch_pending_event_timing_entries(vm: &Vm, window: &CppWindow) {
     }
     for pending_pointer_down_entry in pending_pointer_downs.values().iter().copied() {
         // 1. Set event timing entry duration passing pendingPointerDownEntry, window, and renderingTimestamp.
-        set_event_timing_entry_duration(vm, pending_pointer_down_entry, window, rendering_timestamp);
+        set_event_timing_entry_duration(
+            vm,
+            pending_pointer_down_entry,
+            window,
+            &state,
+            rendering_timestamp,
+            first_input_candidate,
+        );
     }
 
     // 6. For each pendingKeyDownEntry in the values from window's pending key downs:
@@ -629,128 +718,80 @@ fn dispatch_pending_event_timing_entries(vm: &Vm, window: &CppWindow) {
     }
     for pending_key_down_entry in pending_key_downs.values().iter().copied() {
         // 1. Set event timing entry duration passing pendingKeyDownEntry, window, and renderingTimestamp.
-        set_event_timing_entry_duration(vm, pending_key_down_entry, window, rendering_timestamp);
+        set_event_timing_entry_duration(
+            vm,
+            pending_key_down_entry,
+            window,
+            &state,
+            rendering_timestamp,
+            first_input_candidate,
+        );
     }
 }
 
-/// https://w3c.github.io/event-timing/#compute-interactionid
-///
-/// # Safety
-///
-/// `vm` must be the live VM, `window` a live Window, and `event` a live Event.
+/// Steps 1 and 2 of the event timing modifications of dispatch for `event`, whose target's relevant global object is
+/// `window`, which the dispatch in libweb_rust calls through its event hooks: answers the timing entry.
+/// https://w3c.github.io/event-timing/#sec-modifications-DOM
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_event_timing_compute_interaction_id(
-    vm: *mut c_void,
-    window: *mut c_void,
-    event: *mut c_void,
-) -> u64 {
-    // SAFETY: The caller passes the live VM, a live Window and a live Event.
-    let (vm, window, event) = unsafe {
-        (
-            &*vm.cast::<Vm>(),
-            CppWindow::from_raw(window),
-            CppEvent::from_raw(event),
-        )
-    };
-    compute_interaction_id(vm, &event, &window)
-}
-
-/// https://w3c.github.io/event-timing/#initialize-event-timing
-///
-/// # Safety
-///
-/// `vm` must be the live VM, and `event` a live Event.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_event_timing_initialize_event_timing(
-    vm: *mut c_void,
-    event: *mut c_void,
+pub extern "C" fn web_dom_initialize_event_timing(
+    event: &LentCppCell<cpp_class::Event>,
+    window: &LentCppCell<cpp_class::Window>,
     processing_start: f64,
-    interaction_id: u64,
 ) -> *mut c_void {
-    // SAFETY: The caller passes the live VM and a live Event.
-    let (vm, event) = unsafe { (&*vm.cast::<Vm>(), CppEvent::from_raw(event)) };
+    let vm = event.vm();
+    let (event, window) = (CppEvent::from_lent(event), CppWindow::from_lent(window));
+
+    // 1. Let interactionId be the result of computing interactionId given event.
+    let interaction_id = compute_interaction_id(vm, &event, &window);
+
+    // 2. Let timingEntry be the result of initializing event timing given event, the current high resolution time, and
+    //    interactionId.
     cell_into_abi(initialize_event_timing(vm, &event, processing_start, interaction_id))
 }
 
+/// Finalizes event timing for `timing_entry`, `event` and `target`, whose relevant global object is the Window
+/// `relevant_global`, which the dispatch in libweb_rust calls through its event hooks.
 /// https://w3c.github.io/event-timing/#finalize-event-timing
-///
-/// # Safety
-///
-/// `vm` must be the live VM, `timing_entry` the live cell of a PerformanceEventTiming, `relevant_global` a live Window,
-/// `event` a live Event, `target_node` null or a live Node, and `target_selector` a raw
-/// AK::Utf16String that C++ hands over.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_event_timing_finalize_event_timing(
-    vm: *mut c_void,
-    timing_entry: *mut c_void,
-    event: *mut c_void,
-    relevant_global: *mut c_void,
-    target_node: *mut c_void,
-    target_selector: usize,
+pub extern "C" fn web_dom_finalize_event_timing(
+    timing_entry: &InterfaceCell,
+    event: &LentCppCell<cpp_class::Event>,
+    relevant_global: &LentCppCell<cpp_class::Window>,
+    target: &EventTargetCell,
     processing_end: f64,
 ) {
-    // SAFETY: The caller passes the live VM, a live entry, a live Event, a live Window and null or a live Node, and hands
-    //         over the selector.
-    let (vm, timing_entry, event, relevant_global, target_node, target_selector) = unsafe {
-        (
-            &*vm.cast::<Vm>(),
-            cell_from_abi::<PerformanceEventTiming>(timing_entry),
-            CppEvent::from_raw(event),
-            CppWindow::from_raw(relevant_global),
-            (!target_node.is_null()).then(|| CppCell::from_raw(target_node)),
-            Utf16String::from_raw_owned(target_selector),
-        )
+    let vm = timing_entry.vm();
+    let cx = on_main_thread(vm);
+    // SAFETY: The dispatch keeps the target alive.
+    let (target_node, target_selector) = unsafe {
+        let target_node = dom_bindings::event_target_is_node(cx, target)
+            .then(|| CppCell::from_raw(core::ptr::from_ref(target).cast_mut().cast()));
+        (target_node, dom_bindings::generate_a_css_selector(cx, target))
     };
     finalize_event_timing(
         vm,
-        timing_entry,
-        &event,
-        &relevant_global,
+        timing_entry.object::<PerformanceEventTiming>(),
+        &CppEvent::from_lent(event),
+        &CppWindow::from_lent(relevant_global),
         target_node,
         target_selector,
         processing_end,
     );
 }
 
-/// # Safety
-///
-/// `vm` must be the live VM, and `window` a live Window.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_event_timing_has_pending_event_timing_entries(
-    vm: *mut c_void,
-    window: *mut c_void,
+pub extern "C" fn web_rust_event_timing_has_pending_event_timing_entries(
+    window: &LentCppCell<cpp_class::Window>,
 ) -> bool {
-    // SAFETY: The caller passes the live VM and a live Window.
-    let (vm, window) = unsafe { (&*vm.cast::<Vm>(), CppWindow::from_raw(window)) };
+    let vm = window.vm();
+    let window = CppWindow::from_lent(window);
     has_pending_event_timing_entries(vm, &window)
 }
 
 /// https://w3c.github.io/event-timing/#dispatch-pending-event-timing-entries
-///
-/// # Safety
-///
-/// `vm` must be the live VM, and `window` a live Window.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_event_timing_dispatch_pending_event_timing_entries(
-    vm: *mut c_void,
-    window: *mut c_void,
-) {
-    // SAFETY: The caller passes the live VM and a live Window.
-    let (vm, window) = unsafe { (&*vm.cast::<Vm>(), CppWindow::from_raw(window)) };
+pub extern "C" fn web_rust_event_timing_dispatch_pending_event_timing_entries(window: &LentCppCell<cpp_class::Window>) {
+    let vm = window.vm();
+    let window = CppWindow::from_lent(window);
     dispatch_pending_event_timing_entries(vm, &window);
-}
-
-/// https://w3c.github.io/event-timing/#sec-modifications-HTML
-///
-/// # Safety
-///
-/// `vm` must be the live VM, and `window` a live Window.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_event_timing_has_dispatched_input_event(
-    vm: *mut c_void,
-    window: *mut c_void,
-) -> bool {
-    // SAFETY: The caller passes the live VM and a live Window.
-    let (vm, window) = unsafe { (&*vm.cast::<Vm>(), CppWindow::from_raw(window)) };
-    window.event_timing_state(vm).has_dispatched_input_event()
 }

@@ -5,8 +5,6 @@
  */
 
 #include <LibGC/RootVector.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Animations/AnimationEffect.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
@@ -74,9 +72,6 @@ extern "C" {
 void web_animation_effect_visit_host_cells(RustFFI::AnimationEffectCell const*, void* visitor);
 void web_animation_effect_set_target(RustFFI::AnimationEffectCell const*, DOM::Element*, bool update);
 void web_animation_effect_set_keyframe_set(RustFFI::AnimationEffectCell const*, RustFFI::KeyframeSet const*);
-DOM::Element* web_animation_element_of_wrapper(JSObject*);
-JSObject* web_animation_wrap_element(void* realm, DOM::Element*);
-DOM::Document* web_animation_document_of_wrapper(JSObject* document_wrapper);
 }
 
 void EffectRef::visit_edges(GC::Cell::Visitor& visitor) const
@@ -126,28 +121,6 @@ void web_animation_effect_set_keyframe_set(RustFFI::AnimationEffectCell const* r
     if (auto* target = effect.target())
         CSS::record_attr_names_read_by_keyframes(*target, effect.keyframe_set());
     effect.invalidate();
-}
-
-DOM::Element* web_animation_element_of_wrapper(JSObject* wrapper)
-{
-    return Bindings::impl_from<DOM::Element>(JS::HostABI::object_from_abi(wrapper));
-}
-
-static JSObject* wrap_in_realm(void* realm, GC::Ref<Bindings::Wrappable> object)
-{
-    auto& js_realm = *static_cast<JS::Realm*>(realm);
-    auto wrapper = Bindings::wrap(Bindings::host_defined_wrapper_world(js_realm), js_realm, object);
-    return JS::HostABI::object_to_abi(wrapper.ptr());
-}
-
-JSObject* web_animation_wrap_element(void* realm, DOM::Element* element)
-{
-    return wrap_in_realm(realm, *element);
-}
-
-DOM::Document* web_animation_document_of_wrapper(JSObject* document_wrapper)
-{
-    return Bindings::impl_from<DOM::Document>(JS::HostABI::object_from_abi(document_wrapper));
 }
 
 AnimationUpdateContext::~AnimationUpdateContext()
@@ -306,10 +279,11 @@ void AnimationUpdateContext::publish()
             // NB: Publishing the composition had the style engine restyle the element's pseudo-elements and the
             //     children that compute from what the composition moved, in its next pass.
 
-            // NB: refresh_computed_style() already publishes the new record to the layout node. Only
-            // inherited values and image resources require the additional C++ style side effects.
+            // NB: refresh_computed_style() already publishes the new record to the layout node, unless the node shows a
+            //     style the arena derived from the old one. Only that, inherited values and image resources require
+            //     the additional C++ style side effects.
             auto apply_layout_node_style_side_effects = [&](Layout::NodeWithStyle& layout_node, CSS::StyleRecordID style_record) {
-                if (animated_property_invalidation.requires_layout_node_style_application)
+                if (animated_property_invalidation.requires_layout_node_style_application || layout_node.has_layout_derived_style())
                     layout_node.apply_style(style_record);
                 else if (animated_property_invalidation.requires_style_resource_update)
                     layout_node.attach_style_resources();

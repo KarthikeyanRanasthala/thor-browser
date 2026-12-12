@@ -7,17 +7,16 @@
 use core::cell::{Cell, OnceCell};
 use core::ops::{ControlFlow, Deref};
 use core::ptr::NonNull;
-use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::bytecode::executable::Executable;
 use crate::gc::class::{Extends, GcCell, cast_ref, define_cell};
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::root::MarkedVec;
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::Visitor;
 use crate::interpreter::run::should_dump_bytecode;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
@@ -52,7 +51,6 @@ use crate::runtime::shape::Shape;
 use crate::runtime::shared_function_instance_data::{
     ClassFieldInitializerName, ClosureCount, ConstructorKind, FunctionKind, SharedFunctionInstanceData, ThisMode,
 };
-use crate::source_code::SourceCode;
 use crate::utf16::to_utf16_fly_string;
 
 #[derive(Default, Trace)]
@@ -78,9 +76,11 @@ const _: () = assert!(size_of::<EcmascriptFunctionObject>() == 32);
 
 // SAFETY: Visits the cells of the class data, if there is any.
 unsafe impl Trace for EcmascriptFunctionObjectStorage {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         if let Some(class_data) = self.class_data.get() {
-            class_data.trace(visitor);
+            // SAFETY: The class data is the function's own, which only the mutator changes, and only the function's
+            //         destructor frees.
+            unsafe { visitor.visit_owned_slots(&**class_data) };
         }
     }
 }
@@ -117,12 +117,15 @@ define_cell!(
     methods: ECMASCRIPT_FUNCTION_OBJECT_METHODS
 );
 
+// NB: The sweep frees dead functions by their allocated bits alone, without reading them, see Object.
+const _: () = assert!(!core::mem::needs_drop::<EcmascriptFunctionObject>());
+
 // SAFETY: Visits every cell an ECMAScript function object holds, besides those of its FunctionObject.
 unsafe impl Trace for EcmascriptFunctionObject {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.base.trace(visitor);
         self.fields().environment.trace(visitor);
-        visitor.visit_nullable_member(&self.fields().shared_data);
+        visitor.visit_member(&self.fields().shared_data);
     }
 }
 
@@ -135,7 +138,7 @@ define_cell!(
 
 // SAFETY: Visits every cell the rare data of an ECMAScript function object holds, besides those of the function.
 unsafe impl Trace for EcmascriptFunctionObjectWithRareData {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.base.trace(visitor);
         self.private_environment.trace(visitor);
         self.home_object.trace(visitor);
@@ -223,7 +226,6 @@ impl EcmascriptFunctionObject {
         parent_environment: Option<Gc<Environment>>,
         private_environment: Option<Gc<PrivateEnvironment>>,
         home_object: Gc<Object>,
-        prototype: Gc<Object>,
     ) -> Gc<EcmascriptFunctionObject> {
         Self::create(
             vm,
@@ -232,7 +234,7 @@ impl EcmascriptFunctionObject {
             parent_environment,
             private_environment,
             Some(home_object),
-            prototype,
+            prototype_for_function_kind(realm, shared_data.kind()),
         )
     }
 
@@ -631,6 +633,8 @@ impl EcmascriptFunctionObject {
             return Ok(executable);
         }
         let rust_executable = SharedFunctionInstanceData::compile_function(vm, shared_data, false)?;
+        #[cfg(feature = "jit")]
+        crate::jit::hints::attach(vm, &rust_executable, &shared_data);
         shared_data.set_executable(Some(rust_executable));
         rust_executable.set_name(self.name());
         if should_dump_bytecode() {
@@ -1060,12 +1064,11 @@ impl EcmascriptFunctionObject {
     }
 
     /// Whether a copy of the function's bytes is a function of its own: it has no name of its own, no class data,
-    /// nothing outside the heap as an object, and no property storage outside its cell.
+    /// and no property storage outside its cell.
     pub fn can_be_copied(&self) -> bool {
         let object = &self.base.base;
         !self.has_flag(ecmascript_function_flags::HAS_CUSTOM_NAME)
             && !self.has_flag(ecmascript_function_flags::HAS_RARE_DATA)
-            && object.owns_nothing_outside_the_heap()
             && object.named_storage_is_inline()
             && object.indexed_storage_kind() == IndexedStorageKind::None
     }
@@ -1169,6 +1172,7 @@ impl EcmascriptFunctionObject {
         self.class_data_to_add_to().borrow_mut(vm).private_methods.push(method);
     }
 
+    #[inline]
     pub fn shared_data(&self) -> Gc<SharedFunctionInstanceData> {
         // SAFETY: An ECMAScript function object gets its shared data when it is created, and keeps it.
         unsafe { self.fields().shared_data.get_unchecked() }
@@ -1184,15 +1188,6 @@ impl EcmascriptFunctionObject {
 
     pub fn formal_parameter_count(&self) -> u32 {
         self.shared_data().formal_parameter_count()
-    }
-
-    /// Shares the cached parameter map with an arguments object.
-    pub fn mapped_argument_names(&self) -> Rc<[Utf16FlyString]> {
-        self.shared_data().mapped_argument_names()
-    }
-
-    pub fn parameter_binding_names(&self) -> Rc<[Utf16FlyString]> {
-        self.shared_data().parameter_binding_names()
     }
 
     pub fn bytecode_executable(&self) -> Option<Gc<Executable>> {
@@ -1218,16 +1213,13 @@ impl EcmascriptFunctionObject {
         self.with_rare_data()?.private_environment.get()
     }
 
+    #[inline]
     pub fn script_or_module(&self) -> ScriptOrModule {
         self.shared_data().script_or_module.get()
     }
 
     pub fn constructor_kind(&self) -> ConstructorKind {
         self.shared_data().constructor_kind()
-    }
-
-    pub fn set_constructor_kind(&self, constructor_kind: ConstructorKind) {
-        self.shared_data().set_constructor_kind(constructor_kind);
     }
 
     pub fn this_mode(&self) -> ThisMode {
@@ -1272,16 +1264,6 @@ impl EcmascriptFunctionObject {
 
     pub fn set_source_text(&self, source_text: Utf16String) {
         self.shared_data().set_source_text(source_text);
-    }
-
-    pub fn set_source_text_range(
-        &self,
-        source_code: &Rc<SourceCode>,
-        source_text_offset: usize,
-        source_text_length: usize,
-    ) {
-        self.shared_data()
-            .set_source_text_range(source_code, source_text_offset, source_text_length);
     }
 
     // This is for IsSimpleParameterList (static semantics)
@@ -1366,7 +1348,10 @@ impl EcmascriptFunctionObject {
                 return ControlFlow::Continue(());
             }
 
-            caller = as_ecmascript_function_object(function);
+            // NB: Script never sees a caller of a realm whose frames it may not see.
+            if vm.realm_may_see_frame(vm.current_realm(), &frame) {
+                caller = as_ecmascript_function_object(function);
+            }
             ControlFlow::Break(())
         });
 

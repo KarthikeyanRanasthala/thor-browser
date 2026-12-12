@@ -10,21 +10,20 @@
 use core::cell::RefCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use libjs_rust::api::ref_cell_for_trace;
 
 use ak::Utf16String;
-use libjs_rust::api::{
-    EmbedderClass, EmbedderValue, ErrorKind, ErrorType, Gc, Object, Throw, Trace, Value, Visitor, Vm,
-};
+use libjs_rust::api::{EmbedderClass, EmbedderValue, ErrorKind, ErrorType, Throw, Trace, Value, Visitor, Vm};
 
 #[cfg(web_idl_bindings)]
 use crate::bindings::conversions::FromJs;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{Wrappable, with_temporary_execution_context, wrap};
-use crate::bindings::promise::{
-    TaskSource, WebIdlPromise, exception_value, queue_a_global_task, reject_promise, resolve_promise,
-};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::promise::{TaskSource, exception_value, queue_a_global_task};
+use crate::bindings::world::with_call_context;
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::permissions::permissions::PermissionName;
 use crate::permissions_api::permission_status::{PermissionState, PermissionStatus};
 
@@ -34,7 +33,7 @@ unsafe extern "C" {
         settings_object: *mut c_void,
         name: u8,
         cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, *mut c_void, u8),
+        steps: unsafe extern "C" fn(*mut c_void, u8),
     );
 }
 
@@ -46,6 +45,9 @@ pub(crate) struct PermissionDescriptor {
 
 impl PermissionName {
     pub(crate) fn from_name(name: &Utf16String) -> Option<Self> {
+        if *name == "camera" {
+            return Some(Self::Camera);
+        }
         if *name == "geolocation" {
             return Some(Self::Geolocation);
         }
@@ -86,7 +88,7 @@ struct CapturedDecisionSteps<C> {
 
 // SAFETY: The steps are a plain function, which holds no cells.
 unsafe impl<C: Trace> Trace for CapturedDecisionSteps<C> {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.captures.trace(visitor);
     }
 }
@@ -102,8 +104,9 @@ struct PendingDecision(RefCell<Option<Box<dyn DecisionSteps>>>);
 
 // SAFETY: The steps that have not run are all the cells this reaches.
 unsafe impl Trace for PendingDecision {
-    fn trace(&self, visitor: &mut Visitor) {
-        if let Some(steps) = &*self.0.borrow() {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        // SAFETY: Nothing takes the steps while a collection traces them.
+        if let Some(steps) = unsafe { ref_cell_for_trace(&self.0) } {
             steps.trace(visitor);
         }
     }
@@ -115,11 +118,11 @@ impl EmbedderValue for PendingDecision {
     const CLASS: &'static EmbedderClass<Self> = &PENDING_DECISION_CLASS;
 }
 
-unsafe extern "C" fn run_pending_decision(vm: *mut c_void, cell: *mut c_void, state: u8) {
-    // SAFETY: LibWeb passes the VM and the cell that request_permission_to_use() made, which it kept alive.
+unsafe extern "C" fn run_pending_decision(cell: *mut c_void, state: u8) {
+    // SAFETY: LibWeb passes the cell that request_permission_to_use() made, which it kept alive.
     let (vm, cell) = unsafe {
         (
-            &*vm.cast::<Vm>(),
+            crate::bindings::cpp_cell::vm_of_cell(cell),
             PENDING_DECISION_CLASS
                 .downcast(NonNull::new(cell).expect("LibWeb passes the cell"))
                 .expect("LibWeb passes a PendingDecision"),
@@ -159,7 +162,6 @@ pub(crate) fn request_permission_to_use<C: Trace + Clone + 'static>(
 
 // https://w3c.github.io/permissions/#permissions-interface
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Permissions;
 
 impl Wrappable for Permissions {}
@@ -176,11 +178,11 @@ fn convert_to_permission_descriptor(vm: &Vm, value: Value) -> Result<PermissionD
 
 impl Permissions {
     // https://w3c.github.io/permissions/#query-method
-    pub(crate) fn query(
+    pub(crate) fn query<'w>(
         &self,
-        cx: &mut CallContext,
-        promise: WebIdlPromise,
-        permission_desc: Gc<Object>,
+        cx: &mut BrandedCallContext<'w>,
+        promise: StoredPromise,
+        permission_desc: world::Object<'w>,
     ) -> WebIdlResult<()> {
         let vm = cx.vm();
         let relevant_realm = cx.realm();
@@ -202,17 +204,17 @@ impl Permissions {
                         Utf16String::from_ascii(b"The document is not fully active."),
                     ),
                 );
-                reject_promise(vm, promise, error);
+                promise.reject(vm, error);
                 return Ok(());
             }
         }
 
         // 2. Let rootDesc be the object permissionDesc refers to, converted to an IDL value of type PermissionDescriptor.
         // 3. If the conversion throws an exception, return a promise rejected with that exception.
-        let root_desc = match convert_to_permission_descriptor(vm, Value::from_object(permission_desc)) {
+        let root_desc = match convert_to_permission_descriptor(vm, Value::from_object(permission_desc.raw())) {
             Ok(root_desc) => root_desc,
             Err(throw) => {
-                reject_promise(vm, promise, throw.value());
+                promise.reject(vm, throw.value());
                 return Ok(());
             }
         };
@@ -226,7 +228,7 @@ impl Permissions {
             ) else {
                 unreachable!("throw_completion() throws")
             };
-            reject_promise(vm, promise, error.value());
+            promise.reject(vm, error.value());
             return Ok(());
         }
 
@@ -261,8 +263,8 @@ impl Permissions {
                 (relevant_realm, promise, status),
                 |vm, (realm, promise, status)| {
                     with_temporary_execution_context(realm, || {
-                        let wrapper = wrap(&CallContext::new(vm, realm), status);
-                        resolve_promise(vm, promise, Value::from_object(wrapper));
+                        let wrapper = with_call_context(vm, realm, |cx| wrap(cx, status));
+                        promise.resolve(vm, Value::from_object(wrapper));
                     });
                 },
             );

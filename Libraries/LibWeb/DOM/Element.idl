@@ -1,50 +1,50 @@
 // https://dom.spec.whatwg.org/#element
-[Exposed=Window]
+[Exposed=Window, RustBindings]
 interface Element : Node {
-    readonly attribute DOMString? namespaceURI;
-    readonly attribute DOMString? prefix;
-    readonly attribute DOMString localName;
-    readonly attribute DOMString tagName;
+    [ImplementedIn=Rust] readonly attribute [FlyString] DOMString? namespaceURI;
+    [ImplementedIn=Rust] readonly attribute [FlyString] DOMString? prefix;
+    [ImplementedIn=Rust] readonly attribute [FlyString] DOMString localName;
+    [ImplementedIn=Rust] readonly attribute [FlyString] DOMString tagName;
 
     [CEReactions, Reflect] attribute DOMString id;
     [CEReactions, Reflect=class] attribute DOMString className;
-    [SameObject, PutForwards=value] readonly attribute DOMTokenList classList;
+    [ImplementedIn=Rust, SameObject, PutForwards=value] readonly attribute DOMTokenList classList;
     [CEReactions, Unscopable, Reflect] attribute DOMString slot;
 
-    boolean hasAttributes();
-    [SameObject] readonly attribute NamedNodeMap attributes;
-    sequence<DOMString> getAttributeNames();
-    DOMString? getAttribute(DOMString qualifiedName);
-    DOMString? getAttributeNS([FlyString] DOMString? namespace, [FlyString] DOMString localName);
-    [CEReactions, ImplementedInBindings] undefined setAttribute(DOMString qualifiedName, (TrustedType or DOMString) value);
-    [CEReactions, ImplementedInBindings] undefined setAttributeNS([FlyString] DOMString? namespace, [FlyString] DOMString qualifiedName, (TrustedType or DOMString) value);
-    [CEReactions] undefined removeAttribute([FlyString] DOMString qualifiedName);
-    [CEReactions] undefined removeAttributeNS([FlyString] DOMString? namespace, [FlyString] DOMString localName);
-    [CEReactions] boolean toggleAttribute(DOMString qualifiedName, optional boolean force);
-    boolean hasAttribute(DOMString qualifiedName);
-    boolean hasAttributeNS([FlyString] DOMString? namespace, [FlyString] DOMString localName);
+    [ImplementedIn=Rust] boolean hasAttributes();
+    [SameObject, ImplementedIn=Rust] readonly attribute NamedNodeMap attributes;
+    [ImplementedIn=Rust] sequence<DOMString> getAttributeNames();
+    [ImplementedIn=Rust] DOMString? getAttribute(DOMString qualifiedName);
+    [ImplementedIn=Rust] DOMString? getAttributeNS(DOMString? namespace, DOMString localName);
+    [CEReactions, ImplementedIn=Rust] undefined setAttribute(DOMString qualifiedName, (TrustedType or DOMString) value);
+    [CEReactions, ImplementedIn=Rust] undefined setAttributeNS(DOMString? namespace, DOMString qualifiedName, (TrustedType or DOMString) value);
+    [CEReactions, ImplementedIn=Rust] undefined removeAttribute(DOMString qualifiedName);
+    [CEReactions, ImplementedIn=Rust] undefined removeAttributeNS(DOMString? namespace, DOMString localName);
+    [CEReactions, ImplementedIn=Rust] boolean toggleAttribute(DOMString qualifiedName, optional boolean force);
+    [ImplementedIn=Rust] boolean hasAttribute(DOMString qualifiedName);
+    [ImplementedIn=Rust] boolean hasAttributeNS(DOMString? namespace, DOMString localName);
 
-    Attr? getAttributeNode([FlyString] DOMString qualifiedName);
-    Attr? getAttributeNodeNS([FlyString] DOMString? namespace, [FlyString] DOMString localName);
-    [CEReactions] Attr? setAttributeNode(Attr attr);
-    [CEReactions] Attr? setAttributeNodeNS(Attr attr);
-    [CEReactions] Attr removeAttributeNode(Attr attr);
+    [ImplementedIn=Rust] Attr? getAttributeNode(DOMString qualifiedName);
+    [ImplementedIn=Rust] Attr? getAttributeNodeNS(DOMString? namespace, DOMString localName);
+    [CEReactions, ImplementedIn=Rust] Attr? setAttributeNode(Attr attr);
+    [CEReactions, ImplementedIn=Rust] Attr? setAttributeNodeNS(Attr attr);
+    [CEReactions, ImplementedIn=Rust] Attr removeAttributeNode(Attr attr);
 
-    ShadowRoot attachShadow(ShadowRootInit init);
-    [ImplementedAs=open_shadow_root] readonly attribute ShadowRoot? shadowRoot;
+    [ImplementedIn=Rust] ShadowRoot attachShadow(ShadowRootInit init);
+    [ImplementedIn=Rust] readonly attribute ShadowRoot? shadowRoot;
 
-    readonly attribute CustomElementRegistry? customElementRegistry;
+    [ImplementedIn=Rust] readonly attribute CustomElementRegistry? customElementRegistry;
 
-    Element? closest(DOMString selectors);
-    boolean matches(DOMString selectors);
-    [ImplementedAs=matches] boolean webkitMatchesSelector(DOMString selectors); // legacy alias of .matches
+    [ImplementedIn=Rust] Element? closest(DOMString selectors);
+    [ImplementedIn=Rust] boolean matches(DOMString selectors);
+    [ImplementedIn=Rust, ImplementedAs=matches] boolean webkitMatchesSelector(DOMString selectors); // legacy alias of .matches
 
-    HTMLCollection getElementsByTagName([FlyString] DOMString qualifiedName);
-    HTMLCollection getElementsByTagNameNS([FlyString] DOMString? namespace, [FlyString] DOMString localName);
-    HTMLCollection getElementsByClassName(DOMString classNames);
+    [ImplementedIn=Rust] HTMLCollection getElementsByTagName(DOMString qualifiedName);
+    [ImplementedIn=Rust] HTMLCollection getElementsByTagNameNS(DOMString? namespace, DOMString localName);
+    [ImplementedIn=Rust] HTMLCollection getElementsByClassName(DOMString classNames);
 
-    [CEReactions] Element? insertAdjacentElement(DOMString where, Element element); // legacy
-    undefined insertAdjacentText(DOMString where, DOMString data); // legacy
+    [ImplementedIn=Rust, CEReactions] Element? insertAdjacentElement(DOMString where, Element element); // legacy
+    [ImplementedIn=Rust] undefined insertAdjacentText(DOMString where, DOMString data); // legacy
 };
 
 dictionary ShadowRootInit {
@@ -58,34 +58,24 @@ dictionary ShadowRootInit {
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-parsing-and-serialization
 partial interface Element {
-    [CEReactions] undefined setHTML(DOMString html, optional SetHTMLOptions options = {});
-    [CEReactions] undefined appendHTML(DOMString html, optional SetHTMLOptions options = {});
-    [CEReactions] undefined prependHTML(DOMString html, optional SetHTMLOptions options = {});
-    [CEReactions, ImplementedInBindings] undefined setHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
-    [CEReactions, ImplementedInBindings] undefined appendHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
-    [CEReactions, ImplementedInBindings] undefined prependHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
-    DOMString getHTML(optional GetHTMLOptions options = {});
+    [CEReactions, ImplementedIn=Rust] undefined setHTML(DOMString html, optional SetHTMLOptions options = {});
+    [CEReactions, ImplementedIn=Rust] undefined appendHTML(DOMString html, optional SetHTMLOptions options = {});
+    [CEReactions, ImplementedIn=Rust] undefined prependHTML(DOMString html, optional SetHTMLOptions options = {});
+    [CEReactions, ImplementedIn=Rust] undefined setHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+    [CEReactions, ImplementedIn=Rust] undefined appendHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+    [CEReactions, ImplementedIn=Rust] undefined prependHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+    [ImplementedIn=Rust] DOMString getHTML(optional GetHTMLOptions options = {});
 
     // FIXME: Only the DOMString variant should have the LegacyNullToEmptyString attribute.
-    [CEReactions, LegacyNullToEmptyString, ImplementedInBindings] attribute (TrustedHTML or DOMString) innerHTML;
+    [CEReactions, LegacyNullToEmptyString, ImplementedIn=Rust] attribute (TrustedHTML or DOMString) innerHTML;
     // FIXME: Only the DOMString variant should have the LegacyNullToEmptyString attribute.
-    [CEReactions, LegacyNullToEmptyString, ImplementedInBindings] attribute (TrustedHTML or DOMString) outerHTML;
-    [CEReactions, ImplementedInBindings] undefined insertAdjacentHTML(DOMString position, (TrustedHTML or DOMString) string);
+    [CEReactions, LegacyNullToEmptyString, ImplementedIn=Rust] attribute (TrustedHTML or DOMString) outerHTML;
+    [CEReactions, ImplementedIn=Rust] undefined insertAdjacentHTML(DOMString position, (TrustedHTML or DOMString) string);
 };
 
 dictionary GetHTMLOptions {
     boolean serializableShadowRoots = false;
     sequence<ShadowRoot> shadowRoots = [];
-};
-
-// https://w3c.github.io/pointerlock/#requestPointerLock
-// FIXME: Move this to a proper home when we have a pointerlock spec folder.
-partial interface Element {
-    [ImplementedInBindings] Promise<undefined> requestPointerLock(optional PointerLockOptions options = {});
-};
-
-dictionary PointerLockOptions {
-    boolean unadjustedMovement = false;
 };
 
 Element includes Animatable;

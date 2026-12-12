@@ -9,13 +9,13 @@
 
 use libjs_rust::api::{Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::geolocation::geolocation_coordinates::GeolocationCoordinates;
 
 // https://w3c.github.io/geolocation/#dom-geolocationposition
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct GeolocationPosition {
     coords: Ref<GeolocationCoordinates>,
     #[gc(untraced)]
@@ -42,11 +42,11 @@ impl GeolocationPosition {
         })
     }
 
-    pub(crate) fn coords(&self, _: &mut CallContext) -> WebIdlResult<Ref<GeolocationCoordinates>> {
+    pub(crate) fn coords(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<GeolocationCoordinates>> {
         Ok(self.coords)
     }
 
-    pub(crate) fn timestamp(&self, _: &mut CallContext) -> WebIdlResult<u64> {
+    pub(crate) fn timestamp(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u64> {
         Ok(self.timestamp)
     }
 

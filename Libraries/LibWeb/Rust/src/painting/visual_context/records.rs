@@ -31,6 +31,9 @@ pub struct VisualContextState {
     pub published_compositor_animations: Vec<VisualAnimation>,
     // The boxes whose transform node has an offset path, which depends on the geometry of their containing block.
     pub offset_path_boxes: crate::cow_map::CowSet<NodeSlotId>,
+    pub(crate) backgrounds_clipped_by_other_boxes: crate::cow_map::CowSet<NodeSlotId>,
+    // Subtrees queried by effects whose positioned descendants can escape their clip.
+    pub(crate) positioned_descendants: crate::cow_map::CowMap<NodeSlotId, super::box_build::PositionedDescendants>,
     // What the updates did since a test began tracing them.
     pub(crate) trace: Option<super::trace::VisualContextTrace>,
 }
@@ -96,14 +99,27 @@ pub fn publish_compositor_animations(
     }
 }
 
-// The nodes a box appended, by kind. The chain units end at the box's own accumulated
-// context; the descendant units hold what only descendants record under (the overflow clip).
+/// The box, fragment, or originating cell that limits a background image layer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+pub(crate) enum BackgroundPart {
+    Box,
+    Fragment(usize),
+    InlinePiece(u32),
+    Cell(u32),
+}
+
+pub(crate) type BackgroundContexts = Vec<((BackgroundPart, u8, u8), ContextRef)>;
+
+// The nodes a box appended, by kind. Chain clips end at its own context. Descendant clips hold
+// the overflow clip and the separate branches used to paint attached backgrounds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BoxVisualContextNodeHandles {
     pub spatial: Vec<SpatialNodeIndex>,
     pub chain_clips: Vec<ClipNodeIndex>,
     pub descendant_clips: Vec<ClipNodeIndex>,
     pub effects: Vec<EffectNodeIndex>,
+    // Sorted by part, attachment and background-clip. The nodes themselves are owned by descendant_clips.
+    pub(crate) backgrounds: BackgroundContexts,
 }
 
 pub static EMPTY_BOX_VISUAL_CONTEXT_NODE_HANDLES: BoxVisualContextNodeHandles = BoxVisualContextNodeHandles {
@@ -111,9 +127,25 @@ pub static EMPTY_BOX_VISUAL_CONTEXT_NODE_HANDLES: BoxVisualContextNodeHandles = 
     chain_clips: Vec::new(),
     descendant_clips: Vec::new(),
     effects: Vec::new(),
+    backgrounds: Vec::new(),
 };
 
 impl BoxVisualContextNodeHandles {
+    pub(crate) fn background_context(&self, part: BackgroundPart, attachment: u8, clip_box: u8) -> Option<ContextRef> {
+        self.backgrounds
+            .binary_search_by_key(&(part, attachment, clip_box), |(key, _)| *key)
+            .ok()
+            .map(|index| self.backgrounds[index].1)
+    }
+
+    /// Whether the box owns no node.
+    pub fn is_empty(&self) -> bool {
+        self.spatial.is_empty()
+            && self.chain_clips.is_empty()
+            && self.descendant_clips.is_empty()
+            && self.effects.is_empty()
+    }
+
     pub fn clip_handles(&self) -> impl Iterator<Item = ClipNodeIndex> + '_ {
         self.chain_clips.iter().chain(&self.descendant_clips).copied()
     }
@@ -159,4 +191,41 @@ pub(crate) struct PaintableVisualContextRecord {
     pub owns_geometry_dependent_nodes: bool,
     pub subtree_may_own_geometry_dependent_nodes: bool,
     pub stacking_context: crate::painting::stacking_context::StackingContextFacts,
+}
+
+/// A box's [`PaintableVisualContextRecord`] as its row holds it.
+///
+/// OPTIMIZATION: Almost every box hands its descendants the contexts it inherited, which are the contexts its parent
+///               hands every child. So a row shares the contexts it holds with the rows around it, rather than
+///               holding two copies of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HeldVisualContextRecord {
+    pub inherited_input: std::sync::Arc<DescendantVisualContexts>,
+    pub output_for_descendants: std::sync::Arc<DescendantVisualContexts>,
+    pub owns_geometry_dependent_nodes: bool,
+    pub subtree_may_own_geometry_dependent_nodes: bool,
+    pub stacking_context: crate::painting::stacking_context::StackingContextFacts,
+}
+
+/// The descendant contexts the rows written last hold, the latest first, which the next rows written share where
+/// theirs are the same: a walk writes a box's children right after the box.
+#[derive(Clone, Default)]
+pub(crate) struct SharedDescendantVisualContexts {
+    recent: Vec<std::sync::Arc<DescendantVisualContexts>>,
+}
+
+impl SharedDescendantVisualContexts {
+    const HELD: usize = 8;
+
+    /// `contexts`, shared with the rows written lately that hold the same.
+    pub(crate) fn share(&mut self, contexts: DescendantVisualContexts) -> std::sync::Arc<DescendantVisualContexts> {
+        if let Some(position) = self.recent.iter().position(|held| **held == contexts) {
+            self.recent[..=position].rotate_right(1);
+            return self.recent[0].clone();
+        }
+        let shared = std::sync::Arc::new(contexts);
+        self.recent.truncate(Self::HELD - 1);
+        self.recent.insert(0, shared.clone());
+        shared
+    }
 }

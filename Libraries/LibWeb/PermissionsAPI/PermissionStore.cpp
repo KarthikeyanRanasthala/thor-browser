@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Navigator.h>
@@ -56,7 +54,7 @@ PermissionStore& PermissionStore::the()
 
 extern "C" {
 // Defined in Bindings/Rust/src/permissions_api/exports.rs.
-bool web_rust_permissions_api_update_statuses_of_this_agent(JSVM*, u64 revision, bool store_changed);
+bool web_rust_permissions_api_update_statuses_of_this_agent(u64 revision, bool store_changed);
 }
 
 Optional<PermissionStoreEntry> PermissionStore::get_permission_store_entry(Web::Permissions::PermissionName name, URL::Origin const& key)
@@ -99,6 +97,7 @@ bool PermissionStore::store_snapshot(Web::Permissions::PermissionSnapshot const&
 
     if (!m_defaults_revision.has_value() || snapshot.revision > *m_defaults_revision) {
         m_defaults_revision = snapshot.revision;
+        m_camera_default = snapshot.camera_default;
         m_geolocation_default = snapshot.geolocation_default;
         m_microphone_default = snapshot.microphone_default;
         m_notifications_default = snapshot.notifications_default;
@@ -128,7 +127,7 @@ void PermissionStore::apply_snapshot(Web::Permissions::PermissionSnapshot snapsh
     if (notify == Notify::No)
         return;
 
-    if (!web_rust_permissions_api_update_statuses_of_this_agent(JS::HostABI::vm_to_abi(JS::VM::the()), snapshot.revision, changed))
+    if (!web_rust_permissions_api_update_statuses_of_this_agent(snapshot.revision, changed))
         return;
 
     // Only a window agent has documents.
@@ -136,8 +135,8 @@ void PermissionStore::apply_snapshot(Web::Permissions::PermissionSnapshot snapsh
         return;
 
     // A document whose microphone permission went away loses its live microphone tracks.
-    for (auto navigable : HTML::all_local_navigables()) {
-        auto document = navigable->active_document();
+    for (auto& navigable : HTML::all_local_navigables()) {
+        auto document = navigable.active_document();
         if (!document || !document->window())
             continue;
         if (auto navigator = document->window()->navigator_if_created(); navigator) {
@@ -152,6 +151,8 @@ Web::Permissions::EffectiveState PermissionStore::state_for(Web::Permissions::Pe
     // NB: The caller holds the lock.
     auto default_state = [&] {
         switch (name) {
+        case Web::Permissions::PermissionName::Camera:
+            return m_camera_default;
         case Web::Permissions::PermissionName::Geolocation:
             return m_geolocation_default;
         case Web::Permissions::PermissionName::Microphone:

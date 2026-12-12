@@ -53,7 +53,13 @@ static DecoderErrorOr<void> verify_library_layout(FFmpegFunctions const& functio
 static void resolve_codec_ids(FFmpegFunctions& functions)
 {
     for (auto codec_id : all_codec_ids) {
-        auto const* bundled_descriptor = avcodec_descriptor_get(ffmpeg_codec_id_from_media_codec_id(codec_id));
+        // A codec that FFmpeg doesn't decode, such as raw YUV, has no ID in either library.
+        auto bundled_codec_id = ffmpeg_codec_id_from_media_codec_id(codec_id);
+        if (bundled_codec_id == AV_CODEC_ID_NONE) {
+            functions.codec_ids[to_underlying(codec_id)] = AV_CODEC_ID_NONE;
+            continue;
+        }
+        auto const* bundled_descriptor = FFmpegFunctions::bundled().avcodec_descriptor_get(bundled_codec_id);
         VERIFY(bundled_descriptor != nullptr);
         auto const* descriptor = functions.avcodec_descriptor_get_by_name(bundled_descriptor->name);
         functions.codec_ids[to_underlying(codec_id)] = descriptor != nullptr ? descriptor->id : AV_CODEC_ID_NONE;
@@ -150,11 +156,6 @@ bool SystemFFmpeg::provides_decoder_missing_from_bundle() const
     return any_of(all_codec_ids, [&](CodecID codec_id) {
         return bundled.avcodec_find_decoder(bundled.ffmpeg_codec_id(codec_id)) == nullptr && has_decoder(codec_id);
     });
-}
-
-bool SystemFFmpeg::shares_bundled_struct_layouts() const
-{
-    return m_functions->avcodec_version() >> 16 == LIBAVCODEC_VERSION_MAJOR && m_functions->avutil_version() >> 16 == LIBAVUTIL_VERSION_MAJOR;
 }
 
 }

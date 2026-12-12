@@ -4,9 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Fetching/NetworkObserverHooks.h>
 #include <LibGC/Function.h>
 #include <LibGC/Heap.h>
+#include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/Fetch/Fetching/FetchEventSink.h>
+#include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
@@ -14,7 +17,8 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/WebIDL/DOMException.h>
+#include <LibWeb/ServiceWorker/HandleFetch.h>
+#include <LibWeb/WebDriver/BiDi/Network.h>
 
 namespace Web::Fetch::Fetching {
 
@@ -71,7 +75,7 @@ static void transmit_null_request_body(GC::Ref<Infrastructure::FetchController> 
     //    fetchParams’s process request end-of-body and fetchParams’s task destination.
     if (!controller->algorithms()->process_request_end_of_body())
         return;
-    Infrastructure::queue_fetch_task(controller, controller->task_destination(), GC::create_function(GC::Heap::the(), GC::captures(controller), [](auto& controller) {
+    controller->queue_fetch_task(GC::create_function(GC::Heap::the(), GC::captures(controller), [](auto& controller) {
         controller->algorithms()->process_request_end_of_body()->function()();
     }));
 }
@@ -85,18 +89,17 @@ static void read_request_body_stream(GC::Ref<Infrastructure::FetchController> co
         return;
 
     auto const& task_destination = controller->task_destination();
-    auto& realm = HTML::relevant_realm(*task_destination.get<GC::Ref<JS::Object>>());
+    auto& settings_object = *task_destination.get<GC::Ref<HTML::EnvironmentSettingsObject>>();
 
     // 3. Let processBodyError given e be these steps:
-    auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(realm, controller), [](auto& realm, auto& controller, JS::Value error) {
+    auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(settings_object, controller), [](auto& settings_object, auto& controller, Streams::StreamError error) {
         // 1. If fetchParams is canceled, then abort these steps.
         if (controller->control_block().is_canceled())
             return;
 
         // 2. If e is an "AbortError" DOMException, then abort fetchParams’s controller.
-        auto const* exception = error.is_object() ? Bindings::dom_exception_from_object(error.as_object()) : nullptr;
-        if (exception && exception->name() == "AbortError"_utf16_fly_string)
-            controller->abort(realm, {});
+        if (error == Streams::StreamError::AbortError)
+            controller->abort(settings_object);
         // 3. Otherwise, terminate fetchParams’s controller.
         else
             controller->terminate();
@@ -111,7 +114,7 @@ static void read_request_body_stream(GC::Ref<Infrastructure::FetchController> co
     auto process_end_of_body_steps = GC::create_function(GC::Heap::the(), GC::captures(controller), [](auto& controller) {
         process_end_of_body(controller);
     });
-    HTML::TemporaryExecutionContext const execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+    HTML::TemporaryExecutionContext const execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
     request_body_reader->body->incrementally_read_loop(request_body_reader->reader, task_destination, process_body_chunk_steps, process_end_of_body_steps, process_body_error);
 }
 
@@ -124,12 +127,19 @@ static void drain_request_body_stream(GC::Ref<Infrastructure::FetchController> c
         return;
 
     auto const& task_destination = controller->task_destination();
-    auto& realm = HTML::relevant_realm(*task_destination.get<GC::Ref<JS::Object>>());
+    auto& settings_object = *task_destination.get<GC::Ref<HTML::EnvironmentSettingsObject>>();
     auto ignore_chunk = GC::create_function(GC::Heap::the(), [](ByteBuffer) { });
     auto ignore_end_of_body = GC::create_function(GC::Heap::the(), [] { });
-    auto ignore_error = GC::create_function(GC::Heap::the(), [](JS::Value) { });
-    HTML::TemporaryExecutionContext const execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+    auto ignore_error = GC::create_function(GC::Heap::the(), [](Streams::StreamError) { });
+    HTML::TemporaryExecutionContext const execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
     request_body_reader->body->incrementally_read_loop(request_body_reader->reader, task_destination, ignore_chunk, ignore_end_of_body, ignore_error);
+}
+
+void report_response_completed_to_observers(Infrastructure::FetchController& controller, Infrastructure::Response const& response, Infrastructure::FetchTimingInfo const& timing_info)
+{
+    if (!WebDriver::BiDi::network_events_enabled())
+        return;
+    WebDriver::BiDi::network_response_completed(controller, observed_response(response), timing_info);
 }
 
 void FetchEventSink::handle_event(Engine::EngineEvent event)
@@ -143,8 +153,11 @@ void FetchEventSink::handle_event(Engine::EngineEvent event)
     GC::Ref controller = *found_controller;
 
     event.visit(
+        [&](Engine::Event::ResponseDelivery& delivery) {
+            finish_fetch_response_handover(controller, move(delivery));
+        },
         [&](Engine::Event::RequestBodyProgress const& progress) {
-            Infrastructure::queue_fetch_task(controller, controller->task_destination(), GC::create_function(GC::Heap::the(), GC::captures(controller, progress.length), [](auto& controller, auto& length) {
+            controller->queue_fetch_task(GC::create_function(GC::Heap::the(), GC::captures(controller, progress.length), [](auto& controller, auto& length) {
                 process_body_chunk(controller, length);
             }));
         },
@@ -153,7 +166,7 @@ void FetchEventSink::handle_event(Engine::EngineEvent event)
                 transmit_null_request_body(controller);
                 return;
             }
-            Infrastructure::queue_fetch_task(controller, controller->task_destination(), GC::create_function(GC::Heap::the(), GC::captures(controller), [](auto& controller) {
+            controller->queue_fetch_task(GC::create_function(GC::Heap::the(), GC::captures(controller), [](auto& controller) {
                 process_end_of_body(controller);
             }));
         },
@@ -163,11 +176,39 @@ void FetchEventSink::handle_event(Engine::EngineEvent event)
         [&](Engine::Event::RequestBodySentFromSource const&) {
             drain_request_body_stream(controller);
         },
-        [&](Engine::Event::NetworkActivity const& network_activity) {
-            controller->page()->did_receive_network_activity(network_activity);
+        [&](Engine::Event::TransportActivity const& activity) {
+            controller->page()->did_receive_network_activity(activity);
+        },
+        [&](Engine::Event::FetchNetworkActivity const& activity) {
+            if (!activity.cors_preflight_id.has_value())
+                controller->set_observed_request(activity.request);
+            WebDriver::BiDi::receive_network_activity(controller, activity);
+        },
+        [&](Engine::Event::ViolationReport const& report) {
+            ContentSecurityPolicy::report_a_violation_of_a_request(controller->settings_object(), report.violation);
         },
         [&](Engine::Event::RequestTransmissionEnded const& ended) {
             controller->control_block().settle_network_phases(ended.network_phases);
+        },
+        [&](Engine::Event::HandleFetch& offer) {
+            // https://fetch.spec.whatwg.org/#concept-http-fetch
+            // 3.4. Let fetchResponse be the result of invoking handle fetch for requestForServiceWorker, with
+            //      fetchParams’s controller and fetchParams’s cross-origin isolated capability.
+            auto on_complete = GC::create_function(GC::Heap::the(), GC::captures(controller, offer.continuation_id), [](auto& controller, auto& continuation_id, RefPtr<Infrastructure::Response> response) {
+                // NB: The cancel steps stay, to cancel the body of the response that handle fetch returned.
+                auto fetch_id = controller->started_fetch_id();
+                if (!fetch_id.has_value())
+                    return;
+                controller->started_fetch_executor().post(Engine::Command::ResolveHandleFetch {
+                    .fetch_id = *fetch_id,
+                    .continuation_id = continuation_id,
+                    .response = move(response),
+                });
+            });
+            // NB: A fetch that was stopped, aborted or terminated meanwhile has resolved its wait already.
+            if (!controller->control_block().is_ongoing())
+                return;
+            controller->set_handle_fetch_cancel_steps(ServiceWorker::handle_fetch(controller->page(), move(offer.fetch_params), move(offer.request), on_complete));
         },
         [&](Engine::Event::EndOfBody const& end_of_body) {
             controller->did_end_body(end_of_body);
@@ -176,7 +217,6 @@ void FetchEventSink::handle_event(Engine::EngineEvent event)
             m_fetch_ended = true;
             controller->did_end_fetch();
         },
-        [](Engine::Event::ResponseDelivery const&) { VERIFY_NOT_REACHED(); },
         [](Engine::Event::ConsumeBodyResult const&) { VERIFY_NOT_REACHED(); },
         [](Engine::Event::BodyChannelReadable const&) { VERIFY_NOT_REACHED(); },
         [](Engine::Event::DeliveryEnd const&) { VERIFY_NOT_REACHED(); },

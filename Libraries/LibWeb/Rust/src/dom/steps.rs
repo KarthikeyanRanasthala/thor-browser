@@ -1,0 +1,808 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! Which nodes the insertion steps, the removing steps and the moving steps have nothing to do for, read from the cores,
+//! so that the DOM algorithms in Rust do not call into C++ to run them.
+//!
+//! Most nodes that join, leave or move within a tree that is not connected are text, comments and elements of classes
+//! whose steps only keep state that is about connected trees: the style engine's records, the document's registries,
+//! focus, fullscreen, animations, custom element reactions. What is left for them is inherited state, which a node
+//! takes from its parent wherever its tree is: whether it is editable, inert, or inside a blocking wheel event handler.
+//! When none of that changes either, the steps are skipped. The editable flag, which the cores keep, is written here
+//! instead.
+//!
+//! The steps are those of DOM::Node, DOM::Element and HTML::HTMLElement. The steps a class adds of its own, or that a
+//! form-associated, body or frameset element has, its NODE_CLASS_HAS_* bits say (see node_class.rs), which
+//! DOM/NodeClassSteps.cpp works out from the class's overrides, and where it also makes sure that character data and
+//! doctypes add none. A form-associated custom element has ELEMENT_IS_FORM_ASSOCIATED_CUSTOM. What the steps do for a
+//! node that is not connected, and why that is nothing under the conditions below:
+//!
+//! - Node::inserted() sets the node's connected flag from its parent's, which is false, and it is already false. What
+//!   it records for the style engine and the page, and the paint facts it publishes, are for a connected node or a node
+//!   with an identity in the style engine, which is only ever given to a connected node. The editable flag is
+//!   inherited from the parent unless the element has a contenteditable state of its own, and the blocking wheel event
+//!   handler state is only worked out in a document that may have such a handler.
+//! - Node::removed_from() clears the connected flag, which is clear, and the editable flag, and does the rest for a
+//!   connected parent, a shadow root, or the focused area of the document, which is connected.
+//! - Element::inserted() does its work for a connected element, besides settling the counter style scope of a shadow
+//!   host. Element::removed_from() does its work for an element whose old root is connected, besides taking an element
+//!   with an ID out of the shadow root it left, settling the counter style scope of a shadow host, and clearing the
+//!   styles of the element and its synthetic pseudo-elements. An element only takes a style while it has an identity in
+//!   the style engine, and drops it in the removing steps that run as it disconnects. Fullscreen elements and the
+//!   animations it plays or cancels are connected.
+//! - HTMLElement::inserted() and HTMLElement::removed_from() also make the subtree inert, or no longer inert, if the
+//!   nearest HTML element of the parent is inert, which the cores tell. A popover that shows is connected.
+//! - Node::moved_from() recomputes the editable flag and the blocking wheel event handler state as Node::inserted()
+//!   does, and publishes the paint facts of a node with an identity in the style engine. Element::moved_from() does
+//!   its work for a connected element, a shadow host, and the element a move starts from, whose subtree's
+//!   form-associated elements it repositions in their forms. HTMLElement::moved_from() makes an element inert, or no
+//!   longer inert, where it is not inert and the nearest HTML element of its new parent is, or the other way around.
+//! - What runs the steps also enqueues custom element reactions for connected elements, see insert.rs and remove.rs, and
+//!   cancels the animations of elements the style engine tracked, which are connected.
+
+use core::cell::OnceCell;
+
+use super::element_core::Attribute;
+use super::element_core::ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION;
+use super::element_core::ELEMENT_HAS_CONTENT_EDITABLE_STATE;
+use super::element_core::ELEMENT_IS_FORM_ASSOCIATED_CUSTOM;
+use super::element_core::ELEMENT_IS_INERT;
+use super::element_core::ELEMENT_MAY_HAVE_SYNTHETIC_PSEUDO_ELEMENTS;
+use super::element_core::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY;
+use super::hooks::IsSubtreeRoot;
+use super::hooks::RemovalFacts;
+use super::node_class::NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS;
+use super::node_class::NODE_CLASS_HAS_INSERTION_STEPS;
+use super::node_class::NODE_CLASS_HAS_MOVING_STEPS;
+use super::node_class::NODE_CLASS_HAS_POST_CONNECTION_STEPS;
+use super::node_class::NODE_CLASS_HAS_REMOVING_STEPS;
+use super::node_class::NodeClassId;
+use super::node_core::NodePointer;
+use super::node_core::NodeType;
+use super::node_ref::NodeRef;
+use super::prefix::CONTENT_EDITABLE_STATE_INHERIT;
+use super::prefix::CUSTOM_ELEMENT_STATE_UNCUSTOMIZED;
+use super::qualified_name::LOCAL_NAME_IS_BDI;
+use super::qualified_name::LOCAL_NAME_IS_READ_BY_CONNECTING_ELEMENT;
+
+/// Whether the node's class has no insertion or removing steps beyond those of every node, which is so for the nodes
+/// that are no element, document, DocumentFragment or Attr.
+#[inline(always)]
+fn is_character_data_or_doctype(node: NodeRef) -> bool {
+    matches!(
+        node.node_type(),
+        NodeType::TEXT_NODE
+            | NodeType::CDATA_SECTION_NODE
+            | NodeType::PROCESSING_INSTRUCTION_NODE
+            | NodeType::COMMENT_NODE
+            | NodeType::DOCUMENT_TYPE_NODE
+    )
+}
+
+/// Whether the nearest inclusive ancestor of `node` that is an HTML element, looking past a shadow root to its host, is
+/// inert, as nearest_html_element_is_inert() in HTMLElement.cpp works it out.
+fn nearest_html_element_is_inert(node: NodeRef) -> bool {
+    let mut current = Some(node);
+    while let Some(node) = current {
+        if node.class_id().is_a(NodeClassId::HTMLElement) {
+            let core = node.element_core().expect("an HTML element is an element");
+            return core.flags() & ELEMENT_IS_INERT != 0;
+        }
+        // NB: A node connected to a document blocked by a modal dialog is inert, whether or not an HTML element is above
+        //     it.
+        if node.node_type() == NodeType::DOCUMENT_NODE {
+            return crate::html::dialog::document_is_blocked_by_a_modal_dialog(node);
+        }
+        current = node.parent_or_shadow_host();
+    }
+    false
+}
+
+/// Whether `element`, which is not connected, has none of the steps `class_steps` beyond those of every element and
+/// every HTML element, and those have nothing to do for it, with the nearest HTML element of the old or new parent
+/// deciding its inertness, which `parent_is_inert` answers, besides what the steps would do to the editable flag.
+#[inline(always)]
+fn element_steps_do_nothing(
+    element: NodeRef,
+    parent_is_inert: impl FnOnce() -> bool,
+    class_steps: u16,
+    extra_flags: u8,
+) -> bool {
+    let Some(core) = element.element_core() else {
+        return false;
+    };
+    if element.class_id().steps() & class_steps != 0 {
+        return false;
+    }
+    let flags = core.flags();
+    if flags & (ELEMENT_IS_FORM_ASSOCIATED_CUSTOM | ELEMENT_HAS_CONTENT_EDITABLE_STATE | extra_flags) != 0
+        || core.shadow_root().is_some()
+    {
+        return false;
+    }
+    !element.class_id().is_a(NodeClassId::HTMLElement) || !parent_is_inert()
+}
+
+/// Whether the insertion steps with `node`, which is in a subtree that has just joined its parent's children, and the
+/// steps of inserting nodes that come with them, have nothing to do. If so, does what they would do to the editable
+/// flag, which is to clear it. See the module documentation.
+/// https://dom.spec.whatwg.org/#concept-node-insert-ext
+pub(super) fn insertion_steps_do_nothing(node: NodeRef) -> bool {
+    // NB: A shadow root, which has no parent, takes its connectedness from its host and has steps of its own.
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    if node.is_connected() || parent.is_connected() || parent.core().is_in_editable_subtree() {
+        return false;
+    }
+    if node.core().style_node_id().is_some() || node.document_core().may_have_blocking_wheel_event_listener() {
+        return false;
+    }
+    // NB: The post-connection steps of a node are only collected where its insertion steps run.
+    if !is_character_data_or_doctype(node)
+        && !element_steps_do_nothing(
+            node,
+            || nearest_html_element_is_inert(parent),
+            NODE_CLASS_HAS_INSERTION_STEPS | NODE_CLASS_HAS_POST_CONNECTION_STEPS,
+            0,
+        )
+    {
+        return false;
+    }
+    node.core().set_in_editable_subtree(false);
+    true
+}
+
+/// What the tests for the nodes of a subtree that has just connected inside the scope of the callback for the DOM's
+/// insertions into a connected parent (see RustDOMHooks::inserted_into_connected_children() in DOM/Node.cpp) read that
+/// is the same for every node of the subtree: the root of the tree it joined, what the content blocker has, facts of
+/// the node document, which every node of the subtree shares, and whether the arrival of the subtree's root is
+/// recorded.
+///
+/// NB: Only C++ changes the facts of the document, so the walk over the subtree works them out again after each call it
+///     makes into C++, see run_insertion_steps_for_subtree() in insert.rs.
+#[derive(Clone, Copy)]
+pub(super) struct ConnectingSubtreeFacts {
+    /// The root of the tree the subtree joined, where it is no shadow root. A node of the subtree whose root is another
+    /// one is in a shadow tree.
+    tree_root: Option<NodePointer>,
+    /// Whether the content blocker has cosmetic rules.
+    content_blocker_has_cosmetic_rules: bool,
+    /// Whether the document may have no blocking wheel event handler, and a connecting node that waits to arrive with
+    /// its parent element needs no arrival of its own recorded.
+    document_lets_nodes_arrive_with_parent_elements: bool,
+    /// Whether an element with auto directionality has ever been connected in the document.
+    document_has_element_with_auto_directionality: bool,
+    /// Whether the root of the subtree was recorded as waiting to arrive as it connected, see
+    /// RustDOMHooks::inserted_into_connected_children() in DOM/Node.cpp. The walk reads it before it calls into C++.
+    subtree_root_waits_to_arrive: bool,
+}
+
+impl ConnectingSubtreeFacts {
+    /// The facts for the subtree that `node`, which has just connected, heads, where the content blocker has cosmetic
+    /// rules if `content_blocker_has_cosmetic_rules` says so, and `node` was recorded as waiting to arrive as it
+    /// connected if `subtree_root_waits_to_arrive` says so.
+    pub(super) fn of(
+        node: NodeRef,
+        content_blocker_has_cosmetic_rules: bool,
+        subtree_root_waits_to_arrive: bool,
+    ) -> Self {
+        let root = node.root();
+        let document = node.document_core();
+        Self {
+            tree_root: (!root.is_shadow_root()).then_some(root.pointer()),
+            content_blocker_has_cosmetic_rules,
+            document_lets_nodes_arrive_with_parent_elements: !document.may_have_blocking_wheel_event_listener()
+                && document.arrivals_wait_with_parent_elements(),
+            document_has_element_with_auto_directionality: document.has_element_with_auto_directionality(),
+            subtree_root_waits_to_arrive,
+        }
+    }
+
+    /// Whether `node`, a node of the subtree, is in no shadow tree: its root is the root of the tree the subtree joined,
+    /// which is no shadow root. A node whose root is another one is taken to be in a shadow tree.
+    #[inline(always)]
+    fn is_in_no_shadow_tree(&self, node: NodeRef) -> bool {
+        self.tree_root.is_some_and(|tree_root| node.core().root() == tree_root)
+    }
+}
+
+/// Whether the insertion steps with `node`, which is below the root of a subtree that has just connected and whose
+/// insertion steps the callback for the DOM's insertions into a connected parent serves (see
+/// RustDOMHooks::inserted_into_connected_children() in DOM/Node.cpp), have nothing to do because it is a Text node.
+/// `facts` are those of the subtree.
+///
+/// The insertion steps of a Text node are those of every node, Node::inserted() in DOM/Node.cpp, and what the callback
+/// that runs them does besides is for elements and shadow roots. For a Text node below the root of such a subtree:
+///
+/// - The page heard of the change from the root.
+/// - The editable flag is recomputed where the node or its parent is in an editable subtree, and the blocking wheel
+///   event handler state is only worked out in a document that may have such a handler.
+/// - A node without an identity in the style engine records its arrival, unless it waits to arrive with its parent, an
+///   element without an identity, while the style engine notes arrivals, has no deferred geometry transaction, and has
+///   no children waiting in a display:none subtree, which the document's core tells.
+/// - It records the emptiness of a parent element with an identity, and has the dir=auto ancestors of the parent
+///   resolve their directionality again, which a document where no element with auto directionality has ever been
+///   connected has none of.
+/// - It publishes paint facts for a node with an identity in the style engine only.
+/// - It publishes the focused text control state of a node in a shadow tree only.
+///
+/// https://dom.spec.whatwg.org/#concept-node-insert-ext
+pub(super) fn connecting_text_insertion_steps_do_nothing(node: NodeRef, facts: &ConnectingSubtreeFacts) -> bool {
+    if node.node_type() != NodeType::TEXT_NODE || node.core().style_node_id().is_some() {
+        return false;
+    }
+    if !facts.document_lets_nodes_arrive_with_parent_elements || facts.document_has_element_with_auto_directionality {
+        return false;
+    }
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    if parent.element_core().is_none() || parent.core().style_node_id().is_some() {
+        return false;
+    }
+    if node.core().is_in_editable_subtree() || parent.core().is_in_editable_subtree() {
+        return false;
+    }
+    facts.is_in_no_shadow_tree(node)
+}
+
+/// Whether the attribute is one whose local name the insertion steps of an HTML element read as it connects, see
+/// LOCAL_NAME_IS_READ_BY_CONNECTING_ELEMENT.
+#[inline(always)]
+fn is_attribute_read_by_connecting_element(attribute: &Attribute) -> bool {
+    attribute.name().parts().local_name_facts() & LOCAL_NAME_IS_READ_BY_CONNECTING_ELEMENT != 0
+}
+
+/// Whether the insertion steps with `node`, which is in a subtree that has just connected and whose insertion steps the
+/// callback for the DOM's insertions into a connected parent serves (see
+/// RustDOMHooks::inserted_into_connected_children() in DOM/Node.cpp), have nothing to do because it is a plain HTML
+/// element. `facts` are those of the subtree, see ConnectingSubtreeFacts, and `is_subtree_root` says whether `node` is
+/// the root of the subtree.
+///
+/// The insertion steps of an HTML element whose class has none of its own are those of DOM::Node, DOM::Element,
+/// HTML::HTMLOrSVGOrMathMLElement and HTML::HTMLElement, after which insert.rs does the steps of custom
+/// elements. They do the same for the root of such a subtree as for an element below it, but for the page and
+/// the arrival, as said below. For a connected HTML element in such a subtree:
+///
+/// - The page hears of the change from the callback, for the root alone, before the insertion steps would run.
+/// - The editable flag is recomputed where the element or its parent is in an editable subtree, or the element's
+///   contenteditable attribute is in a state other than "inherit", and the blocking wheel event handler state is only
+///   worked out in a document that may have such a handler.
+/// - An element without an identity in the style engine records its arrival, unless it waits to arrive with its parent,
+///   an element without an identity, or it is the root and was recorded as waiting to arrive as it connected, while the
+///   style engine notes arrivals, has no deferred geometry transaction, and has no children waiting in a display:none
+///   subtree, which the document's core tells. A slot also has its parent's style invalidated.
+/// - It publishes paint facts for an element with an identity in the style engine only.
+/// - It publishes the focused text control state of a node in a shadow tree only.
+/// - It checks the declarations of a style attribute that awaits its Content Security Policy check, which only an
+///   element with a style attribute has, notes a dirty style attribute, and brings in the MathML and SVG user agent
+///   style sheets for an element that is no HTML element. It notes auto directionality, which only a bdi element or an
+///   element with a dir attribute can have, registers an ID or a name attribute, and has the content blocker look at an
+///   ID or classes where it has cosmetic rules.
+/// - It plays or cancels the CSS animations and transitions of an element that has animations.
+/// - It settles the counter style scope of a shadow host.
+/// - It acts on the nonce and autofocus attributes.
+/// - It makes the subtree inert where the nearest HTML element of the parent is inert, and runs the insertion steps of a
+///   form-associated element, whose class has the bits of them, or of a form-associated custom element.
+/// - The steps of custom elements do nothing for an uncustomized element that uses its document's effective global
+///   custom element registry.
+///
+/// https://dom.spec.whatwg.org/#concept-node-insert-ext
+pub(super) fn connecting_element_insertion_steps_do_nothing(
+    node: NodeRef,
+    facts: &ConnectingSubtreeFacts,
+    is_subtree_root: bool,
+) -> bool {
+    if !facts.document_lets_nodes_arrive_with_parent_elements {
+        return false;
+    }
+    let Some(prefix) = node.html_element_prefix() else {
+        return false;
+    };
+    let class_id = node.class_id();
+    if class_id.steps() & (NODE_CLASS_HAS_INSERTION_STEPS | NODE_CLASS_HAS_POST_CONNECTION_STEPS) != 0
+        || class_id.is_a(NodeClassId::HTMLSlotElement)
+    {
+        return false;
+    }
+    let Some(core) = node.element_core() else {
+        return false;
+    };
+    let element_flags = core.flags();
+    if element_flags & ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY == 0
+        || element_flags & ELEMENT_IS_FORM_ASSOCIATED_CUSTOM != 0
+        || prefix.element.custom_element_state.get() != CUSTOM_ELEMENT_STATE_UNCUSTOMIZED
+        || prefix.content_editable_state() != CONTENT_EDITABLE_STATE_INHERIT
+    {
+        return false;
+    }
+    if node.core().style_node_id().is_some() || node.core().is_in_editable_subtree() {
+        return false;
+    }
+    if core.shadow_root().is_some() || core.style_attribute_is_dirty() || core.id().is_some() {
+        return false;
+    }
+    if facts.content_blocker_has_cosmetic_rules && !core.classes().is_empty() {
+        return false;
+    }
+    if core.qualified_name().parts().local_name_facts() & LOCAL_NAME_IS_BDI != 0
+        || core.attributes().iter().any(is_attribute_read_by_connecting_element)
+    {
+        return false;
+    }
+    // SAFETY: The prefix is that of a live element, and nothing calls into C++ while it is read.
+    if unsafe { prefix.element.has_animations() } {
+        return false;
+    }
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let arrival_is_recorded = match is_subtree_root {
+        true => facts.subtree_root_waits_to_arrive,
+        false => parent.element_core().is_some() && parent.core().style_node_id().is_none(),
+    };
+    if !arrival_is_recorded || parent.core().is_in_editable_subtree() {
+        return false;
+    }
+    facts.is_in_no_shadow_tree(node) && !nearest_html_element_is_inert(parent)
+}
+
+/// What the tests for the nodes of a subtree that has just left its parent read that is the same for every node of the
+/// subtree: whether the tree it left is connected, the inertness of the nearest HTML element of the parent, and a fact
+/// of the document of the parent, whose dir=auto elements the removal of a Text node in the subtree concerns. Script
+/// that the removing steps run can adopt the subtree into another document, whose facts would not tell.
+///
+/// NB: Only C++ changes these, so the walk over the subtree works them out again after each call it makes into C++, see
+///     run_removing_steps_for_subtree() in remove.rs.
+pub(super) struct RemovalSubtreeFacts {
+    /// The parent the subtree left.
+    parent: NodeRef,
+    /// Whether the parent the subtree left, or the root of the parent, is connected.
+    parent_or_parent_root_is_connected: bool,
+    /// Whether the nearest HTML element of the parent is inert, which is only worked out the first time an element of
+    /// the subtree reads it, as character data and doctypes never do.
+    nearest_html_element_of_parent_is_inert: OnceCell<bool>,
+    /// Whether an element with auto directionality has ever been connected in the document of the parent.
+    document_has_element_with_auto_directionality: bool,
+}
+
+impl RemovalSubtreeFacts {
+    /// The facts for a subtree that has just left `parent`, whose root is `parent_root`.
+    pub(super) fn of(parent: NodeRef, parent_root: NodeRef) -> Self {
+        Self {
+            parent,
+            parent_or_parent_root_is_connected: parent.is_connected() || parent_root.is_connected(),
+            nearest_html_element_of_parent_is_inert: OnceCell::new(),
+            document_has_element_with_auto_directionality: parent
+                .document_core()
+                .has_element_with_auto_directionality(),
+        }
+    }
+
+    /// Whether the nearest HTML element of the parent the subtree left is inert.
+    fn nearest_html_element_of_parent_is_inert(&self) -> bool {
+        *self
+            .nearest_html_element_of_parent_is_inert
+            .get_or_init(|| nearest_html_element_is_inert(self.parent))
+    }
+}
+
+/// Whether the removing steps with `node`, which is in a subtree that has just left its parent, with the facts of the
+/// subtree `facts`, have nothing to do, and the steps of removing a node that come with them, for a subtree the style
+/// engine did not track. If so, does what they would do to the editable flag, which is to clear it. See the module
+/// documentation.
+/// https://dom.spec.whatwg.org/#concept-node-remove-ext
+pub(super) fn removing_steps_do_nothing(node: NodeRef, facts: &RemovalSubtreeFacts) -> bool {
+    if node.is_connected() || facts.parent_or_parent_root_is_connected {
+        return false;
+    }
+    if node.core().style_node_id().is_some() {
+        return false;
+    }
+    if !is_character_data_or_doctype(node)
+        && !element_steps_do_nothing(
+            node,
+            || facts.nearest_html_element_of_parent_is_inert(),
+            NODE_CLASS_HAS_REMOVING_STEPS,
+            // NB: The removing steps of an inert HTML element work out its inertness again where it might have taken
+            //     it from where it was.
+            ELEMENT_MAY_HAVE_SYNTHETIC_PSEUDO_ELEMENTS | ELEMENT_IS_INERT,
+        )
+    {
+        return false;
+    }
+    node.core().set_in_editable_subtree(false);
+    true
+}
+
+/// Whether the removing steps with `node`, which is in a subtree that has just left its parent, with the facts of the
+/// subtree `facts`, and the steps of removing a node that come with them, have nothing to do because it is character
+/// data or a doctype that is not connected, in a subtree the style engine may have tracked. If so, does what the steps
+/// would do to the editable flag, which is to clear it.
+///
+/// The removing steps of such a node are those of every node, Node::removed_from() in DOM/Node.cpp, which clears the
+/// connected flag, which is clear, and the editable flag. It has the dir=auto ancestors of the connected parent a Text
+/// node left resolve their directionality again, which a document where no element with auto directionality has ever
+/// been connected has none of. It moves the focus off the node where it is the focused area of the document, which only
+/// an element ever is. What the callback that runs the steps does besides is for elements.
+/// https://dom.spec.whatwg.org/#concept-node-remove-ext
+pub(super) fn character_data_removing_steps_do_nothing(node: NodeRef, facts: &RemovalSubtreeFacts) -> bool {
+    if !is_character_data_or_doctype(node) || node.is_connected() {
+        return false;
+    }
+    if matches!(node.node_type(), NodeType::TEXT_NODE | NodeType::CDATA_SECTION_NODE)
+        && facts.document_has_element_with_auto_directionality
+    {
+        return false;
+    }
+    node.core().set_in_editable_subtree(false);
+    true
+}
+
+/// Whether the moving steps with `node`, which is in a subtree that has just been moved, and isSubtreeRoot
+/// `is_subtree_root`, and the custom element reaction that comes with them, have nothing to do. If so, does what the
+/// steps would do to the editable flag, which is to clear it. See the module documentation.
+/// https://dom.spec.whatwg.org/#move
+pub(super) fn moving_steps_do_nothing(node: NodeRef, is_subtree_root: IsSubtreeRoot) -> bool {
+    // NB: A shadow root, which has no parent, takes its editability from its host.
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    if node.is_connected() || parent.is_connected() || parent.core().is_in_editable_subtree() {
+        return false;
+    }
+    if node.core().style_node_id().is_some() || node.document_core().may_have_blocking_wheel_event_listener() {
+        return false;
+    }
+    if !is_character_data_or_doctype(node) {
+        // NB: The moving steps of the element a move starts from reposition the form-associated elements of its
+        //     subtree in the lists of their forms.
+        if is_subtree_root == IsSubtreeRoot::Yes {
+            return false;
+        }
+        // NB: An inert HTML element stops being inert when its new parent is not.
+        if !element_steps_do_nothing(
+            node,
+            || nearest_html_element_is_inert(parent),
+            NODE_CLASS_HAS_MOVING_STEPS,
+            ELEMENT_IS_INERT,
+        ) {
+            return false;
+        }
+    }
+    node.core().set_in_editable_subtree(false);
+    true
+}
+
+/// Whether `node` or a shadow-including descendant of it has an identity in the style engine.
+#[inline]
+fn shadow_including_subtree_has_style_node(node: NodeRef) -> bool {
+    if node.core().style_node_id().is_some() {
+        return true;
+    }
+    if node.shadow_root().is_some_and(shadow_including_subtree_has_style_node) {
+        return true;
+    }
+    let mut child = node.first_child();
+    while let Some(current) = child {
+        if shadow_including_subtree_has_style_node(current) {
+            return true;
+        }
+        child = current.next_sibling();
+    }
+    false
+}
+
+/// Whether the steps of removing `node`, which has just left its parent, that hooks::after_removal_unlink() runs with
+/// `facts` have nothing to do:
+///
+/// - Only the boxes of nodes that have an identity in the style engine have style records to pin, which is done for a
+///   subtree that was not connected.
+/// - Only a subtree that holds the focused or hovered node takes their state out of its old ancestors.
+pub(super) fn after_removal_unlink_does_nothing(node: NodeRef, facts: RemovalFacts) -> bool {
+    if facts.holds_a_propagating_state_source {
+        return false;
+    }
+    facts.was_connected || !shadow_including_subtree_has_style_node(node)
+}
+
+/// Whether the children changed steps for `parent` have nothing to do:
+///
+/// - The steps of a class that has some beyond those of every element, which its NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS
+///   bit says, may do anything.
+/// - Node::children_changed() does nothing.
+/// - Element::children_changed() notes the change for a style update that flew, by the element's identity in the style
+///   engine, and does nothing for an element without one.
+/// - It has the style engine recompute the children whose style read their place among their siblings, where
+///   ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION says some child's style did.
+/// - It tells each option element among the ancestors of the element that its descendant text changed.
+///
+/// https://dom.spec.whatwg.org/#concept-node-children-changed-ext
+pub(super) fn children_changed_steps_do_nothing(parent: NodeRef) -> bool {
+    if parent.class_id().steps() & NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS != 0 {
+        return false;
+    }
+    let Some(core) = parent.element_core() else {
+        return true;
+    };
+    if parent.core().style_node_id().is_some() || core.flags() & ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION != 0 {
+        return false;
+    }
+    !has_ancestor_of_class(parent, &[NodeClassId::HTMLOptionElement])
+}
+
+/// Whether `node` is an element with a list owner, an ol, ul or menu element among its ancestors, whose list the
+/// removal of the element may renumber. Without one, removing the element schedules no renumbering.
+pub(super) fn element_has_list_owner(node: NodeRef) -> bool {
+    node.element_core().is_some()
+        && has_ancestor_of_class(
+            node,
+            &[
+                NodeClassId::HTMLOListElement,
+                NodeClassId::HTMLUListElement,
+                NodeClassId::HTMLMenuElement,
+            ],
+        )
+}
+
+/// Whether an ancestor of `node` is of one of the classes `class_ids`.
+#[inline(always)]
+fn has_ancestor_of_class(node: NodeRef, class_ids: &[NodeClassId]) -> bool {
+    let mut ancestor = node.parent();
+    while let Some(current) = ancestor {
+        if class_ids.iter().any(|&class_id| current.class_id().is_a(class_id)) {
+            return true;
+        }
+        ancestor = current.parent();
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::element_core::ElementCore;
+    use super::super::node::Node;
+    use super::super::qualified_name::QualifiedNameField;
+    use super::super::test_tree::append_child;
+    use super::super::test_tree::element;
+    use super::super::test_tree::element_of_class;
+    use super::super::test_tree::node;
+    use super::super::test_tree::set_style_node_id;
+    use super::super::test_tree::shadow_root;
+    use super::*;
+    use crate::css::style::tree::StyleNodeID;
+    use crate::stage::MainThread;
+
+    /// An HTML element of the class `class_id` with the element flags `flags`.
+    fn html_element_of_class<'a>(main_thread: &'a MainThread<'_>, class_id: NodeClassId, flags: u8) -> Node<'a> {
+        element_of_class(
+            main_thread,
+            class_id,
+            ElementCore::for_test(QualifiedNameField::for_test("div", None)).with_flags_for_test(flags),
+        )
+        .node()
+    }
+
+    /// An HTML element with the element flags `flags`, whose class has no steps of its own.
+    fn element_with_flags<'a>(main_thread: &'a MainThread<'_>, flags: u8) -> Node<'a> {
+        html_element_of_class(main_thread, NodeClassId::HTMLElement, flags)
+    }
+
+    /// An HTML element whose class has every step of its own, as the unit tests take an input element to have.
+    fn element_with_steps<'a>(main_thread: &'a MainThread<'_>) -> Node<'a> {
+        html_element_of_class(main_thread, NodeClassId::HTMLInputElement, 0)
+    }
+
+    fn html_element<'a>(main_thread: &'a MainThread<'_>) -> Node<'a> {
+        element_with_flags(main_thread, 0)
+    }
+
+    /// `child`, appended to `parent`, as the insertion steps see it.
+    fn appended(parent: Node<'_>, child: Node<'_>) -> NodeRef {
+        append_child(parent, child);
+        NodeRef::from(child)
+    }
+
+    #[test]
+    fn text_and_plain_elements_joining_a_disconnected_tree_have_nothing_to_do() {
+        let main_thread = MainThread::for_test();
+        let parent = html_element(&main_thread);
+        for child in [
+            node(&main_thread, NodeType::TEXT_NODE),
+            node(&main_thread, NodeType::COMMENT_NODE),
+            html_element(&main_thread),
+            node(&main_thread, NodeType::ELEMENT_NODE),
+        ] {
+            let child = appended(parent, child);
+            child.core().set_in_editable_subtree(true);
+            assert!(insertion_steps_do_nothing(child));
+            assert!(!child.core().is_in_editable_subtree());
+        }
+    }
+
+    #[test]
+    fn a_connected_tree_runs_the_insertion_steps() {
+        let main_thread = MainThread::for_test();
+        let parent = html_element(&main_thread);
+        parent.core().set_is_connected_for_test();
+        let child = appended(parent, node(&main_thread, NodeType::TEXT_NODE));
+        assert!(!insertion_steps_do_nothing(child));
+    }
+
+    #[test]
+    fn inherited_state_runs_the_insertion_steps() {
+        let main_thread = MainThread::for_test();
+
+        let editable = html_element(&main_thread);
+        NodeRef::from(editable).core().set_in_editable_subtree(true);
+        assert!(!insertion_steps_do_nothing(appended(
+            editable,
+            node(&main_thread, NodeType::TEXT_NODE)
+        )));
+
+        let inert = element_with_flags(&main_thread, ELEMENT_IS_INERT);
+        let other = node(&main_thread, NodeType::ELEMENT_NODE);
+        append_child(inert, other);
+        assert!(!insertion_steps_do_nothing(appended(other, html_element(&main_thread))));
+        assert!(insertion_steps_do_nothing(appended(
+            other,
+            node(&main_thread, NodeType::ELEMENT_NODE)
+        )));
+        assert!(insertion_steps_do_nothing(appended(
+            inert,
+            node(&main_thread, NodeType::TEXT_NODE)
+        )));
+
+        let text = node(&main_thread, NodeType::TEXT_NODE);
+        NodeRef::from(text)
+            .document_core()
+            .set_may_have_blocking_wheel_event_listener_for_test();
+        assert!(!insertion_steps_do_nothing(appended(html_element(&main_thread), text)));
+    }
+
+    #[test]
+    fn elements_with_steps_of_their_own_run_the_insertion_steps() {
+        let main_thread = MainThread::for_test();
+        let parent = html_element(&main_thread);
+        for child in [
+            element_with_steps(&main_thread),
+            element_with_flags(&main_thread, ELEMENT_IS_FORM_ASSOCIATED_CUSTOM),
+            element_with_flags(&main_thread, ELEMENT_HAS_CONTENT_EDITABLE_STATE),
+        ] {
+            assert!(!insertion_steps_do_nothing(appended(parent, child)));
+        }
+
+        let host = html_element(&main_thread);
+        append_child(parent, host);
+        let shadow_root = shadow_root(&main_thread, host);
+        assert!(!insertion_steps_do_nothing(NodeRef::from(host)));
+        assert!(!insertion_steps_do_nothing(NodeRef::from(shadow_root)));
+
+        let identified = node(&main_thread, NodeType::TEXT_NODE);
+        set_style_node_id(identified, StyleNodeID::from_raw(1));
+        assert!(!insertion_steps_do_nothing(appended(parent, identified)));
+    }
+
+    #[test]
+    fn nodes_leaving_a_disconnected_tree_have_nothing_to_do() {
+        let main_thread = MainThread::for_test();
+        let parent = NodeRef::from(html_element(&main_thread));
+        let leaving = |node: NodeRef| removing_steps_do_nothing(node, &RemovalSubtreeFacts::of(parent, parent));
+        let text = NodeRef::from(node(&main_thread, NodeType::TEXT_NODE));
+        text.core().set_in_editable_subtree(true);
+        assert!(leaving(text));
+        assert!(!text.core().is_in_editable_subtree());
+
+        let element = NodeRef::from(html_element(&main_thread));
+        assert!(leaving(element));
+        let with_pseudo_elements = NodeRef::from(element_with_flags(
+            &main_thread,
+            ELEMENT_MAY_HAVE_SYNTHETIC_PSEUDO_ELEMENTS,
+        ));
+        assert!(!leaving(with_pseudo_elements));
+        let with_steps = NodeRef::from(element_with_steps(&main_thread));
+        assert!(!leaving(with_steps));
+
+        parent.core().set_is_connected_for_test();
+        assert!(!leaving(text));
+    }
+
+    #[test]
+    fn an_element_with_an_id_leaving_a_disconnected_shadow_tree_has_nothing_to_do() {
+        let main_thread = MainThread::for_test();
+        let host = html_element(&main_thread);
+        let shadow_root = NodeRef::from(shadow_root(&main_thread, host));
+        let parent = NodeRef::from(html_element(&main_thread));
+        let with_id = |id: Option<&str>| {
+            let core = ElementCore::for_test(QualifiedNameField::for_test("div", None));
+            let core = match id {
+                Some(id) => core.with_id_for_test(id),
+                None => core,
+            };
+            NodeRef::from(element(&main_thread, core).node())
+        };
+        let leaving = |node: NodeRef, parent_root: NodeRef| {
+            removing_steps_do_nothing(node, &RemovalSubtreeFacts::of(parent, parent_root))
+        };
+        // NB: Only a connected tree keeps a map of its elements by ID, see id_map.rs.
+        assert!(leaving(with_id(None), shadow_root));
+        assert!(leaving(with_id(Some("a")), shadow_root));
+        assert!(leaving(with_id(Some("a")), parent));
+    }
+
+    #[test]
+    fn character_data_leaving_the_connected_tree_has_nothing_to_do() {
+        let main_thread = MainThread::for_test();
+        let parent = NodeRef::from(html_element(&main_thread));
+        let leaving =
+            |node: NodeRef| character_data_removing_steps_do_nothing(node, &RemovalSubtreeFacts::of(parent, parent));
+        let text = NodeRef::from(node(&main_thread, NodeType::TEXT_NODE));
+        text.core().set_in_editable_subtree(true);
+        assert!(leaving(text));
+        assert!(!text.core().is_in_editable_subtree());
+
+        let connected = node(&main_thread, NodeType::COMMENT_NODE);
+        connected.core().set_is_connected_for_test();
+        assert!(!leaving(NodeRef::from(connected)));
+        assert!(!leaving(NodeRef::from(html_element(&main_thread))));
+    }
+
+    #[test]
+    fn plain_descendants_moving_within_a_disconnected_tree_have_nothing_to_do() {
+        let main_thread = MainThread::for_test();
+        let parent = html_element(&main_thread);
+        let moved_node = html_element(&main_thread);
+        let moved = appended(parent, moved_node);
+        let descendant = appended(moved_node, html_element(&main_thread));
+        let text = appended(parent, node(&main_thread, NodeType::TEXT_NODE));
+        text.core().set_in_editable_subtree(true);
+
+        assert!(moving_steps_do_nothing(text, IsSubtreeRoot::Yes));
+        assert!(!text.core().is_in_editable_subtree());
+        assert!(moving_steps_do_nothing(descendant, IsSubtreeRoot::No));
+        // NB: The element a move starts from repositions the form-associated elements of its subtree.
+        assert!(!moving_steps_do_nothing(moved, IsSubtreeRoot::Yes));
+
+        let inert = appended(parent, element_with_flags(&main_thread, ELEMENT_IS_INERT));
+        assert!(!moving_steps_do_nothing(inert, IsSubtreeRoot::No));
+        let with_steps = appended(parent, element_with_steps(&main_thread));
+        assert!(!moving_steps_do_nothing(with_steps, IsSubtreeRoot::No));
+
+        NodeRef::from(parent).core().set_is_connected_for_test();
+        assert!(!moving_steps_do_nothing(text, IsSubtreeRoot::No));
+    }
+
+    #[test]
+    fn nothing_follows_the_unlinking_of_a_plain_subtree() {
+        let main_thread = MainThread::for_test();
+        let facts = RemovalFacts {
+            was_connected: false,
+            was_tracked_by_style_engine: false,
+            holds_a_propagating_state_source: false,
+        };
+        let subtree = html_element(&main_thread);
+        let text = node(&main_thread, NodeType::TEXT_NODE);
+        append_child(subtree, text);
+        let subtree = NodeRef::from(subtree);
+        assert!(after_removal_unlink_does_nothing(subtree, facts));
+
+        let holding = RemovalFacts {
+            holds_a_propagating_state_source: true,
+            ..facts
+        };
+        assert!(!after_removal_unlink_does_nothing(subtree, holding));
+
+        // NB: The callback pins style records only for a subtree that was not connected.
+        set_style_node_id(text, StyleNodeID::from_raw(1));
+        assert!(!after_removal_unlink_does_nothing(subtree, facts));
+        let connected = RemovalFacts {
+            was_connected: true,
+            ..facts
+        };
+        assert!(after_removal_unlink_does_nothing(subtree, connected));
+    }
+}

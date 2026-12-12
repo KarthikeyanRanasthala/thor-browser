@@ -36,6 +36,8 @@ public:
     // For tests of the client's recovery: the connection closes once its decoders have decoded this many frames, or
     // never if the count is zero.
     void close_after_decoded_frame_count(u32);
+    // Likewise, a decoder stops making progress once it has decoded this many frames, until the connection closes.
+    void stall_after_decoded_frame_count(u32);
 
 private:
     class DecoderSession;
@@ -45,7 +47,7 @@ private:
     virtual void die() override;
 
     virtual Messages::VideoDecoderServer::DecoderCapabilitiesResponse decoder_capabilities(ParsedCodec codec) override;
-    virtual void create_decoder(u64 decoder_id, u32 generation, CodecID codec_id, ByteBuffer codec_initialization_data) override;
+    virtual void create_decoder(u64 decoder_id, u32 generation, ParsedCodec codec, u32 first_hosted_decoder_index, DecoderSearch, ByteBuffer codec_initialization_data) override;
     virtual void destroy_decoder(u64 decoder_id) override;
     virtual void replace_coded_data_ring(u64 decoder_id, Core::AnonymousBuffer ring) override;
     virtual void submit_coded_frame(u64 decoder_id, u32 generation, u64 ring_offset, u64 size, AK::Duration presentation_timestamp, AK::Duration decode_timestamp, AK::Duration duration, FrameFlags flags, Optional<float> maximum_scene_luminance, Optional<ByteBuffer> new_codec_configuration, DecodeIntent intent, Optional<AK::Duration> output_target) override;
@@ -56,6 +58,7 @@ private:
     // Callable from the decoder threads.
     u64 hold_frame_until_released(NonnullRefPtr<VideoFrame>);
     bool should_close_after_decoding_frame();
+    bool should_stall_after_decoding_frame();
 
     Core::EventLoop& m_event_loop;
     ReadonlySpan<VideoDecoderRegistration> const m_hosted_decoders;
@@ -66,6 +69,7 @@ private:
     u64 m_next_held_frame_id { 1 };
 
     Atomic<u32> m_frames_until_close { 0 };
+    Atomic<u32> m_frames_until_stall { 0 };
 };
 
 }

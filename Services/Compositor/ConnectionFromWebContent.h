@@ -27,8 +27,7 @@
 namespace Compositor {
 
 class ConnectionFromWebContent final
-    : public IPC::ConnectionFromClient<CompositorWebContentClientEndpoint, CompositorWebContentServerEndpoint>
-    , public CompositorStateWebContentClient {
+    : public IPC::ConnectionFromClient<CompositorWebContentClientEndpoint, CompositorWebContentServerEndpoint> {
     C_OBJECT(ConnectionFromWebContent);
 
 public:
@@ -40,10 +39,25 @@ public:
     void install_video_presentation_channel(IPC::TransportHandle);
     void install_render_clock_channel(IPC::TransportHandle);
 
+    WebContentClientId web_content_client_id() const { return m_web_content_client_id; }
+    void resume_after_preparing_message() { resume_handling_messages(); }
+    void post_message_to_render_clock(IPC::MessageBuffer&);
+    void create_video_edge(Media::VideoSinkHandle);
+    void release_video_edge(Media::VideoSinkHandle);
+    void request_animated_image_frames(AnimatedImage::FrameRequest const&);
+    void video_sink_presented_frame(Media::VideoSinkHandle, RefPtr<Media::VideoFrame>, Media::DisplayingVideoSinkFrameCounts);
+    void video_sink_counted_frames(Media::VideoSinkHandle, Media::DisplayingVideoSinkFrameCounts);
+    void video_sink_frame_freshness_changed(Media::VideoSinkHandle, bool frame_is_up_to_date);
+    // The owner of this client's canvases, which are the only ones its contexts may draw.
+    Compositing::CanvasSurfaceOwnerId canvas_surface_owner_id() const { return m_canvas_host.canvas_surface_owner_id(); }
+    CanvasHost& canvas_host() { return m_canvas_host; }
+    Compositing::RegisteredImageFrames const& registered_image_frames() const { return m_registered_image_frames; }
+
 private:
     explicit ConnectionFromWebContent(NonnullOwnPtr<IPC::Transport>, NonnullRefPtr<CompositorState>, int client_id);
 
     virtual void die() override;
+    virtual void did_parse_raw_message(IPC::RawMessage&) override;
 
     virtual void connect_to_image_decoder(IPC::TransportHandle) override;
     virtual void add_animated_image(u64 frame_id, i64 session_id, Gfx::IntSize, Gfx::ColorSpace, Vector<u32> frame_durations_in_milliseconds, u32 loop_count) override;
@@ -55,8 +69,6 @@ private:
     virtual void remove_video_sink(Media::VideoSinkHandle) override;
     virtual void release_video_frame_hold(Media::VideoSinkHandle, u64 generation) override;
     virtual void bring_video_sink_up_to_date(Media::VideoSinkHandle, u64 token) override;
-    virtual void set_parent_context(Web::CompositorContextId, Optional<Web::CompositorContextId>) override;
-    virtual void stop_presenting_to_client(Web::CompositorContextId) override;
     virtual void destroy_context(Web::CompositorContextId) override;
     virtual void register_typeface(Compositing::TypefaceRegistration) override;
     virtual void unregister_typeface(u64 typeface_id) override;
@@ -71,38 +83,11 @@ private:
     virtual void stage_rasterization(u64 token, Vector<Compositing::DisplayListFontDescription>, Vector<Compositing::ImageFrameResourceId>, Gfx::ShareableBitmap target_bitmap) override;
 
     virtual void synchronize_for_testing() override { }
-    virtual void viewport_size_updated(Web::CompositorContextId, Gfx::IntSize viewport_size, double device_pixel_ratio, Compositing::WindowResizingInProgress) override;
     virtual ErrorOr<OwnPtr<IPC::MessageBuffer>> handle_raw(IPC::RawMessage&) override;
-    virtual void request_rendering_opportunity(Web::CompositorContextId, double maximum_frames_per_second) override;
-    virtual void hurry_rendering_opportunity(Web::CompositorContextId) override;
-    virtual void present_frame(Web::CompositorContextId, Gfx::IntRect viewport_rect) override;
-    virtual void request_screenshot(Web::CompositorContextId, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap) override;
-    virtual void prepare_remote_descendants_for_screenshot(Web::CompositorContextId, u64 request_id) override;
+    virtual void prepare_remote_descendants_for_screenshot(Compositing::ScreenshotRequestId, Web::CompositorContextId) override;
+    virtual void screenshot_frame_ready(Compositing::ScreenshotRequestId, Web::CompositorContextId, Gfx::IntSize, Gfx::IntPoint origin) override;
     virtual void did_paint_contexts_for_screenshot(u64 preparation_id) override;
 
-    virtual WebContentClientId web_content_client_id() const override { return m_web_content_client_id; }
-    virtual void post_message_to_web_content(IPC::MessageBuffer&) override;
-    virtual void post_message_to_render_clock(IPC::MessageBuffer&) override;
-    virtual void create_video_edge(Media::VideoSinkHandle) override;
-    virtual void release_video_edge(Media::VideoSinkHandle) override;
-    virtual void request_animated_image_frames(AnimatedImage::FrameRequest const&) override;
-    virtual void video_sink_presented_frame(Media::VideoSinkHandle, RefPtr<Media::VideoFrame>, Media::DisplayingVideoSinkFrameCounts) override;
-    virtual void video_sink_counted_frames(Media::VideoSinkHandle, Media::DisplayingVideoSinkFrameCounts) override;
-    virtual void placeholder_canvas_committed(Compositing::CanvasId, Gfx::IntSize, bool origin_clean) override;
-    virtual Compositing::CanvasSurfaceOwnerId canvas_surface_owner_id() const override { return m_canvas_host.canvas_surface_owner_id(); }
-    virtual CanvasHost& canvas_host() override { return m_canvas_host; }
-    virtual Compositing::RegisteredImageFrames const& registered_image_frames() const override { return m_registered_image_frames; }
-    virtual void ask_to_paint_contexts_for_screenshot(u64 preparation_id, Vector<Web::CompositorContextId> const& context_ids) override { async_paint_contexts_for_screenshot(preparation_id, context_ids); }
-    virtual void tell_remote_descendants_prepared_for_screenshot(u64 request_id) override { async_remote_descendants_prepared_for_screenshot(request_id); }
-    virtual void video_sink_frame_freshness_changed(Media::VideoSinkHandle, bool frame_is_up_to_date) override;
-    virtual void tell_video_sink_is_up_to_date(u64 token) override { async_video_sink_is_up_to_date(token); }
-    virtual void tell_screenshot_result(Compositing::ScreenshotRequestId request_id, bool painted) override
-    {
-        if (painted)
-            async_did_complete_screenshot(request_id);
-        else
-            async_did_fail_screenshot(request_id);
-    }
     bool context_is_owned_by_this_connection(Web::CompositorContextId);
 
     NonnullRefPtr<CompositorState> m_compositor_state;

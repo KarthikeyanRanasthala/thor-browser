@@ -20,9 +20,7 @@ use super::effect::{AnimationEffectCell, AnimationEffectId, EffectFlag, EffectHa
 use super::element_animations::{AnimationOwnerSlot, ElementAnimations, StyleEngineTarget, TransitionProperty};
 use super::host_effects::{HostEffectKind, HostEffects, PlaybackEventType};
 use super::host_timing::FfiAnimationKind;
-use super::keyframes::{
-    CompositeOperationOrAuto, KeyframeProperty, KeyframeSet, ProcessedKeyframe, ResourceContext, key_of_offset,
-};
+use super::keyframes::{CompositeOperationOrAuto, KeyframeProperty, KeyframeSet, ProcessedKeyframe, key_of_offset};
 use super::pending_animation_events::{
     FfiPendingAnimationEvent, PendingAnimationEvent, PendingAnimationEventKind, TimeEventType,
 };
@@ -37,6 +35,7 @@ use super::timeline_host::{create_timeline, default_document_timeline};
 use super::timing::{AnimationPlayState, OptionalTimeValue, SpecifiedEffectTiming, TimeValue};
 use super::transitions::{self, LaneAdoption, ProvisionalTransitionTiming, TransitionOrigin};
 use crate::css::animation::FfiCompositeOperation;
+use crate::css::ffi_support::{ArcRef, RcRef};
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
 use crate::css::style::animations::AppliedAnimationDefinition;
 use crate::css::style::tree::StyleNodeID;
@@ -259,28 +258,9 @@ pub extern "C" fn animations_animation_cancel(
     });
 }
 
-/// The keyframe set `set` names, borrowed for as long as the reference the host holds.
-///
-/// # Safety
-/// `set` must be a keyframe set the host holds a reference to.
-unsafe fn borrowed_keyframe_set<'a>(set: *const KeyframeSet) -> &'a KeyframeSet {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { &*set }
-}
-
 /// Hands the host the one reference to a new keyframe set.
 fn into_host(set: KeyframeSet) -> *const KeyframeSet {
     Arc::into_raw(Arc::new(set))
-}
-
-/// Takes another reference to a keyframe set the host holds one to.
-///
-/// # Safety
-/// `set` must be a keyframe set the host holds a reference to.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_keyframe_set_retain(set: *const KeyframeSet) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { Arc::increment_strong_count(set) };
 }
 
 /// Gives up one of the references the host holds to a keyframe set.
@@ -291,34 +271,6 @@ pub unsafe extern "C" fn animations_keyframe_set_retain(set: *const KeyframeSet)
 pub unsafe extern "C" fn animations_keyframe_set_release(set: *const KeyframeSet) {
     // SAFETY: Guaranteed by the caller.
     unsafe { Arc::decrement_strong_count(set) };
-}
-
-/// The keyframe set of the `@keyframes` rule `rule` views, a `ValueParserFFI::NativeRuleView`, from a style sheet
-/// whose base URL, where `has_resource_context`, is `base_url`, with the reference to it the host takes over.
-///
-/// # Safety
-/// `rule` must view a live `@keyframes` rule for the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_keyframe_set_from_keyframes_rule(
-    rule: *const c_void,
-    has_resource_context: bool,
-    base_url: ak::Span<'_, u8>,
-    origin_clean: bool,
-) -> *const KeyframeSet {
-    // SAFETY: Guaranteed by the caller.
-    let rule = unsafe { &*rule.cast::<crate::css::rule::read::NativeRuleView<'_>>() };
-    let resource_context = has_resource_context.then(|| ResourceContext {
-        base_url: base_url.as_slice().into(),
-        origin_clean,
-    });
-    let mut blocks = Vec::new();
-    rule.for_each_keyframe(|keys, declarations| blocks.push((keys.to_vec(), declarations)));
-    into_host(KeyframeSet::from_keyframes_rule(
-        blocks
-            .iter()
-            .map(|(keys, declarations)| (keys.as_slice(), &**declarations)),
-        resource_context,
-    ))
 }
 
 /// One keyframe script gave a `KeyframeEffect`, as processing the keyframes argument made it: its computed offset, its
@@ -424,13 +376,8 @@ pub struct FfiKeyframeSetFacts {
 }
 
 /// What follows from the keyframes of a set alone.
-///
-/// # Safety
-/// `set` must be a keyframe set the host holds a reference to.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_keyframe_set_facts(set: *const KeyframeSet) -> FfiKeyframeSetFacts {
-    // SAFETY: Guaranteed by the caller.
-    let set = unsafe { borrowed_keyframe_set(set) };
+pub extern "C" fn animations_keyframe_set_facts(set: &KeyframeSet) -> FfiKeyframeSetFacts {
     FfiKeyframeSetFacts {
         target_properties: set.target_properties().as_ptr(),
         target_property_count: set.target_properties().len(),
@@ -443,16 +390,8 @@ pub unsafe extern "C" fn animations_keyframe_set_facts(set: *const KeyframeSet) 
 
 /// Notes what the `attr()`s of the values a keyframe set declares can read, answering whether they can read a name
 /// none could before.
-///
-/// # Safety
-/// `set` must be a keyframe set the host holds a reference to.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_note_attr_names_read_by_keyframe_set(
-    host: &DocumentHost,
-    set: *const KeyframeSet,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let set = unsafe { borrowed_keyframe_set(set) };
+pub extern "C" fn animations_note_attr_names_read_by_keyframe_set(host: &DocumentHost, set: &KeyframeSet) -> bool {
     let before = crate::css::style::host_atoms::attr_names_read_generation(host);
     crate::css::style::host_atoms::note_attr_names_read_by(host, set.declared_values());
     crate::css::style::host_atoms::attr_names_read_generation(host) != before
@@ -495,16 +434,10 @@ pub extern "C" fn animations_effect_keyframe_set(effect: &AnimationEffectCell) -
     effect.borrow().keyframes().map_or(std::ptr::null(), Arc::as_ptr)
 }
 
-/// Sets the keyframe set `effect` runs to `set`, which it takes a reference of its own to, or to none where `set` is
-/// null.
-///
-/// # Safety
-/// `set` must be null or a keyframe set the host holds a reference to.
+/// Sets the keyframe set `effect` runs to `set`, which it takes a reference of its own to.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_effect_set_keyframe_set(effect: &AnimationEffectCell, set: *const KeyframeSet) {
-    // SAFETY: Guaranteed by the caller.
-    let keyframes = (!set.is_null()).then(|| unsafe { KeyframeSet::retained_from_host(set) });
-    effect.borrow_mut().set_keyframes(keyframes);
+pub extern "C" fn animations_effect_set_keyframe_set(effect: &AnimationEffectCell, set: ArcRef<'_, KeyframeSet>) {
+    effect.borrow_mut().set_keyframes(Some(set.to_arc()));
 }
 
 /// Sets the host's `DOM::Element` that `effect` targets, which the host keeps alive while the effect targets it, or
@@ -609,7 +542,6 @@ pub(crate) fn new_css_animation(name: RetainedUtf16FlyString) -> AnimationHandle
 pub struct TransitionDescription {
     pub generation: u64,
     pub start_time: f64,
-    pub end_time: f64,
     pub reversing_shortening_factor: f64,
     pub custom_name: usize,
     pub start_value: *const c_void,
@@ -1653,6 +1585,8 @@ pub struct TransitionStart {
     pub owner: FfiOwningElement,
     pub pseudo_element_serialization: usize,
     pub transition: TransitionDescription,
+    /// The time the play that starts the transition becomes ready at, or none where its pending play task decides it.
+    pub initial_ready_time: Option<f64>,
     pub delay: f64,
     pub duration: f64,
     pub timing_function: *const c_void,
@@ -1696,7 +1630,6 @@ unsafe fn start_a_provisional_transition(
             custom_property_name: RetainedUtf16FlyString::from_borrowed_raw(description.custom_name),
             generation: description.generation,
             start_time: description.start_time,
-            end_time: description.end_time,
             start_value: retained_value(description.start_value),
             end_value: retained_value(description.end_value),
             reversing_adjusted_start_value: retained_value(description.reversing_adjusted_start_value),
@@ -1704,6 +1637,7 @@ unsafe fn start_a_provisional_transition(
             property_id: description.property_id,
             previous_phase: TransitionPhase::Idle,
             provisional: true,
+            initial_ready_time: start.initial_ready_time,
             adopted_from_lane: false,
             effect_started_with: None,
         }
@@ -1804,11 +1738,12 @@ fn transition_target(owner: FfiOwningElement) -> TransitionTarget {
 
 /// What a transition step decides over: the lists of its target's element, which it can change, the target, with the
 /// raw fly string of the serialization of its pseudo-element, or zero, and its slot in the lists, where it can own
-/// transitions, the time of the style change event on the document timeline, in milliseconds, the generation of the
-/// transitions it starts, the store of the animation overlay of the target's custom properties, or null where it has
-/// none, the style engine of `host`, which `read` reads, the records `before` and `after` the target's style changes
-/// between, the target's style node, its pseudo-element kind, or `u8::MAX`, the slot of the row of the box of its
-/// element, and the tree order of the host's elements.
+/// transitions, whether the document has a last animation frame timestamp, the time of the style change event on the
+/// document timeline, in milliseconds, the generation of the transitions it starts, the store of the animation overlay
+/// of the target's custom properties, or null where it has none, the style engine of `host`, which `read` reads, the
+/// records `before` and `after` the target's style changes between, or a null `before` where the target has no
+/// before-change style to start transitions from, the target's style node, its pseudo-element kind, or `u8::MAX`, the
+/// slot of the row of the box of its element, and the tree order of the host's elements.
 #[repr(C)]
 pub struct FfiTransitionStep {
     pub animations: *mut ElementAnimations,
@@ -1816,6 +1751,7 @@ pub struct FfiTransitionStep {
     pub pseudo_element_serialization: usize,
     pub has_slot: bool,
     pub slot: AnimationOwnerSlot,
+    pub has_last_animation_frame_timestamp: bool,
     pub style_change_event_time: f64,
     pub generation: u64,
     pub overlay_store: *const c_void,
@@ -1839,7 +1775,7 @@ pub struct FfiTransitionStepOutcome {
 }
 
 /// Records the decision `action` for the provisional state at `index` of `document`, which supersedes any an earlier
-/// pass of the epoch made, discarding the transition that one started, if any.
+/// pass of the epoch made, discarding the transition that one started, if any. Returns whether it discarded one.
 ///
 /// # Safety
 /// `document` must be live, and no reference to it may be held across the call.
@@ -1848,7 +1784,7 @@ unsafe fn decide_provisional_transition(
     index: usize,
     action: FfiTransitionActionKind,
     perform: HostEffectPerformer,
-) {
+) -> bool {
     let discarded = {
         // SAFETY: Guaranteed by the caller.
         let state = unsafe { &mut *document }.provisional_transitions.state_mut(index);
@@ -1860,9 +1796,11 @@ unsafe fn decide_provisional_transition(
         state.action = action;
         state.proposed.take()
     };
-    if let Some(discarded) = discarded {
-        discard_provisional_transition(&discarded, perform);
-    }
+    let Some(discarded) = discarded else {
+        return false;
+    };
+    discard_provisional_transition(&discarded, perform);
+    true
 }
 
 /// https://drafts.csswg.org/css-transitions/#starting
@@ -1906,7 +1844,7 @@ pub unsafe extern "C" fn animations_document_animations_run_transition_step(
         .iter()
         .map(|transition| {
             let record = transition.borrow();
-            let mut existing = record.existing_transition(t);
+            let mut existing = record.existing_transition();
             if existing.custom_name != 0 && existing.running {
                 existing.custom_current_value = overlay
                     .and_then(|store| store.get(existing.custom_name))
@@ -1925,12 +1863,13 @@ pub unsafe extern "C" fn animations_document_animations_run_transition_step(
     let mut timeline = None;
     let mut started: SmallVec<[AnimationHandle; 2]> = SmallVec::new();
     let mut replaced: SmallVec<[AnimationEffectId; 2]> = SmallVec::new();
+    let mut discarded_proposals = false;
     let input = crate::css::transition::FfiTransitionInput {
         target_node: step.target_node,
         target_pseudo_kind: step.target_pseudo_kind,
         element_box_slot: step.element_box_slot,
     };
-    let on_actions = |actions: &[FfiTransitionAction]| {
+    let mut on_actions = |actions: &[FfiTransitionAction]| {
         let mut decided: SmallVec<[usize; 4]> = SmallVec::new();
         for action in actions {
             let property = TransitionProperty {
@@ -1945,7 +1884,7 @@ pub unsafe extern "C" fn animations_document_animations_run_transition_step(
             };
             decided.push(index);
             // SAFETY: Guaranteed by the caller.
-            unsafe { decide_provisional_transition(document, index, action.kind, perform) };
+            discarded_proposals |= unsafe { decide_provisional_transition(document, index, action.kind, perform) };
             if action.kind != FfiTransitionActionKind::None && action.kind != FfiTransitionActionKind::Start {
                 // SAFETY: Guaranteed by the caller.
                 let state = unsafe { &*document }.provisional_transitions.state(index);
@@ -1963,10 +1902,10 @@ pub unsafe extern "C" fn animations_document_animations_run_transition_step(
             let start = TransitionStart {
                 owner: step.owner,
                 pseudo_element_serialization: step.pseudo_element_serialization,
+                initial_ready_time: step.has_last_animation_frame_timestamp.then_some(t),
                 transition: TransitionDescription {
                     generation: step.generation,
                     start_time: t + action.delay,
-                    end_time: t + action.active_duration + action.delay,
                     reversing_shortening_factor: action.reversing_shortening_factor,
                     custom_name: action.custom_name,
                     start_value: action.start_value.cast(),
@@ -1998,29 +1937,34 @@ pub unsafe extern "C" fn animations_document_animations_run_transition_step(
         for index in indices {
             if !decided.contains(&index) {
                 // SAFETY: Guaranteed by the caller.
-                unsafe {
-                    decide_provisional_transition(document, index, FfiTransitionActionKind::None, perform);
-                };
+                discarded_proposals |=
+                    unsafe { decide_provisional_transition(document, index, FfiTransitionActionKind::None, perform) };
             }
         }
     };
-    // SAFETY: Guaranteed by the caller.
-    unsafe {
-        crate::css::style::engine_calls::decide_transitions(
-            &*step.host,
-            &*step.read,
-            step.before,
-            step.after,
-            &input,
-            &existing,
-            on_actions,
-        );
+    // NB: A step without a before-change style starts nothing, and withdraws any transitions proposed by earlier
+    //     passes of the epoch.
+    if step.before.is_null() {
+        on_actions(&[]);
+    } else {
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            crate::css::style::engine_calls::decide_transitions(
+                &*step.host,
+                &*step.read,
+                step.before,
+                step.after,
+                &input,
+                &existing,
+                &mut on_actions,
+            );
+        }
     }
 
     // NB: A transition action is provisional until the stabilization epoch commits, but the style published by this
     //     pass must already reflect that decision. The effect stack is rebuilt without the transitions being removed,
-    //     and with any proposed replacements on top.
-    if replaced.is_empty() && started.is_empty() {
+    //     and with any proposed replacements on top, but without the discarded proposals of earlier passes.
+    if replaced.is_empty() && started.is_empty() && !discarded_proposals {
         return outcome;
     }
     outcome.changes_effects = true;
@@ -2057,9 +2001,9 @@ pub unsafe extern "C" fn animations_document_animations_run_transition_step(
 }
 
 /// Commits the transition actions the outermost style stabilization epoch of `document` decided, as the epoch commits:
-/// each removes the transition its property had, cancels it in an execution context the host opens through
-/// `in_execution_context` with `context` where it is not idle, or commits the transition the epoch started, which
-/// associates it with its target. The host performs what that asks of it through `perform`.
+/// each removes the transition its property had, after cancelling it in an execution context the host opens through
+/// `in_execution_context` with `context` where the action cancels it and it is not idle, or commits the transition the
+/// epoch started, which associates it with its target. The host performs what that asks of it through `perform`.
 ///
 /// # Safety
 /// `document` must be live for the call, which the host may change as it performs.
@@ -2121,7 +2065,10 @@ pub unsafe extern "C" fn animations_document_animations_commit_provisional_trans
         match action {
             FfiTransitionActionKind::None => continue,
             FfiTransitionActionKind::Remove => remove_committed_transition(),
-            FfiTransitionActionKind::Cancel => cancel_committed_transition(),
+            FfiTransitionActionKind::Cancel => {
+                cancel_committed_transition();
+                remove_committed_transition();
+            }
             FfiTransitionActionKind::Start => commit_proposed_transition(),
             FfiTransitionActionKind::RemoveAndStart => {
                 remove_committed_transition();
@@ -2297,10 +2244,10 @@ pub unsafe extern "C" fn animations_element_animations_adopt_lane_transitions(
                 has_pseudo_element: false,
             },
             pseudo_element_serialization: 0,
+            initial_ready_time: Some(lane_transition.start_time),
             transition: TransitionDescription {
                 generation,
                 start_time: lane_transition.start_time + lane_transition.delay,
-                end_time: lane_transition.start_time + lane_transition.duration + lane_transition.delay,
                 reversing_shortening_factor: lane_transition.reversing_shortening_factor,
                 custom_name: 0,
                 start_value: lane_transition.start_value.cast(),
@@ -2428,18 +2375,14 @@ pub extern "C" fn animations_document_animations_commit_provisional_events(
 /// Appends `event` of `animation` to the pending animation event queue of a document, or, where `provisional`, to the
 /// events it queues during its style stabilization epoch.
 /// https://www.w3.org/TR/web-animations-1/#pending-animation-event-queue
-///
-/// # Safety
-/// `animation` must be an animation the host holds a reference to.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_document_animations_append_event(
+pub extern "C" fn animations_document_animations_append_event(
     animations: &mut DocumentAnimations,
-    animation: *const AnimationCell,
+    animation: RcRef<'_, AnimationCell>,
     event: &FfiPendingAnimationEvent,
     provisional: bool,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let animation = unsafe { AnimationHandle::retained_from_host(animation) };
+    let animation = AnimationHandle::retained_from_lent(animation);
     let mut event = *event;
     // NB: A time event is scheduled at the origin-relative time of the current time of a document timeline.
     if event.kind == PendingAnimationEventKind::Time {
@@ -2567,17 +2510,13 @@ pub extern "C" fn animations_document_animations_visit_edges(
 }
 
 /// Adds `effect` to the set `kind` of the effects a document knows of, answering whether the set did not hold it yet.
-///
-/// # Safety
-/// `effect` must be an effect the host holds a reference to.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_document_effect_set_insert(
+pub extern "C" fn animations_document_effect_set_insert(
     animations: &mut DocumentAnimations,
     kind: DocumentEffectSetKind,
-    effect: *const AnimationEffectCell,
+    effect: RcRef<'_, AnimationEffectCell>,
 ) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let effect = unsafe { EffectHandle::retained_from_host(effect) };
+    let effect = EffectHandle::retained_from_lent(effect);
     animations.effect_set_mut(kind).insert(&effect)
 }
 
@@ -2645,18 +2584,14 @@ pub extern "C" fn animations_element_animations_for_each_host_cell(
 /// Associates `animation` with the element, and, where it was not associated yet, with its document, whose animations
 /// `document` are, as one created during its style stabilization epoch where `in_style_stabilization_epoch`, answering
 /// whether it was not associated yet.
-///
-/// # Safety
-/// `animation` must be an animation the host holds a reference to.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_element_animations_associate(
+pub extern "C" fn animations_element_animations_associate(
     animations: &mut ElementAnimations,
     document: &mut DocumentAnimations,
-    animation: *const AnimationCell,
+    animation: RcRef<'_, AnimationCell>,
     in_style_stabilization_epoch: bool,
 ) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let animation = unsafe { AnimationHandle::retained_from_host(animation) };
+    let animation = AnimationHandle::retained_from_lent(animation);
     if !animations.associate(animation.clone()) {
         return false;
     }
@@ -2668,20 +2603,15 @@ pub unsafe extern "C" fn animations_element_animations_associate(
 /// Disassociates `animation`, whose associated effect `effect` was, if any, from the element, whose lists `animations`
 /// are where it has any, and from its document, whose animations `document` are, answering whether it was associated
 /// with the element.
-///
-/// # Safety
-/// `animations` must be null or the live lists of the element, and `effect` null or a live effect.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_element_animations_disassociate(
-    animations: *mut ElementAnimations,
+pub extern "C" fn animations_element_animations_disassociate(
+    animations: Option<&mut ElementAnimations>,
     document: &mut DocumentAnimations,
     animation: &AnimationCell,
-    effect: *const AnimationEffectCell,
+    effect: Option<&AnimationEffectCell>,
 ) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let was_associated = unsafe { animations.as_mut() }.is_some_and(|animations| animations.disassociate(animation));
-    // SAFETY: Guaranteed by the caller.
-    document.disassociate(animation, unsafe { effect.as_ref() });
+    let was_associated = animations.is_some_and(|animations| animations.disassociate(animation));
+    document.disassociate(animation, effect);
     was_associated
 }
 

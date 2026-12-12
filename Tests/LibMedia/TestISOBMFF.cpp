@@ -1504,7 +1504,7 @@ TEST_CASE(parses_vp_codec_configuration_box)
     EXPECT_EQ(entry.parsed_codec->codec_id(), Media::CodecID::VP9);
     auto const& parameters = entry.parsed_codec->vp9_parameters().value();
     EXPECT_EQ(parameters.profile, 2);
-    EXPECT_EQ(parameters.level, 31);
+    EXPECT_EQ(parameters.level, Optional<u8> { 31 });
     EXPECT_EQ(parameters.bit_depth, 10);
 
     // Without a colour information box, the configuration record supplies the color.
@@ -1673,6 +1673,17 @@ TEST_CASE(rejects_a_configuration_box_past_the_codec_configuration_limit)
     auto result = parse_movie(bytes);
     EXPECT(result.is_error());
     EXPECT_EQ(result.error().category(), Media::DecoderErrorCategory::Corrupted);
+}
+
+TEST_CASE(reads_empty_metadata_strings_without_consuming_input)
+{
+    ByteBuffer bytes;
+    bytes.append('a');
+    auto streamer = streamer_for(bytes);
+    EXPECT(MUST(streamer.read_null_terminated_string(0)).is_empty());
+    EXPECT_EQ(streamer.position(), 0u);
+    EXPECT_EQ(MUST(streamer.read_null_terminated_string(1)), "a"sv);
+    EXPECT(MUST(streamer.read_null_terminated_string(0)).is_empty());
 }
 
 TEST_CASE(rejects_null_terminated_strings_past_the_metadata_string_limit)

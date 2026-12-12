@@ -9,7 +9,7 @@
 
 namespace Compositor {
 
-ConnectionFromPresentation::ConnectionFromPresentation(NonnullOwnPtr<IPC::Transport> transport, NonnullRefPtr<CompositorState> compositor_state, CompositorState::PresentationCapabilities capabilities)
+ConnectionFromPresentation::ConnectionFromPresentation(NonnullOwnPtr<IPC::Transport> transport, NonnullRefPtr<CompositorState> compositor_state, RustFFI::FfiPresentationCapabilities const& capabilities)
     : IPC::ConnectionFromClient<CompositorPresentationClientEndpoint, CompositorPresentationServerEndpoint>(*this, move(transport), 1)
     , m_compositor_state(move(compositor_state))
 {
@@ -34,26 +34,6 @@ bool ConnectionFromPresentation::is_bound_to(Web::CompositorContextId context_id
     return m_compositor_state->presentation_for_context(context_id) == this;
 }
 
-void ConnectionFromPresentation::did_allocate_backing_stores(Web::CompositorContextId context_id, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage>&& backing_stores)
-{
-    async_did_allocate_backing_stores(context_id, move(bitmap_ids), move(backing_stores));
-}
-
-void ConnectionFromPresentation::did_add_backing_stores(Web::CompositorContextId context_id, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage>&& backing_stores)
-{
-    async_did_add_backing_stores(context_id, move(bitmap_ids), move(backing_stores));
-}
-
-void ConnectionFromPresentation::did_retire_backing_stores(Web::CompositorContextId context_id, Vector<i32> bitmap_ids)
-{
-    async_did_retire_backing_stores(context_id, move(bitmap_ids));
-}
-
-void ConnectionFromPresentation::post_message_to_presentation(IPC::MessageBuffer& buffer)
-{
-    (void)post_message(buffer);
-}
-
 ErrorOr<OwnPtr<IPC::MessageBuffer>> ConnectionFromPresentation::handle_raw(IPC::RawMessage& message)
 {
     auto outcome = m_compositor_state->handle_message_from_presentation(m_presentation_id, message);
@@ -62,29 +42,12 @@ ErrorOr<OwnPtr<IPC::MessageBuffer>> ConnectionFromPresentation::handle_raw(IPC::
     return nullptr;
 }
 
-void ConnectionFromPresentation::presented_bitmap_ready_to_paint(Web::CompositorContextId context_id, i32 bitmap_id)
-{
-    if (!is_bound_to(context_id))
-        return;
-    m_compositor_state->presented_bitmap_ready_to_paint(context_id, bitmap_id);
-}
-
 void ConnectionFromPresentation::take_frame_snapshot(Web::CompositorContextId context_id, u64 request_id)
 {
     Optional<Gfx::ShareableBitmap> snapshot;
     if (is_bound_to(context_id))
         snapshot = m_compositor_state->take_frame_snapshot(context_id);
     async_did_take_frame_snapshot(request_id, move(snapshot));
-}
-
-void ConnectionFromPresentation::set_client_gpu_presentation_capability(bool supported, u64 adapter_luid)
-{
-    m_compositor_state->set_client_gpu_presentation_capability(*this, supported, adapter_luid);
-}
-
-void ConnectionFromPresentation::set_scrollbar_track_press_jumps(bool jumps)
-{
-    m_compositor_state->set_scrollbar_track_press_jumps(*this, jumps);
 }
 
 }

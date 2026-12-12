@@ -7,7 +7,7 @@
 //! Growing the named property storage of objects in JIT code, for property
 //! additions the storage has no room for, like
 //! `Object::ensure_named_storage_capacity()`: a storage cell of the size
-//! class for twice the old capacity (or the new property count, if that is
+//! class for half again the old capacity (or the new property count, if that is
 //! more), allocated per the allocation contract (see `ArrayAllocationInfo`),
 //! with the old values copied over and the rest `undefined`. Storage cells
 //! never start a collection, so nothing can collect between the allocation
@@ -16,8 +16,8 @@
 //! Every addition that may need it calls one subroutine out of line, which
 //! keeps every register but the scratch register, in which it returns
 //! whether it grew the storage. It gives up, and the addition takes its
-//! slow path, on malloc storage, on capacities beyond the largest storage
-//! cell, and on empty free lists.
+//! slow path, on capacities beyond the largest storage
+//! cell and on empty free lists.
 
 use super::Codegen;
 use super::RegisterList;
@@ -67,8 +67,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             && info.allocator != 0
             && !info.storage_size_classes.is_empty()
             && info.storage_values_offset as usize == 8 * info.storage_template.len()
-            && info.storage_capacity_offset + 8 == info.storage_values_offset
-            && i64::from(self.runtime.layout.named_properties_capacity) == -8
+            && info.storage_capacity_offset + 4 <= info.storage_values_offset
+            && i64::from(self.runtime.layout.named_properties_capacity)
+                == i64::from(info.storage_capacity_offset) - i64::from(info.storage_values_offset)
             && self.snapshot[info.storage_size_classes]
                 .iter()
                 .all(|size_class| size_class.cell_size == info.storage_values_offset + 8 * size_class.capacity)
@@ -180,22 +181,16 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             .load8(old_capacity, &at(object, objects.inline_capacity_offset));
         self.masm.jump(have_capacity);
         self.masm.bind(heap_storage);
-        // NB: The header right before the values holds the capacity and the
-        //     kind, which must be a cell's: malloc storage is freed when
-        //     replaced.
         let capacity_offset = self.runtime.layout.named_properties_capacity;
-        let cell_kind = self.snapshot[info.storage_template][info.storage_capacity_offset as usize / 8] >> 32;
         self.masm.load32(old_capacity, &Address::new(storage, capacity_offset));
-        self.masm.load32(scratch, &Address::new(storage, capacity_offset + 4));
-        self.masm
-            .branch32_imm(Condition::NotEqual, scratch, cell_kind as i32, fail);
         self.masm.bind(have_capacity);
 
-        // The size class for twice the old capacity, or the new property
+        // The size class for half again the old capacity, or the new property
         // count if that is more.
         self.masm
             .load32(capacity, &self.growth_save_address(1, return_address_bytes));
-        self.masm.add32(scratch, old_capacity, old_capacity);
+        self.masm.shr32_imm(scratch, old_capacity, 1);
+        self.masm.add32(scratch, scratch, old_capacity);
         let at_least_needed = self.masm.new_label();
         self.masm
             .branch32(Condition::AboveOrEqual, capacity, scratch, at_least_needed);

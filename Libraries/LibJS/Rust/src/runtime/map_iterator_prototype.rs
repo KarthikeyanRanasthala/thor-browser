@@ -5,8 +5,8 @@
  */
 
 use ak::Utf16FlyString;
+use libgc_api::Trace;
 use libjs_abi::Builtin;
-use libjs_runtime_macros::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -38,7 +38,7 @@ define_object_class!(MapIteratorPrototype, extends: [Object], methods: {
 
 impl MapIteratorPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<MapIteratorPrototype> {
-        realm.create_object(vm, |_| MapIteratorPrototype {
+        realm.create_prototype_object(vm, |_| MapIteratorPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,

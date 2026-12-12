@@ -24,7 +24,6 @@
 #include <AK/WeakPtr.h>
 #include <AK/kmalloc.h>
 #include <LibGfx/Color.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibURL/URL.h>
 #include <LibWeb/CSS/CalculationResolutionContext.h>
 #include <LibWeb/CSS/Keyword.h>
@@ -51,7 +50,7 @@ WEB_API Utf16FlyString css_string_from_rust(StyleValueFFI::CssString const*);
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(ColorInterpolationMethod, color_interpolation_method, StyleValue)         \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(ColorScheme, color_scheme, ColorSchemeStyleValue)                         \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(Color, color, ColorStyleValue)                                            \
-    __ENUMERATE_CSS_STYLE_VALUE_TYPE(ConicGradient, conic_gradient, AbstractImageStyleValue)                   \
+    __ENUMERATE_CSS_STYLE_VALUE_TYPE(ConicGradient, conic_gradient, StyleValue)                                \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(Content, content, ContentStyleValue)                                      \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(Counter, counter, StyleValue)                                             \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(CounterStyle, counter_style, CounterStyleStyleValue)                      \
@@ -74,12 +73,12 @@ WEB_API Utf16FlyString css_string_from_rust(StyleValueFFI::CssString const*);
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(GridTrackPlacement, grid_track_placement, StyleValue)                     \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(GridTrackSizeList, grid_track_size_list, StyleValue)                      \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(GuaranteedInvalid, guaranteed_invalid, StyleValue)                        \
-    __ENUMERATE_CSS_STYLE_VALUE_TYPE(Image, image, ImageStyleValue)                                            \
-    __ENUMERATE_CSS_STYLE_VALUE_TYPE(ImageSet, image_set, ImageSetStyleValue)                                  \
+    __ENUMERATE_CSS_STYLE_VALUE_TYPE(Image, image, StyleValue)                                                 \
+    __ENUMERATE_CSS_STYLE_VALUE_TYPE(ImageSet, image_set, StyleValue)                                          \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(Integer, integer, IntegerStyleValue)                                      \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(Keyword, keyword, KeywordStyleValue)                                      \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(Length, length, LengthStyleValue)                                         \
-    __ENUMERATE_CSS_STYLE_VALUE_TYPE(LinearGradient, linear_gradient, AbstractImageStyleValue)                 \
+    __ENUMERATE_CSS_STYLE_VALUE_TYPE(LinearGradient, linear_gradient, StyleValue)                              \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(Number, number, NumberStyleValue)                                         \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(OpacityValue, opacity_value, OpacityValueStyleValue)                      \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(OpenTypeTagged, open_type_tagged, StyleValue)                             \
@@ -87,7 +86,7 @@ WEB_API Utf16FlyString css_string_from_rust(StyleValueFFI::CssString const*);
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(PendingSubstitution, pending_substitution, PendingSubstitutionStyleValue) \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(Percentage, percentage, PercentageStyleValue)                             \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(Position, position, StyleValue)                                           \
-    __ENUMERATE_CSS_STYLE_VALUE_TYPE(RadialGradient, radial_gradient, AbstractImageStyleValue)                 \
+    __ENUMERATE_CSS_STYLE_VALUE_TYPE(RadialGradient, radial_gradient, StyleValue)                              \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(RadialSize, radial_size, StyleValue)                                      \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(RandomValueSharing, random_value_sharing, StyleValue)                     \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(Ratio, ratio, RatioStyleValue)                                            \
@@ -170,15 +169,6 @@ public:
     {
         return AK::first_is_one_of(type(), Type::Image, Type::ImageSet, Type::LinearGradient, Type::ConicGradient, Type::RadialGradient);
     }
-    AbstractImageStyleValue const& as_abstract_image() const;
-    AbstractImageStyleValue& as_abstract_image() { return const_cast<AbstractImageStyleValue&>(const_cast<StyleValue const&>(*this).as_abstract_image()); }
-
-    bool is_dimension() const
-    {
-        return first_is_one_of(type(), Type::Angle, Type::Flex, Type::Frequency, Type::Length, Type::Percentage, Type::Resolution, Type::Time);
-    }
-    DimensionStyleValue const& as_dimension() const;
-    DimensionStyleValue& as_dimension() { return const_cast<DimensionStyleValue&>(const_cast<StyleValue const&>(*this).as_dimension()); }
 
 #define __ENUMERATE_CSS_STYLE_VALUE_TYPE(title_case, snake_case, style_value_class_name) \
     bool is_##snake_case() const { return type() == Type::title_case; }                  \
@@ -196,7 +186,6 @@ public:
     bool is_revert_layer() const { return to_keyword() == Keyword::RevertLayer; }
     bool is_unset() const { return to_keyword() == Keyword::Unset; }
 
-    bool has_auto() const;
     bool has_color() const;
 
     ValueComparingNonnullRefPtr<StyleValue const> absolutized(ComputationContext const&) const;
@@ -229,8 +218,6 @@ public:
     void serialize(Utf16StringBuilder&, SerializationMode) const;
     StyleValueVector subdivide_into_iterations(PropertyNameAndID const&) const;
 
-    void set_style_sheet(StyleSheetState*);
-
     bool equals(StyleValue const& other) const;
 
     bool operator==(StyleValue const& other) const
@@ -242,6 +229,7 @@ public:
     // A property value is computationally independent if it can be converted into a computed value using only the value
     // of the property on the element, and "global" information that cannot be changed by CSS.
     bool is_computationally_independent() const;
+    bool color_depends_on_context() const;
 
     bool contains_anchor_function() const;
 

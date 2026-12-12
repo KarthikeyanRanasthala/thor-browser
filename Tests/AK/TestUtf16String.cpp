@@ -112,6 +112,16 @@ TEST_CASE(from_utf8)
     }
 }
 
+TEST_CASE(from_well_formed_utf8_rejects_lone_surrogates)
+{
+    auto wtf8 = "hello \xed\xa0\x80!"sv;
+    EXPECT(!Utf16String::from_well_formed_utf8(wtf8).has_value());
+    EXPECT_EQ(MUST(Utf16String::try_from_utf8(wtf8)), u"hello \xd800!"sv);
+
+    EXPECT(!Utf16String::from_well_formed_utf8("caf\xc3"sv).has_value());
+    EXPECT(Utf16String::try_from_utf8("caf\xc3"sv).is_error());
+}
+
 TEST_CASE(from_utf8_with_replacement_character)
 {
     auto string1 = Utf16String::from_utf8_with_replacement_character("long string \xf4\x8f\xbf\xc0"sv, Utf16String::WithBOMHandling::No);
@@ -1404,6 +1414,14 @@ TEST_CASE(latin1_storage_for_text_up_to_u00ff)
     // A substring that is ASCII is ASCII storage.
     EXPECT(Utf16String::from_utf16(string.substring_view(6, 3)).has_short_ascii_storage());
     EXPECT(Utf16String::from_utf16(Utf16String::from_utf8("éabcdefghij"sv).substring_view(1)).has_long_ascii_storage());
+}
+
+TEST_CASE(formatting_non_ascii_literal_text)
+{
+    EXPECT_EQ(Utf16String::formatted("Download {} to Translate{}…", "Dutch"sv, " to English"sv), u"Download Dutch to Translate to English…"sv);
+    EXPECT_EQ(Utf16String::formatted("Grüße aus {}!", "Köln"sv), u"Grüße aus Köln!"sv);
+    EXPECT_EQ(Utf16String::formatted("😀 {{{}}} 🍕", 1), u"😀 {1} 🍕"sv);
+    EXPECT_EQ(Utf16String::formatted("é{{é}}é"), u"é{é}é"sv);
 }
 
 TEST_CASE(formatting_latin1_storage)

@@ -11,17 +11,17 @@ use std::collections::VecDeque;
 use core::cell::Cell;
 
 use libjs_rust::api::{
-    DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Realm, Trace, TypedArrayBase,
-    TypedArrayKind, Value, Vm,
+    ArrayBuffer, ArrayBufferShared, DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec,
+    Realm, Trace, TypedArrayBase, TypedArrayKind, Value, Vm,
 };
 
 use crate::bindings::conversions::BufferSource;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::promise::{
-    WebIdlPromise, create_promise, create_rejected_promise_from_exception, exception_value,
-};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
-use crate::streams::cpp::{CppBytesSteps, CppReadRequest, CppValueSteps};
+use crate::bindings::promise::exception_value;
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
+use crate::bindings::{Exception, WebIdlResult};
+use crate::fetch::body::FullyReadSteps;
+use crate::streams::cpp::{CppBytesSteps, CppFailureSteps, CppReadRequest};
 use crate::streams::read_request::ReadRequest;
 use crate::streams::readable_byte_stream_controller::ReadableByteStreamController;
 use crate::streams::readable_stream::{
@@ -39,12 +39,11 @@ use crate::streams::underlying_source::ReadableStreamController;
 ///     creates this.
 pub(crate) struct ReadableStreamReadResult {
     pub(crate) done: Option<bool>,
-    pub(crate) value: Option<Value>,
+    pub(crate) value: Option<StoredValue>,
 }
 
 // https://streams.spec.whatwg.org/#readablestreamdefaultreader
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct ReadableStreamDefaultReader {
     generic: ReadableStreamGenericReader,
     // https://streams.spec.whatwg.org/#readablestreamdefaultreader-readrequests
@@ -100,7 +99,7 @@ impl ReadableStreamDefaultReader {
     }
 
     // https://streams.spec.whatwg.org/#default-reader-constructor
-    pub(crate) fn construct(cx: &mut CallContext, stream: Ref<ReadableStream>) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>, stream: Ref<ReadableStream>) -> WebIdlResult<Ref<Self>> {
         let reader = allocate(cx.vm(), Self::new);
 
         // 1. Perform ? SetUpReadableStreamDefaultReader(this, stream).
@@ -109,41 +108,51 @@ impl ReadableStreamDefaultReader {
     }
 
     // https://streams.spec.whatwg.org/#generic-reader-closed
-    pub(crate) fn closed(&self, _: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
-        self.generic.closed()
+    pub(crate) fn closed<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Promise<'w>> {
+        Ok(self.generic.closed()?.load(cx))
     }
 
     // https://streams.spec.whatwg.org/#default-reader-read
-    pub(crate) fn read(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
-        let cx = &this.generic.context(cx.vm());
+    pub(crate) fn read_steps(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<StoredPromise> {
+        this.generic.with_context(cx.vm(), |cx| {
+            // 1. If this.[[stream]] is undefined, return a promise rejected with a TypeError exception.
+            if this.generic.stream().is_none() {
+                let exception = Exception::type_error("Cannot read from an empty stream");
+                return Ok(StoredPromise::create_rejected_with_exception(
+                    cx.vm(),
+                    cx.realm(),
+                    exception,
+                ));
+            }
 
-        // 1. If this.[[stream]] is undefined, return a promise rejected with a TypeError exception.
-        if this.generic.stream().is_none() {
-            let exception = Exception::type_error("Cannot read from an empty stream");
-            return Ok(create_rejected_promise_from_exception(cx.vm(), cx.realm(), exception));
-        }
+            // 2. Let promise be a new promise.
+            let promise = StoredPromise::create(cx.vm(), cx.realm());
 
-        // 2. Let promise be a new promise.
-        let promise = create_promise(cx.vm(), cx.realm());
+            // 3. Let readRequest be a new read request with the following items:
+            //    chunk steps, given chunk
+            //        1. Resolve promise with «[ "value" → chunk, "done" → false ]».
+            //    close steps
+            //        1. Resolve promise with «[ "value" → undefined, "done" → true ]».
+            //    error steps, given e
+            //        1. Reject promise with e.
+            let read_request = ReadRequest::DefaultReaderRead(promise);
 
-        // 3. Let readRequest be a new read request with the following items:
-        //    chunk steps, given chunk
-        //        1. Resolve promise with «[ "value" → chunk, "done" → false ]».
-        //    close steps
-        //        1. Resolve promise with «[ "value" → undefined, "done" → true ]».
-        //    error steps, given e
-        //        1. Reject promise with e.
-        let read_request = ReadRequest::DefaultReaderRead(promise);
+            // 4. Perform ! ReadableStreamDefaultReaderRead(this, readRequest).
+            this.generic.run_read_steps_in_reader_realm(cx.vm(), || {
+                readable_stream_default_reader_read(cx.vm(), *this, read_request);
+            });
 
-        // 4. Perform ! ReadableStreamDefaultReaderRead(this, readRequest).
-        readable_stream_default_reader_read(cx.vm(), *this, read_request);
+            // 5. Return promise.
+            Ok(promise)
+        })
+    }
 
-        // 5. Return promise.
-        Ok(promise)
+    pub(crate) fn read<'w>(this: &Ref<Self>, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Promise<'w>> {
+        Ok(Self::read_steps(this, cx)?.load(cx))
     }
 
     // https://streams.spec.whatwg.org/#default-reader-release-lock
-    pub(crate) fn release_lock(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn release_lock(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // 1. If this.[[stream]] is undefined, return.
         if this.generic.stream().is_none() {
             return Ok(());
@@ -155,9 +164,14 @@ impl ReadableStreamDefaultReader {
     }
 
     // https://streams.spec.whatwg.org/#generic-reader-cancel
-    pub(crate) fn cancel(this: &Ref<Self>, cx: &mut CallContext, reason: Option<Value>) -> WebIdlResult<WebIdlPromise> {
+    pub(crate) fn cancel<'w>(
+        this: &Ref<Self>,
+        cx: &mut BrandedCallContext<'w>,
+        reason: Option<world::Value<'w>>,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        let reason = reason.map(world::Value::raw);
         let reader = ReadableStreamReader::ReadableStreamDefaultReader(*this);
-        Ok(ReadableStreamGenericReader::cancel(cx.vm(), reader, reason))
+        Ok(ReadableStreamGenericReader::cancel(cx.vm(), reader, reason).load(cx))
     }
 
     /// To read a chunk from a ReadableStreamDefaultReader reader, given a read request readRequest,
@@ -169,12 +183,7 @@ impl ReadableStreamDefaultReader {
     }
 
     // https://streams.spec.whatwg.org/#readablestreamdefaultreader-read-all-bytes
-    pub(crate) fn read_all_bytes(
-        vm: &Vm,
-        reader: Ref<Self>,
-        success_steps: CppBytesSteps,
-        failure_steps: CppValueSteps,
-    ) {
+    pub(crate) fn read_all_bytes(vm: &Vm, reader: Ref<Self>, steps: ReadAllBytesSteps) {
         let realm = reader.generic.closed_promise_realm();
 
         // To read all bytes from a ReadableStreamDefaultReader reader, given successSteps, which is an algorithm
@@ -188,8 +197,7 @@ impl ReadableStreamDefaultReader {
             realm,
             reader,
             bytes: core::cell::RefCell::new(Vec::new()),
-            success_steps,
-            failure_steps,
+            steps,
         });
 
         // 2. Perform ! ReadableStreamDefaultReaderRead(reader, readRequest).
@@ -197,17 +205,85 @@ impl ReadableStreamDefaultReader {
     }
 }
 
+impl ReadableStreamDefaultReader {
+    /// Reads all bytes from the reader, and returns a promise in the realm of its closed promise that is fulfilled
+    /// with an ArrayBuffer of the bytes or rejected with the error.
+    // FIXME: This function is a promise-based wrapper around "read all bytes". The spec changed this function to not
+    //        use promises in https://github.com/whatwg/streams/commit/f894acdd417926a2121710803cef593e15127964 -
+    //        however, it seems that the FileAPI blob specification has not been updated to match, see:
+    //        https://github.com/w3c/FileAPI/issues/187.
+    pub(crate) fn read_all_bytes_deprecated(vm: &Vm, reader: Ref<Self>) -> StoredPromise {
+        let realm = reader.generic.closed_promise_realm();
+        let promise = StoredPromise::create(vm, realm);
+        Self::read_all_bytes(
+            vm,
+            reader,
+            ReadAllBytesSteps::IntoPromise(ReadAllBytesIntoPromise { realm, promise }),
+        );
+        promise
+    }
+}
+
+/// The successSteps and the failureSteps of reading all bytes into a promise.
+#[derive(Trace)]
+pub(crate) struct ReadAllBytesIntoPromise {
+    realm: Gc<Realm>,
+    promise: StoredPromise,
+}
+
+impl ReadAllBytesIntoPromise {
+    fn success_steps(&self, vm: &Vm, bytes: Vec<u8>) {
+        let buffer = ArrayBuffer::create_from_bytes(vm, self.realm, &bytes, ArrayBufferShared::No);
+        self.promise.resolve(vm, Value::from_object(buffer));
+    }
+
+    fn failure_steps(&self, vm: &Vm, error: Value) {
+        self.promise.reject(vm, error);
+    }
+}
+
+/// The successSteps and the failureSteps of reading all bytes, which C++ or Rust gives.
+#[derive(Trace)]
+pub(crate) enum ReadAllBytesSteps {
+    Cpp {
+        success_steps: CppBytesSteps,
+        failure_steps: CppFailureSteps,
+    },
+    /// The steps of fully reading a Fetch body.
+    FullyRead(FullyReadSteps),
+    /// The steps of reading all bytes into a promise.
+    IntoPromise(ReadAllBytesIntoPromise),
+}
+
+impl ReadAllBytesSteps {
+    // successSteps, which is an algorithm accepting a byte sequence
+    fn call_success_steps(&self, vm: &Vm, bytes: Vec<u8>) {
+        match self {
+            Self::Cpp { success_steps, .. } => success_steps.call(&bytes),
+            Self::FullyRead(steps) => steps.success_steps(vm, bytes),
+            Self::IntoPromise(steps) => steps.success_steps(vm, bytes),
+        }
+    }
+
+    // failureSteps, which is an algorithm accepting a JavaScript value
+    fn call_failure_steps(&self, vm: &Vm, error: Value) {
+        match self {
+            Self::Cpp { failure_steps, .. } => failure_steps.call(error),
+            Self::FullyRead(steps) => steps.failure_steps(vm, error),
+            Self::IntoPromise(steps) => steps.failure_steps(vm, error),
+        }
+    }
+}
+
 /// The state of a read-loop, https://streams.spec.whatwg.org/#read-loop, whose read request reads the next chunk with
 /// the same state.
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct ReadLoop {
     realm: Gc<Realm>,
     reader: Ref<ReadableStreamDefaultReader>,
     #[gc(untraced)]
     bytes: core::cell::RefCell<Vec<u8>>,
-    success_steps: CppBytesSteps,
-    failure_steps: CppValueSteps,
+    steps: ReadAllBytesSteps,
 }
 
 static READ_LOOP_CLASS: EmbedderClass<ReadLoop> = EmbedderClass::new("ReadLoop");
@@ -227,7 +303,7 @@ impl ReadLoop {
         };
         let Some(array) = typed_array.filter(|typed_array| typed_array.kind() == TypedArrayKind::Uint8Array) else {
             let error = exception_value(vm, this.realm, Exception::type_error("Chunk data is not Uint8Array"));
-            this.failure_steps.call(error);
+            this.steps.call_failure_steps(vm, error);
             return;
         };
 
@@ -247,16 +323,16 @@ impl ReadLoop {
     }
 
     // close steps
-    pub(crate) fn close_steps(&self) {
+    pub(crate) fn close_steps(&self, vm: &Vm) {
         // 1. Call successSteps with bytes.
         let bytes = core::mem::take(&mut *self.bytes.borrow_mut());
-        self.success_steps.call(&bytes);
+        self.steps.call_success_steps(vm, bytes);
     }
 
     // error steps, given e
-    pub(crate) fn error_steps(&self, error: Value) {
+    pub(crate) fn error_steps(&self, vm: &Vm, error: Value) {
         // 1. Call failureSteps with e.
-        self.failure_steps.call(error);
+        self.steps.call_failure_steps(vm, error);
     }
 }
 
@@ -308,7 +384,9 @@ pub(crate) fn readable_stream_default_reader_read(
                     ReadableStreamDefaultController::pull_steps(controller, vm, read_request);
                 }
                 ReadableStreamController::ReadableByteStreamController(controller) => {
-                    ReadableByteStreamController::pull_steps(controller, &reader.generic.context(vm), read_request);
+                    reader.generic.with_context(vm, |cx| {
+                        ReadableByteStreamController::pull_steps(controller, cx, read_request);
+                    });
                 }
             }
         }
@@ -331,7 +409,7 @@ pub(crate) fn readable_stream_default_reader_release(vm: &Vm, reader: Ref<Readab
 
 // https://streams.spec.whatwg.org/#set-up-readable-stream-default-reader
 pub(crate) fn set_up_readable_stream_default_reader(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     reader: Ref<ReadableStreamDefaultReader>,
     stream: Ref<ReadableStream>,
 ) -> WebIdlResult<()> {

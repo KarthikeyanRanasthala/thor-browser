@@ -8,6 +8,8 @@
 #include <LibURL/Site.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalDocument.h>
+#include <LibWebView/CanonicalNavigable.h>
+#include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/RequestServerSiteBindings.h>
@@ -19,7 +21,67 @@ unsigned RequestServerSiteBindings::SiteTraits::hash(Site const& site)
     auto hash = site.top_level_site.hash();
     if (site.frame_site.has_value())
         hash = pair_int_hash(hash, site.frame_site->hash());
-    return hash;
+    return pair_int_hash(hash, (site.may_be_without_cross_site_ancestor ? 1u : 0u) | (site.may_be_same_site ? 2u : 0u));
+}
+
+// NB: A document is placed in a process before it is active. A document of a child navigable that is not in the
+//     navigable tree yet, which is the initial about:blank of a new child navigable, gives no grants here. Its process
+//     hosts its container document, whose origin it has and whose grants cover it.
+static CanonicalNavigable const* navigable_of(CanonicalDocument const& document)
+{
+    return CanonicalTraversable::navigable_with_active_browsing_context(document.browsing_context());
+}
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-settings-for-window-objects:concept-settings-object-has-cross-site-ancestor
+static bool may_be_without_cross_site_ancestor(CanonicalDocument const& document)
+{
+    if (document.is_top_level())
+        return true;
+    auto const* navigable = navigable_of(document);
+    auto const* parent = navigable ? navigable->parent() : nullptr;
+    if (!parent)
+        return false;
+    return !parent->active_document_has_cross_site_ancestor() && parent->active_document().origin().is_same_site(document.origin());
+}
+
+// https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#section-5.2.1
+// Whether the document's "site for cookies" is its top-level origin rather than an opaque origin.
+static bool may_be_same_site(CanonicalDocument const& document)
+{
+    // NB: The URL of a document only changes to one of the same origin.
+    auto origin_for_cookies = [](CanonicalDocument const& document) {
+        if (has_flag(document.active_sandboxing_flag_set(), Web::HTML::SandboxingFlagSet::SandboxedOrigin))
+            return document.creation_url().origin();
+        return document.origin();
+    };
+
+    if (document.is_top_level())
+        return true;
+    auto const* navigable = navigable_of(document);
+    if (!navigable)
+        return false;
+
+    // 1. Let top-document be the active document in document's navigable's top-level traversable.
+    // 2. Let top-origin be the origin of top-document's URI if top-document's sandboxed origin browsing context flag
+    //    is set, and top-document's origin otherwise.
+    auto const& top_document = navigable->top_level_traversable().active_document();
+    auto top_origin = origin_for_cookies(top_document);
+
+    // 3. Let documents be a list consisting of the active documents of document's inclusive ancestor navigables.
+    // NB: The document is not its navigable's active document yet, so it takes that one's place.
+    // 4. For each item in documents:
+    //    1. Let origin be the origin of item's URI if item's sandboxed origin browsing context flag is set, and item's
+    //       origin otherwise.
+    //    2. If origin is not same-site with top-origin, return an origin set to an opaque origin.
+    if (!origin_for_cookies(document).is_same_site(top_origin))
+        return false;
+    for (auto const* ancestor = navigable->parent(); ancestor; ancestor = ancestor->parent()) {
+        if (!origin_for_cookies(ancestor->active_document()).is_same_site(top_origin))
+            return false;
+    }
+
+    // 5. Return top-origin.
+    return true;
 }
 
 RequestServerSiteBindings::RequestServerSiteBindings(ConnectionHandler connection_handler)
@@ -56,11 +118,6 @@ bool RequestServerSiteBindings::has_client(int client_id) const
     return any_of(m_site_client_ids, [&](auto const& entry) { return entry.value == client_id; });
 }
 
-void RequestServerSiteBindings::did_disconnect(int client_id)
-{
-    m_connected_client_ids.remove(client_id);
-}
-
 void RequestServerSiteBindings::bind_sites_of(CanonicalDocument const& document)
 {
     auto top_level_origin = document.top_level_origin();
@@ -72,7 +129,17 @@ void RequestServerSiteBindings::bind_sites_of(CanonicalDocument const& document)
     if (!top_level_site.has_value())
         return;
 
-    bind({ top_level_site.release_value(), URL::Site::serialize_for_partitioning(document.origin()) });
+    bind({ top_level_site.release_value(), URL::Site::serialize_for_partitioning(document.origin()), may_be_without_cross_site_ancestor(document), may_be_same_site(document) });
+}
+
+void RequestServerSiteBindings::bind_sites_of_service_worker(URL::Origin const& origin, URL::Origin const& top_level_origin, bool has_cross_site_ancestor)
+{
+    auto top_level_site = URL::Site::serialize_for_partitioning(top_level_origin);
+    if (!top_level_site.has_value())
+        return;
+
+    auto may_be_same_site = !has_cross_site_ancestor && origin.is_same_site(top_level_origin);
+    bind({ top_level_site.release_value(), URL::Site::serialize_for_partitioning(origin), !has_cross_site_ancestor, may_be_same_site });
 }
 
 void RequestServerSiteBindings::bind_sites_of(RequestServerSiteBindings const& other)
@@ -81,18 +148,13 @@ void RequestServerSiteBindings::bind_sites_of(RequestServerSiteBindings const& o
         bind(site);
 }
 
-bool RequestServerSiteBindings::may_use_cookies_under(int client_id, Utf16String const& top_level_site, URL::URL const& url) const
+bool RequestServerSiteBindings::may_use_cookies_under(int client_id, Utf16String const& top_level_site) const
 {
     // A client of a site's RequestServer makes requests under that site alone.
     for (auto const& [client_top_level_site, site_client_id] : m_site_client_ids) {
         if (site_client_id == client_id && client_top_level_site != top_level_site)
             return false;
     }
-
-    // FIXME: The process of the document that starts a navigation makes the navigation's requests. Until the UI process
-    //        makes navigation requests itself, a client may use the cookies of a navigation to the request's URL.
-    if (URL::Site::serialize_for_partitioning(url.origin()) == top_level_site)
-        return true;
 
     return any_of(m_sites, [&](Site const& site) { return site.top_level_site == top_level_site; });
 }
@@ -118,10 +180,10 @@ ErrorOr<void> RequestServerSiteBindings::reconnect_lost_clients(RequestServerIns
     return {};
 }
 
-ErrorOr<RequestServerClientConnection> RequestServerSiteBindings::replace_client(Optional<Utf16String> const& top_level_site, bool navigation_authorized)
+ErrorOr<RequestServerClientConnection> RequestServerSiteBindings::replace_client(Optional<Utf16String> const& top_level_site)
 {
-    if (!client_id_for(top_level_site).has_value() && !navigation_authorized)
-        return Error::from_string_literal("No existing client or authorized navigation for this site");
+    if (!client_id_for(top_level_site).has_value())
+        return Error::from_string_literal("No existing client for this site");
 
     auto session = m_session.strong_ref();
     if (!session)
@@ -164,7 +226,6 @@ ErrorOr<RequestServerClientConnection> RequestServerSiteBindings::connect_client
     VERIFY(session);
 
     auto connection = TRY(RequestServerManager::the().connect_new_client(instance, *session, RequestServer::SiteBinding::Bound));
-    m_connected_client_ids.set(connection.client_id);
     if (top_level_site.has_value()) {
         m_site_client_ids.set(*top_level_site, connection.client_id);
         for (auto const& site : m_sites) {
@@ -216,7 +277,7 @@ void RequestServerSiteBindings::send(Site const& site) const
     if (!instance)
         return;
 
-    (void)send_sync_to_helper<Messages::RequestServerControl::BindClientToSite>(instance->control_client(), *client_id, site.top_level_site, site.frame_site);
+    (void)send_sync_to_helper<Messages::RequestServerControl::BindClientToSite>(instance->control_client(), *client_id, site.top_level_site, site.frame_site, site.may_be_without_cross_site_ancestor, site.may_be_same_site);
 }
 
 }

@@ -6,7 +6,6 @@
 
 #pragma once
 
-#include <LibJS/Forward.h>
 #include <LibWeb/Animations/AnimationEffect.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/PropertyNameAndID.h>
@@ -29,15 +28,6 @@ class SVGAnimationElement : public SVGElement {
 public:
     GC::Ptr<SVGElement> target_element();
 
-    void set_onbegin(GC::Ptr<WebIDL::CallbackType>);
-    GC::Ptr<WebIDL::CallbackType> onbegin();
-
-    void set_onend(GC::Ptr<WebIDL::CallbackType>);
-    GC::Ptr<WebIDL::CallbackType> onend();
-
-    void set_onrepeat(GC::Ptr<WebIDL::CallbackType>);
-    GC::Ptr<WebIDL::CallbackType> onrepeat();
-
     WebIDL::ExceptionOr<float> get_start_time();
     float get_current_time();
     WebIDL::ExceptionOr<float> get_simple_duration();
@@ -51,7 +41,7 @@ public:
     void dispatch_pending_time_event(Animations::RustFFI::FfiPendingAnimationEvent const&);
 
 protected:
-    SVGAnimationElement(DOM::Document&, DOM::QualifiedName);
+    explicit SVGAnimationElement(DOM::RustMadePrefix);
 
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void finalize() override;

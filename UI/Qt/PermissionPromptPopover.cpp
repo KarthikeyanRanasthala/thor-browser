@@ -4,12 +4,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibCore/BrowserVersion.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/PermissionPromptPopover.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Theme.h>
 
+#include <QComboBox>
 #include <QHBoxLayout>
 #include <QHideEvent>
 #include <QKeyEvent>
@@ -39,6 +41,8 @@ static QString requester_text(WebView::PermissionPromptRequest const& request)
 static QString feature_text(Web::Permissions::PermissionName name)
 {
     switch (name) {
+    case Web::Permissions::PermissionName::Camera:
+        return QStringLiteral("use your camera");
     case Web::Permissions::PermissionName::Geolocation:
         return QStringLiteral("know your location");
     case Web::Permissions::PermissionName::Microphone:
@@ -59,6 +63,8 @@ static bool offers_one_time_grant(Web::Permissions::PermissionName name)
 static ChromeIcon feature_icon(Web::Permissions::PermissionName name)
 {
     switch (name) {
+    case Web::Permissions::PermissionName::Camera:
+        return ChromeIcon::Camera;
     case Web::Permissions::PermissionName::Geolocation:
         return ChromeIcon::Location;
     case Web::Permissions::PermissionName::Microphone:
@@ -92,7 +98,7 @@ PermissionPromptPopover::PermissionPromptPopover(QWidget* parent, WebView::Permi
     header->addWidget(m_icon_tile, 0, Qt::AlignTop);
     auto is_notice = request.kind == WebView::PermissionPromptKind::SystemDeniedNotice;
     auto title_text = is_notice
-        ? QStringLiteral("Ladybird can't %1").arg(feature_text(request.name))
+        ? QStringLiteral(BROWSER_NAME " can't %1").arg(feature_text(request.name))
         : QStringLiteral("%1 wants to %2").arg(requester_text(request), feature_text(request.name));
     auto* title = new QLabel(title_text, &card());
     title->setObjectName("LadybirdPermissionPromptTitle");
@@ -102,17 +108,33 @@ PermissionPromptPopover::PermissionPromptPopover(QWidget* parent, WebView::Permi
     layout->addLayout(header);
 
     // Shown while the system hasn't yet been asked whether Ladybird may use the feature: it asks right after this prompt.
-    auto* hint = new QLabel(QStringLiteral("Your system will then ask you to let Ladybird %1.").arg(feature_text(request.name)), &card());
+    auto* hint = new QLabel(QStringLiteral("Your system will then ask you to let " BROWSER_NAME " %1.").arg(feature_text(request.name)), &card());
     hint->setObjectName("LadybirdPermissionPromptHint");
     hint->setWordWrap(true);
     hint->setVisible(request.show_os_hint);
     layout->addWidget(hint);
 
     if (is_notice) {
-        auto* body = new QLabel(QStringLiteral("Your system's privacy settings don't let Ladybird %1.").arg(feature_text(request.name)), &card());
+        auto* body = new QLabel(QStringLiteral("Your system's privacy settings don't let " BROWSER_NAME " %1.").arg(feature_text(request.name)), &card());
         body->setObjectName("LadybirdPermissionPromptBody");
         body->setWordWrap(true);
         layout->addWidget(body);
+    }
+
+    // Where the site leaves the choice of device to the user, the allowing answers are for the one picked here.
+    if (!is_notice && request.devices.size() > 1) {
+        m_device_picker = new QComboBox(&card());
+        m_device_picker->setObjectName("LadybirdPermissionPromptDevicePicker");
+        m_device_picker->setAccessibleName("Device");
+        m_device_picker->setAttribute(Qt::WA_LayoutUsesWidgetRect);
+        for (auto const& device : request.devices) {
+            auto label = device.label.is_empty() ? QStringLiteral("Unnamed device") : qstring_from_ak_string(device.label);
+            m_device_picker->addItem(label);
+            if (device.is_default)
+                m_device_picker->setCurrentIndex(m_device_picker->count() - 1);
+        }
+        layout->addSpacing(8);
+        layout->addWidget(m_device_picker);
     }
 
     layout->addSpacing(8);
@@ -218,6 +240,11 @@ void PermissionPromptPopover::finish(Web::Permissions::PromptOutcome outcome)
         return;
     m_finished = true;
     hide();
+    auto allowed = outcome == Web::Permissions::PromptOutcome::AllowAlways || outcome == Web::Permissions::PromptOutcome::AllowOnce;
+    if (allowed && m_device_picker && on_device_chosen) {
+        if (auto index = m_device_picker->currentIndex(); index >= 0 && static_cast<size_t>(index) < m_request.devices.size())
+            on_device_chosen(m_request.devices[index].id);
+    }
     if (on_outcome)
         on_outcome(outcome);
 }

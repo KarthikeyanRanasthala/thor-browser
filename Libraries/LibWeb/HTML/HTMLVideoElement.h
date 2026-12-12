@@ -24,7 +24,6 @@ struct VideoFrame {
 
 class HTMLVideoElement final : public HTMLMediaElement {
     WEB_WRAPPABLE(HTMLVideoElement, HTMLMediaElement);
-    GC_DECLARE_ALLOCATOR(HTMLVideoElement);
 
 public:
     virtual ~HTMLVideoElement() override;
@@ -54,7 +53,7 @@ public:
     };
     Representation current_representation() const;
 
-    GC::Ref<WebIDL::Promise> request_picture_in_picture();
+    void request_picture_in_picture(GC::Ref<WebIDL::Promise>);
     // Whether requestPictureInPicture() would enter Picture-in-Picture if it were given a user activation.
     bool can_enter_picture_in_picture() const;
 
@@ -70,21 +69,16 @@ public:
     void for_each_visual_clone(Function<void(HTMLVideoElement&)> const&) const;
     void clear_visual_clones();
 
-    GC::Ref<VideoPlaybackQuality> get_video_playback_quality();
-
     WebIDL::UnsignedLong request_video_frame_callback(GC::Ref<WebIDL::CallbackType>);
     void cancel_video_frame_callback(WebIDL::UnsignedLong handle);
     bool has_video_frame_request_callbacks() const { return !m_list_of_video_frame_request_callbacks.is_empty(); }
     void run_the_video_frame_request_callbacks(HighResolutionTime::DOMHighResTimeStamp now);
+    // NB: Whether a callback being run is at the index, and its callback, which is null if it was canceled.
+    bool running_video_frame_request_callback(size_t index, GC::Ptr<WebIDL::CallbackType>& callback) const;
     virtual void request_rendering_update_for_video_frame_callbacks() override;
 
-    WebIDL::CallbackType* onenterpictureinpicture();
-    void set_onenterpictureinpicture(WebIDL::CallbackType*);
-    WebIDL::CallbackType* onleavepictureinpicture();
-    void set_onleavepictureinpicture(WebIDL::CallbackType*);
-
 private:
-    HTMLVideoElement(DOM::Document&, DOM::QualifiedName);
+    explicit HTMLVideoElement(DOM::RustMadePrefix);
     virtual void finalize() override;
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void adopted_from(DOM::Document&) override;
@@ -94,16 +88,12 @@ private:
     // https://html.spec.whatwg.org/multipage/media.html#the-video-element:dimension-attributes
     virtual bool supports_dimension_attributes() const override { return true; }
 
-    virtual bool is_html_video_element() const override { return true; }
     virtual bool is_shown_elsewhere() const override;
     virtual HTMLMediaElement& media_element_for_controls() override;
-
-    virtual CSS::ElementBoxKind box_kind() const override;
 
     WebIDL::ExceptionOr<void> determine_element_poster_frame(Optional<Utf16String> const& poster);
     void run_disable_picture_in_picture_steps();
 
-    GC::Ptr<HTML::VideoTrack> m_video_track;
     VideoFrame m_current_frame;
     Optional<Gfx::DecodedImageFrame> m_poster_frame;
 
@@ -132,12 +122,5 @@ private:
     // https://wicg.github.io/video-rvfc/#last-presented-frame-identifier
     u64 m_last_presented_frame_identifier { 0 };
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<HTML::HTMLVideoElement>() const { return is_html_video_element(); }
 
 }

@@ -1026,9 +1026,104 @@ TEST_CASE(test_exif)
     EXPECT(plugin_decoder->metadata().has_value());
     auto const& exif_metadata = static_cast<Gfx::ExifMetadata const&>(plugin_decoder->metadata().value());
     EXPECT_EQ(*exif_metadata.orientation(), Gfx::TIFF::Orientation::Rotate90Clockwise);
+    EXPECT_EQ(frame.image->alpha_type(), Gfx::AlphaType::Unpremultiplied);
 
     EXPECT_EQ(frame.image->get_pixel(65, 70), Gfx::Color(0, 255, 0));
     EXPECT_EQ(frame.image->get_pixel(190, 10), Gfx::Color(255, 0, 0));
+}
+
+// The orientation fixtures are a 40x20 image of red, lime, blue and yellow quadrants, clockwise from the top left. The
+// corners are given as 'r', 'l', 'b' or 'y': top left, top right, bottom left, bottom right.
+static void expect_quadrant_corners(Gfx::Bitmap const& image, Array<char, 4> corners)
+{
+    auto color_name = [](Gfx::Color color) {
+        if (color.red() > 200 && color.green() > 200 && color.blue() < 80)
+            return 'y';
+        if (color.red() > 200)
+            return 'r';
+        if (color.green() > 200)
+            return 'l';
+        if (color.blue() > 200)
+            return 'b';
+        return '?';
+    };
+    auto width = image.width();
+    auto height = image.height();
+    EXPECT_EQ(color_name(image.get_pixel(2, 2)), corners[0]);
+    EXPECT_EQ(color_name(image.get_pixel(width - 3, 2)), corners[1]);
+    EXPECT_EQ(color_name(image.get_pixel(2, height - 3)), corners[2]);
+    EXPECT_EQ(color_name(image.get_pixel(width - 3, height - 3)), corners[3]);
+}
+
+TEST_CASE(test_jpeg_exif_orientation)
+{
+    struct Case {
+        StringView path;
+        Gfx::IntSize size;
+        Array<char, 4> corners;
+    };
+    static constexpr Array cases {
+        Case { "jpg/exif-orientation-1.jpg"sv, { 40, 20 }, { 'r', 'l', 'b', 'y' } },
+        Case { "jpg/exif-orientation-2.jpg"sv, { 40, 20 }, { 'l', 'r', 'y', 'b' } },
+        Case { "jpg/exif-orientation-3.jpg"sv, { 40, 20 }, { 'y', 'b', 'l', 'r' } },
+        Case { "jpg/exif-orientation-4.jpg"sv, { 40, 20 }, { 'b', 'y', 'r', 'l' } },
+        Case { "jpg/exif-orientation-5.jpg"sv, { 20, 40 }, { 'r', 'b', 'l', 'y' } },
+        Case { "jpg/exif-orientation-6.jpg"sv, { 20, 40 }, { 'b', 'r', 'y', 'l' } },
+        Case { "jpg/exif-orientation-7.jpg"sv, { 20, 40 }, { 'y', 'l', 'b', 'r' } },
+        Case { "jpg/exif-orientation-8.jpg"sv, { 20, 40 }, { 'l', 'y', 'r', 'b' } },
+    };
+    for (auto const& test_case : cases) {
+        auto file = TRY_OR_FAIL(Core::MappedFile::map(ByteString::formatted(TEST_INPUT("{}"), test_case.path)));
+        EXPECT(Gfx::JPEGImageDecoderPlugin::sniff(file->bytes()));
+        auto plugin_decoder = TRY_OR_FAIL(Gfx::JPEGImageDecoderPlugin::create(file->bytes()));
+        auto frame = TRY_OR_FAIL(expect_single_frame_of_size(*plugin_decoder, test_case.size));
+        EXPECT(plugin_decoder->metadata().has_value());
+
+        expect_quadrant_corners(*frame.image, test_case.corners);
+    }
+}
+
+TEST_CASE(test_jpeg_exif_orientation_cmyk)
+{
+    auto file = TRY_OR_FAIL(Core::MappedFile::map(TEST_INPUT("jpg/exif-orientation-6-cmyk.jpg"sv)));
+    auto plugin_decoder = TRY_OR_FAIL(Gfx::JPEGImageDecoderPlugin::create(file->bytes()));
+    auto frame = TRY_OR_FAIL(expect_single_frame_of_size(*plugin_decoder, { 20, 40 }));
+    expect_quadrant_corners(*frame.image, { 'b', 'r', 'y', 'l' });
+
+    EXPECT_EQ(plugin_decoder->natural_frame_format(), Gfx::NaturalFrameFormat::CMYK);
+    auto cmyk_frame = TRY_OR_FAIL(plugin_decoder->cmyk_frame());
+    EXPECT_EQ(cmyk_frame->size(), Gfx::IntSize(20, 40));
+}
+
+TEST_CASE(test_avif_rotation_and_mirroring)
+{
+    // orientation-r<r>-m<m>.avif has an 'irot' of r anticlockwise quarter turns, then an 'imir' across axis m.
+    struct Case {
+        StringView path;
+        Gfx::IntSize size;
+        Array<char, 4> corners;
+    };
+    static constexpr Array cases {
+        Case { "avif/orientation-r0.avif"sv, { 40, 20 }, { 'r', 'l', 'b', 'y' } },
+        Case { "avif/orientation-r0-m0.avif"sv, { 40, 20 }, { 'b', 'y', 'r', 'l' } },
+        Case { "avif/orientation-r0-m1.avif"sv, { 40, 20 }, { 'l', 'r', 'y', 'b' } },
+        Case { "avif/orientation-r1.avif"sv, { 20, 40 }, { 'l', 'y', 'r', 'b' } },
+        Case { "avif/orientation-r1-m0.avif"sv, { 20, 40 }, { 'r', 'b', 'l', 'y' } },
+        Case { "avif/orientation-r1-m1.avif"sv, { 20, 40 }, { 'y', 'l', 'b', 'r' } },
+        Case { "avif/orientation-r2.avif"sv, { 40, 20 }, { 'y', 'b', 'l', 'r' } },
+        Case { "avif/orientation-r2-m0.avif"sv, { 40, 20 }, { 'l', 'r', 'y', 'b' } },
+        Case { "avif/orientation-r2-m1.avif"sv, { 40, 20 }, { 'b', 'y', 'r', 'l' } },
+        Case { "avif/orientation-r3.avif"sv, { 20, 40 }, { 'b', 'r', 'y', 'l' } },
+        Case { "avif/orientation-r3-m0.avif"sv, { 20, 40 }, { 'y', 'l', 'b', 'r' } },
+        Case { "avif/orientation-r3-m1.avif"sv, { 20, 40 }, { 'r', 'b', 'l', 'y' } },
+    };
+    for (auto const& test_case : cases) {
+        auto file = TRY_OR_FAIL(Core::MappedFile::map(ByteString::formatted(TEST_INPUT("{}"), test_case.path)));
+        EXPECT(Gfx::AVIFImageDecoderPlugin::sniff(file->bytes()));
+        auto plugin_decoder = TRY_OR_FAIL(Gfx::AVIFImageDecoderPlugin::create(file->bytes()));
+        auto frame = TRY_OR_FAIL(expect_single_frame_of_size(*plugin_decoder, test_case.size));
+        expect_quadrant_corners(*frame.image, test_case.corners);
+    }
 }
 
 TEST_CASE(test_exif_orientation_transpose_non_square)
@@ -1141,15 +1236,14 @@ TEST_CASE(test_png_malformed_frame)
     }
 }
 
-// Regression test: libpng longjmp() out of png_read_image() must not leak the in-flight row-pointers buffer or bitmap
-// from PNGLoadingContext::read_frames(). The fixture has a valid IHDR, but a corrupted IDAT body that decompresses past
-// its zlib end-of-block marker — forcing libpng to longjmp mid-decode.
-TEST_CASE(test_png_corrupt_idat_does_not_leak_on_libpng_longjmp)
+// A failure in the middle of decoding must not leak the bitmap the frame was being decoded into. The fixture has a valid
+// IHDR, but a corrupted IDAT body that decompresses past its zlib end-of-block marker, so decoding fails mid-frame.
+TEST_CASE(test_png_corrupt_idat_does_not_leak)
 {
     auto file = TRY_OR_FAIL(Core::MappedFile::map(TEST_INPUT("png/corrupt-idat.png"sv)));
     auto plugin_or_error = Gfx::PNGImageDecoderPlugin::create(file->bytes());
-    // PNGImageDecoderPlugin::create() catches the libpng error and falls back to a single-frame placeholder — so we
-    // don't assert on the result here. The test passes if the run completes without LeakSanitizer reports.
+    // PNGImageDecoderPlugin::create() falls back to a single-frame placeholder when decoding fails, so the result is
+    // not checked here. The test passes if the run completes without LeakSanitizer reports.
     if (!plugin_or_error.is_error())
         (void)plugin_or_error.release_value()->frame(0);
 }
@@ -1609,4 +1703,107 @@ TEST_CASE(test_avif_missing_pixi_property)
 {
     auto file = TRY_OR_FAIL(Core::MappedFile::map(TEST_INPUT("avif/missing-pixi-property.avif"sv)));
     EXPECT(Gfx::AVIFImageDecoderPlugin::sniff(file->bytes()));
+}
+
+TEST_CASE(test_avif_exif_without_tiff_header)
+{
+    // This is simple-lossy.avif with an added Exif item that holds only "Exif\0\0", without the TIFF header that
+    // should follow it.
+    auto file = TRY_OR_FAIL(Core::MappedFile::map(TEST_INPUT("avif/exif-without-tiff-header.avif"sv)));
+    EXPECT(Gfx::AVIFImageDecoderPlugin::sniff(file->bytes()));
+    auto plugin_decoder = TRY_OR_FAIL(Gfx::AVIFImageDecoderPlugin::create(file->bytes()));
+
+    auto frame = TRY_OR_FAIL(expect_single_frame_of_size(*plugin_decoder, { 240, 240 }));
+    EXPECT_EQ(frame.image->get_pixel(120, 232), Gfx::Color(0xf1, 0xef, 0xf0, 255));
+    EXPECT_EQ(frame.image->get_pixel(198, 202), Gfx::Color(0x7b, 0xaa, 0xd6, 255));
+}
+
+TEST_CASE(test_avif_grid)
+{
+    // A 64x128 grid of two 64x64 cells.
+    auto file = TRY_OR_FAIL(Core::MappedFile::map(TEST_INPUT("avif/grid.avif"sv)));
+    EXPECT(Gfx::AVIFImageDecoderPlugin::sniff(file->bytes()));
+    auto plugin_decoder = TRY_OR_FAIL(Gfx::AVIFImageDecoderPlugin::create(file->bytes()));
+
+    TRY_OR_FAIL(expect_single_frame_of_size(*plugin_decoder, { 64, 128 }));
+}
+
+TEST_CASE(test_avif_grid_size_differs_from_ispe)
+{
+    // These are grid.avif with the height in the grid item's 'ispe' property changed from 128 to 8 and to 256. The
+    // image has the size of the 'ispe' property until a frame is decoded, and the size of the grid afterwards.
+    Array test_inputs = {
+        TEST_INPUT("avif/grid-ispe-shorter-than-grid.avif"sv),
+        TEST_INPUT("avif/grid-ispe-taller-than-grid.avif"sv),
+    };
+
+    for (auto test_input : test_inputs) {
+        auto file = TRY_OR_FAIL(Core::MappedFile::map(test_input));
+        auto plugin_decoder = TRY_OR_FAIL(Gfx::AVIFImageDecoderPlugin::create(file->bytes()));
+        if (!plugin_decoder->frame(0).is_error())
+            FAIL(ByteString::formatted("Frame 0 of {} decoded without an error", test_input));
+    }
+}
+
+TEST_CASE(test_jpeg_gain_map)
+{
+    auto base_file = TRY_OR_FAIL(Core::MappedFile::map(TEST_INPUT("jpg/gain-map-base.jpg"sv)));
+    auto base_decoder = TRY_OR_FAIL(Gfx::JPEGImageDecoderPlugin::create(base_file->bytes()));
+    auto base_frame = TRY_OR_FAIL(expect_single_frame_of_size(*base_decoder, { 64, 36 }));
+    EXPECT(!TRY_OR_FAIL(base_decoder->gain_map()).has_value());
+
+    for (auto path : { "jpg/gain-map-ultra-hdr.jpg"sv, "jpg/gain-map-iso-21496-1.jpg"sv }) {
+        auto file = TRY_OR_FAIL(Core::MappedFile::map(ByteString::formatted(TEST_INPUT("{}"), path)));
+        auto decoder = TRY_OR_FAIL(Gfx::JPEGImageDecoderPlugin::create(file->bytes()));
+        auto frame = TRY_OR_FAIL(expect_single_frame_of_size(*decoder, { 64, 36 }));
+        for (int y = 0; y < 36; ++y)
+            EXPECT(memcmp(frame.image->scanline(y), base_frame.image->scanline(y), 64 * sizeof(Gfx::RawPixel)) == 0);
+
+        auto gain_map = TRY_OR_FAIL(decoder->gain_map());
+        EXPECT(gain_map.has_value());
+        if (!gain_map.has_value())
+            continue;
+        EXPECT_EQ(gain_map->image->size(), Gfx::IntSize(32, 18));
+        EXPECT_EQ(gain_map->image->get_pixel(2, 2), Gfx::Color(253, 253, 253));
+        EXPECT_EQ(gain_map->metadata.base_hdr_headroom, 0.f);
+        EXPECT_EQ(gain_map->metadata.alternate_hdr_headroom, 2.25f);
+        EXPECT_EQ(gain_map->metadata.gain_map_max[2], 2.25f);
+        EXPECT_EQ(gain_map->metadata.base_offset[0], 1.f / 64);
+        EXPECT(gain_map->metadata.use_base_color_space);
+        if (path == "jpg/gain-map-ultra-hdr.jpg"sv) {
+            EXPECT_EQ(gain_map->metadata.gain_map_min[0], 0.f);
+            EXPECT_EQ(gain_map->metadata.gamma[1], 1.5f);
+            EXPECT_EQ(gain_map->metadata.alternate_offset[0], 1.f / 64);
+        } else {
+            EXPECT_EQ(gain_map->metadata.gain_map_min[0], -0.25f);
+            EXPECT_EQ(gain_map->metadata.gamma[1], 2.f);
+            EXPECT_EQ(gain_map->metadata.alternate_offset[0], 2.f / 64);
+        }
+    }
+}
+
+TEST_CASE(test_jpeg_gain_map_invalid_mpf)
+{
+    auto file = TRY_OR_FAIL(Core::MappedFile::map(TEST_INPUT("jpg/gain-map-ultra-hdr.jpg"sv)));
+    auto bytes = TRY_OR_FAIL(ByteBuffer::copy(file->bytes()));
+    // The second MP Entry's TIFF-relative offset points past the end of the file.
+    bytes.span().slice(84, 4).fill(0xff);
+    auto decoder = TRY_OR_FAIL(Gfx::JPEGImageDecoderPlugin::create(bytes.bytes()));
+    TRY_OR_FAIL(expect_single_frame_of_size(*decoder, { 64, 36 }));
+    EXPECT(!TRY_OR_FAIL(decoder->gain_map()).has_value());
+}
+
+TEST_CASE(test_jpeg_gain_map_exif_orientation)
+{
+    auto file = TRY_OR_FAIL(Core::MappedFile::map(TEST_INPUT("jpg/gain-map-rotated.jpg"sv)));
+    auto decoder = TRY_OR_FAIL(Gfx::JPEGImageDecoderPlugin::create(file->bytes()));
+    TRY_OR_FAIL(expect_single_frame_of_size(*decoder, { 36, 64 }));
+
+    auto gain_map = TRY_OR_FAIL(decoder->gain_map());
+    EXPECT(gain_map.has_value());
+    if (!gain_map.has_value())
+        return;
+    EXPECT_EQ(gain_map->image->size(), Gfx::IntSize(18, 32));
+    EXPECT_EQ(gain_map->image->get_pixel(2, 2), Gfx::Color(253, 253, 253));
+    EXPECT_EQ(gain_map->image->get_pixel(2, 29), Gfx::Color(239, 239, 239));
 }

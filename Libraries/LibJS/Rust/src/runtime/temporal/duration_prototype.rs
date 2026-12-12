@@ -7,7 +7,7 @@
 //! %Temporal.Duration.prototype%.
 
 use ak::Utf16String;
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -99,7 +99,7 @@ fn get_options_or_string_option(vm: &Vm, value: Value, key: &PropertyKey) -> Thr
 
 impl DurationPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<DurationPrototype> {
-        realm.create_object(vm, |_| DurationPrototype {
+        realm.create_prototype_object(vm, |_| DurationPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,

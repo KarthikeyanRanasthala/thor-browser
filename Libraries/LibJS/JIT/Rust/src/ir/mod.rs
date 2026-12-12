@@ -38,6 +38,7 @@ use crate::code::ResumeMode;
 use crate::snapshot::CellId;
 use crate::snapshot::Intrinsic;
 use crate::snapshot::NativeCallTarget;
+use crate::snapshot::SampleSlot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct NodeId(pub u32);
@@ -138,6 +139,9 @@ pub enum BranchCondition {
     MagicalLength,
     /// The input is the `Repr::Pointer` of an object: is it extensible?
     Extensible,
+    /// The input is the `Repr::Pointer` of an object: does it have the
+    /// `[[IsHTMLDDA]]` internal slot (`document.all`)?
+    HtmlDdaObject,
     /// The input is the `Repr::Pointer` of an object: is it an array that a
     /// `[[Set]]` of an element it does not have defines that element on
     /// without running any code, because it is extensible, does not
@@ -152,6 +156,9 @@ pub enum BranchCondition {
     /// object of a generator or of an async function (and no async
     /// generator)?
     GeneratorObject,
+    /// The input is the `Repr::Pointer` of an object: is it a Proxy exotic
+    /// object?
+    ProxyObject,
     /// The input is the `Repr::Pointer` of an object: is it an array whose
     /// prototype is the realm's `%Array.prototype%`, and do that and
     /// `%Object.prototype%` have no indexed properties and nothing that may
@@ -185,6 +192,10 @@ pub enum BranchCondition {
     Double,
     /// The input is a tagged value: is it a string?
     String,
+    /// The inputs are tagged values: is either a boolean, undefined, null,
+    /// an object or a symbol, so that they are strictly equal exactly when
+    /// their bits are?
+    IdentityComparable,
     /// The input is the `Repr::Pointer` of a string (see
     /// `Op::StringAddress`): can its characters be read, because it is no
     /// rope or substring whose characters are elsewhere (see
@@ -204,7 +215,7 @@ pub enum BranchCondition {
     /// gives every binding a different name, and its binding values have
     /// room for it?
     NextBindingOfShape { name: u64, flags: u8 },
-    /// Input 0 is an object, input 1 the property iterator cache of a for-in
+    /// Input 0 is an object, input 1 the address of the property iterator cache of a for-in
     /// loop over it (`ObjectPropertyIteratorCacheData`): are the keys the
     /// cache holds still those of the object, because it has the shape (and
     /// packed indexed properties) the cache was made for and its prototype
@@ -433,7 +444,7 @@ pub enum VirtualObjectKind {
     /// the `AllocateFunction` it stands for copies, with the lexical and
     /// private environments in inputs 0 and 1: cell pointers, the latter null
     /// for none.
-    Closure { sample_slot: CellId },
+    Closure { sample_slot: SampleSlot },
 }
 
 /// Defines `Op` and `Op::name()`, the name of each variant, so that names cannot drift from the variants. Everything
@@ -475,7 +486,7 @@ define_ops! {
     ///
     /// Refinements: a check that exits unless its input 0 passes it (`CheckObject`,
     /// `CheckShape`, `CheckValue`, `CheckClosure`, `CheckAccessorFunction`,
-    /// `CheckElements`, `CheckTypedArray`, `CheckArray`, `CheckNonNegativeInt32`,
+    /// `CheckElements`, `CheckTypedArray`, `CheckArray`, `CheckNonNegativeInt32`, `CheckUint32IsInt32`,
     /// `CheckIdentityComparable`, `CheckAppendableArray`, `CheckBounds`,
     /// `CheckTypedArrayStorage`, `CheckNotHole`, `CheckInitialized`,
     /// `CheckPropertyAbsenceCacheable`), and a
@@ -632,25 +643,39 @@ define_ops! {
         /// native functions. Other callees go through the `Generic` slow path.
         /// `inlined_frame_bytes`, `stores_operands` and the inputs are like
         /// `CallDirect`'s, but always with the `this` value.
+        ///
+        /// With `through_call`, the callee is the call feedback's
+        /// `Function.prototype.call`, which forwards the call to its `this`
+        /// value: the node calls the forwarded call's `NativeCallTarget`
+        /// instead, with argument 0 (or undefined) as the `this` value and
+        /// the other arguments. Checks before the node exit unless the callee
+        /// is `Function.prototype.call` and its `this` value the target. It
+        /// always has inputs, and never stores operands.
         CallNative {
             executable: u32,
             pc: u32,
             inlined_frame_bytes: u32,
             stores_operands: bool,
+            through_call: bool,
         },
         /// The `GetById` or `GetLength` (for the getter) or `PutById` (for the
-        /// setter) at `pc` of the compiled function (never of an inlined call),
-        /// whose checks established that the property is an accessor whose
-        /// `part` is the raw native function `target`: calls it like
-        /// `CallNative` calls its target, with input 0 as the `this` value and
-        /// input 1 (for the setter) as the argument. The value is the getter's
-        /// result (for the setter, its result too).
+        /// setter) at `pc` of `executable`, whose checks established that the
+        /// property is an accessor whose `part` is the raw native function
+        /// `target`: calls it like `CallNative` calls its target, with input 0
+        /// as the `this` value and input 1 (for the setter) as the argument.
+        /// The value is the getter's result (for the setter, its result too).
+        ///
+        /// In an inlined callee, the call runs without the frames of the
+        /// inlined calls it is in, with `inlined_frame_bytes` like
+        /// `CallDirect`'s.
         CallNativeAccessor {
+            executable: u32,
             pc: u32,
+            inlined_frame_bytes: u32,
             part: AccessorPart,
             target: NativeCallTarget,
         },
-        /// The running frame's passed argument count, as an int32 value.
+        /// The running frame's passed argument count, as a `Repr::Int32`.
         ArgumentCount,
         /// The raw pointer in `field` of the running frame's execution context,
         /// as a `Repr::Pointer`. Nodes take the parts of the execution context
@@ -662,8 +687,8 @@ define_ops! {
             field: FrameField,
         },
         /// `arguments[i]` of the running frame's arguments object, which was
-        /// never created, for the index value in input 0: the argument slot
-        /// `arguments_base + i`. Exits unless the index is an int32 within the
+        /// never created, for the `Repr::Int32` index in input 0: the argument
+        /// slot `arguments_base + i`. Exits unless the index is within the
         /// passed arguments.
         LoadArgument {
             arguments_base: u32,
@@ -732,10 +757,15 @@ define_ops! {
         /// The `Repr::Int32` input 0, checked to be nonnegative. Exits with
         /// `ExitKind::Overflow` for unsigned counts above i32::MAX.
         CheckNonNegativeInt32,
+        /// The `Repr::Int32` input 0, the bits of a uint32, checked to be an
+        /// int32 too. Exits with `ExitKind::NotInt32`: this is what a
+        /// `CheckFloat64Int32` of the double of the uint32 checks.
+        CheckUint32IsInt32,
         /// The length of the typed array at the `Repr::Pointer` input 0, as a
         /// `Repr::Int32`, or 0 if its data is not cached (because its buffer is
-        /// detached or resizable) or its length does not fit in 32 bits: how
-        /// many elements `LoadElementAt` and `StoreElementAt` may access.
+        /// detached or resizable), and at most 2^31, which no int32 index
+        /// reaches: how many elements `LoadElementAt` and `StoreElementAt`
+        /// may access, compared with the index as unsigned.
         LoadTypedArrayLength,
         /// The cached offset of the typed array at the `Repr::Pointer` input 0
         /// within the primitive storage cage, as a `Repr::Pointer`. It may be
@@ -747,6 +777,10 @@ define_ops! {
         /// offset masked into the cage, as a `Repr::Pointer`. Whatever the
         /// offset, accesses at a zero-extended 32-bit index scaled by at most 8
         /// from it stay within the cage or the guard region past it.
+        ///
+        /// NB: The address keeps neither the typed array nor its buffer alive: the garbage collector finds cells through
+        ///     addresses of them or into them, and the cage holds no cells. Whatever accesses memory through it takes the address of the typed array as an input too
+        ///     (see `LoadElementAt`), so that the typed array is live wherever its storage is accessed.
         TypedArrayDataAddress,
         /// The `Repr::Pointer` storage offset input 0, checked to be valid.
         /// Exits with `ExitKind::OutOfBounds` if it is invalid, so a captured
@@ -760,15 +794,21 @@ define_ops! {
         /// object's `LoadElementsLength` and `LoadElementsCapacity`, or its
         /// `LoadTypedArrayLength`) of the object at the `Repr::Pointer` input 0,
         /// whose elements are of `kind`, in `kind.loaded_repr()`. For typed
-        /// arrays, input 0 is instead their `TypedArrayDataAddress`. A hole
-        /// of holey elements is the empty value.
+        /// arrays, input 0 is instead their `TypedArrayDataAddress`, and the
+        /// last input is the `Repr::Pointer` address of the typed array, which
+        /// no code reads: it keeps the typed array, and so the storage that
+        /// the data address points into, alive up to the access, wherever
+        /// the data address was computed. A hole of holey elements is the
+        /// empty value.
         LoadElementAt {
             kind: ElementsKind,
         },
         /// Stores input 2, in `kind.stored_repr()`, as the element at index
         /// input 1 (like for `LoadElementAt`) of the object at the
         /// `Repr::Pointer` input 0, whose elements are of `kind`. For typed
-        /// arrays, input 0 is instead their `TypedArrayDataAddress`.
+        /// arrays, input 0 is instead their `TypedArrayDataAddress`, and the
+        /// last input is the address of the typed array, like for
+        /// `LoadElementAt`.
         StoreElementAt {
             kind: ElementsKind,
         },
@@ -839,7 +879,7 @@ define_ops! {
         AllocateFunction {
             executable: u32,
             shared_function_data_index: u32,
-            sample_slot: CellId,
+            sample_slot: SampleSlot,
             legacy_caller: bool,
         },
         /// A new lexical environment of the compiled function's
@@ -1221,6 +1261,9 @@ define_ops! {
         /// the empty value. It saves the registers the call clobbers and restores
         /// them afterwards, so it is no call for the register allocator.
         OpenArrayIteration,
+        /// The cached keys of the object in tagged input 0, or empty on a
+        /// miss. Saves registers across the call like `OpenArrayIteration`.
+        OpenPropertyIteration,
         /// The `[[IteratedArrayLike]]` of the array iterator at the
         /// `Repr::Pointer` input 0, as a tagged value: the array, or `undefined`
         /// once the iterator is done.
@@ -1244,11 +1287,11 @@ define_ops! {
         LoadGeneratorCompletionValue,
 
         // For-in loops.
-        /// The number of keys of the property iterator cache input 0, as a
+        /// The number of keys of the property iterator cache at input 0, as a
         /// `Repr::Int32` (at most `i32::MAX`).
         LoadPropertyIteratorKeyCount,
         /// The key at the `Repr::Int32` index input 1, below their number, of
-        /// the property iterator cache input 0.
+        /// the property iterator cache at input 0.
         LoadPropertyIteratorKey,
 
         // Slow paths.
@@ -1283,7 +1326,7 @@ define_ops! {
         /// `executable` or the VM's keyed lookup cache has it, or the empty
         /// value. Where the key is a for-in loop's key at an index (see
         /// `LoadPropertyIteratorKey`), inputs 2 and 3 are its property
-        /// iterator cache and that index, and objects of the shape the cache
+        /// iterator cache address and that index, and objects of the shape the cache
         /// has read the property at the offset it has for the key first.
         ProbeKeyedCache {
             executable: u32,
@@ -1338,7 +1381,7 @@ define_ops! {
         /// the elements, or the runtime's lookup of objects whose lookups run no
         /// code). The empty value otherwise, and for other values than objects.
         /// Like `ProbeKeyedCache`, it may have a for-in loop's property
-        /// iterator cache and index as inputs 2 and 3, which tell for own
+        /// iterator cache address and index as inputs 2 and 3, which tell for own
         /// properties of objects of the cache's shape.
         ProbeHasProperty {
             own: bool,
@@ -1381,6 +1424,10 @@ pub enum Float64Function {
     Cos,
     Tan,
     Pow,
+    /// `Math.random`, which takes no number and draws a new one each time,
+    /// from the generator of the realm of the `Math.random` function whose
+    /// address is in input 0.
+    Random,
 }
 
 impl Float64Function {
@@ -1392,6 +1439,7 @@ impl Float64Function {
             Float64Function::Cos => "Cos",
             Float64Function::Tan => "Tan",
             Float64Function::Pow => "Pow",
+            Float64Function::Random => "Random",
         }
     }
 
@@ -1399,6 +1447,7 @@ impl Float64Function {
     pub fn argument_count(self) -> usize {
         match self {
             Float64Function::Pow => 2,
+            Float64Function::Random => 0,
             _ => 1,
         }
     }
@@ -1639,6 +1688,9 @@ pub struct Graph<'z> {
     pub zone: &'z Zone,
     /// Every node the graph ever had: passes remove nodes from blocks, never from here.
     pub nodes: ZoneVec<'z, Node<'z>>,
+    /// Only escape analysis adds virtual objects. Until then frame state walks need no second
+    /// pass to find their properties.
+    pub has_virtual_objects: bool,
     /// Blocks in linear order. Block 0 is the entry, and every block comes
     /// after all its predecessors except those reaching it over a loop back
     /// edge, and cold ones once the passes moved cold blocks last.
@@ -1710,6 +1762,7 @@ impl<'z> Graph<'z> {
         Self {
             zone,
             nodes: ZoneVec::new_in(zone),
+            has_virtual_objects: false,
             blocks: ZoneVec::new_in(zone),
             frame_states: ZoneVec::new_in(zone),
             embedded_cells: ZoneVec::new_in(zone),
@@ -1739,6 +1792,7 @@ impl<'z> Graph<'z> {
         let Graph {
             zone: _,
             nodes,
+            has_virtual_objects,
             blocks,
             frame_states,
             embedded_cells,
@@ -1763,6 +1817,7 @@ impl<'z> Graph<'z> {
         unwritten.union_with(unwritten_slots);
         Graph {
             zone,
+            has_virtual_objects: *has_virtual_objects,
             nodes: ZoneVec::from_iter_in(
                 nodes.iter().map(|node| Node {
                     op: node.op.clone(),
@@ -1873,7 +1928,7 @@ impl<'z> Graph<'z> {
                     seen.push(node);
                     pending.extend(data.inputs.iter().copied());
                 }
-                op if op.info().never_empty => {}
+                op if op.never_empty() => {}
                 _ => return false,
             }
         }
@@ -1968,7 +2023,7 @@ impl<'z> Graph<'z> {
         let is_virtual_object = |value: NodeId| matches!(self.node(value).op, Op::VirtualObject { .. });
         let mut objects = ZoneVec::new_in(work);
         // NB: Most frame states refer to no virtual object.
-        if !self.chain_values(id).any(|(_, value)| is_virtual_object(value)) {
+        if !self.has_virtual_objects || !self.chain_values(id).any(|(_, value)| is_virtual_object(value)) {
             return objects;
         }
         let mut pending = ZoneVec::new_in(work);
@@ -2011,6 +2066,9 @@ impl<'z> Graph<'z> {
 
     pub fn add_node(&mut self, node: Node<'z>) -> NodeId {
         let id = NodeId::from_index(self.nodes.len());
+        if matches!(node.op, Op::VirtualObject { .. }) {
+            self.has_virtual_objects = true;
+        }
         self.nodes.push(node);
         id
     }
@@ -2218,7 +2276,9 @@ mod tests {
         let value = graph.add(Op::Constant(value::UNDEFINED), &[], Some(Repr::Tagged), 0);
         let inner = graph.add(
             Op::VirtualObject {
-                kind: VirtualObjectKind::Object { shape: CellId(1) },
+                kind: VirtualObjectKind::Object {
+                    shape: CellId::from_address(1),
+                },
                 allocation: NodeId(0),
             },
             &[value],
@@ -2227,7 +2287,9 @@ mod tests {
         );
         let outer = graph.add(
             Op::VirtualObject {
-                kind: VirtualObjectKind::Object { shape: CellId(2) },
+                kind: VirtualObjectKind::Object {
+                    shape: CellId::from_address(2),
+                },
                 allocation: NodeId(1),
             },
             &[inner, value],

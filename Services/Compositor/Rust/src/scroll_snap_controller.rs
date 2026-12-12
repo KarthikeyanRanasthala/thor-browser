@@ -38,24 +38,6 @@ pub struct SnapScrollStart {
     pub is_absolute_scroll: bool,
 }
 
-impl Default for SnapScrollStart {
-    fn default() -> Self {
-        Self {
-            stable_node_id: AsyncScrollNodeStableID {
-                node_id: Default::default(),
-                kind: libcompositing_rust::scrolling::AsyncScrollNodeKind::Element,
-                pseudo_element_type: 0,
-            },
-            initial_scroll_offset: Default::default(),
-            unsnapped_scroll_destination: Default::default(),
-            relative_scroll_delta: Default::default(),
-            selection: Default::default(),
-            animation_kind: ScrollAnimationKind::SmoothScroll,
-            is_absolute_scroll: false,
-        }
-    }
-}
-
 // A step that selected the snap position the scrolling box already rests at, or is already scrolling to, is
 // consumed without disturbing where the box is going. Keys can still advance the input for that scroll.
 #[derive(Default)]
@@ -70,7 +52,6 @@ pub enum StepDecision {
     SnapScrollStart(SnapScrollStart),
 }
 
-#[derive(Default)]
 pub struct GestureEndSnap {
     pub scroll_node_index: SpatialNodeIndex,
     pub snap_scroll: SnapScrollStart,
@@ -95,9 +76,9 @@ struct NodeState {
     // burst of steps advances by the distance they asked for rather than by one snap position each.
     unsnapped_scroll_destination: Option<CssPixelPoint>,
     gesture_input_deadline: Option<MonotonicTime>,
-    // The offset this controller last left the scrolling box at; a box resting anywhere else has been scrolled by
-    // something else since, which ends the gesture.
-    expected_scroll_offset: Option<CssPixelPoint>,
+    // Whether something other than this controller has moved the scrolling box since the controller last left it,
+    // which ends the gesture.
+    moved_by_others_since_this_controller_left_it: bool,
     // The snap scroll of this controller's own that the box is scrolling under.
     snap_scroll: Option<InFlightSnapScroll>,
     gesture_start: Option<GestureStart>,
@@ -152,26 +133,18 @@ impl ScrollSnapController {
     // A gesture whose steps this controller chains awaits its next step until its input deadline passes, and ends
     // once that happens without one.
     pub fn boxes_with_gesture_awaiting_input(&self) -> Vec<AsyncScrollNodeStableID> {
-        let mut boxes = Vec::new();
-        for (stable_node_id, state) in &self.nodes {
-            if state.gesture_input_deadline.is_some() {
-                boxes.push(*stable_node_id);
-            }
-        }
-        boxes
+        self.nodes
+            .iter()
+            .filter(|(_, state)| state.gesture_input_deadline.is_some())
+            .map(|(stable_node_id, _)| *stable_node_id)
+            .collect()
     }
 
     pub fn earliest_gesture_input_deadline(&self) -> Option<MonotonicTime> {
-        let mut earliest = None;
-        for state in self.nodes.values() {
-            let Some(deadline) = state.gesture_input_deadline else {
-                continue;
-            };
-            if earliest.is_none_or(|earliest| deadline < earliest) {
-                earliest = Some(deadline);
-            }
-        }
-        earliest
+        self.nodes
+            .values()
+            .filter_map(|state| state.gesture_input_deadline)
+            .min()
     }
 
     // Returns the boxes whose gesture ended.
@@ -224,21 +197,27 @@ impl ScrollSnapController {
             operation_id,
             destination,
         });
-        state.expected_scroll_offset = Some(destination);
+        state.moved_by_others_since_this_controller_left_it = false;
     }
 
     pub fn did_end_snap_scroll(
         &mut self,
         stable_node_id: AsyncScrollNodeStableID,
         operation_id: AsyncScrollOperationID,
-        scroll_offset: Option<CssPixelPoint>,
+        scrolling_box_remains: bool,
     ) {
         if !self.is_snap_scroll(stable_node_id, operation_id) {
             return;
         }
         let state = self.node_state(stable_node_id);
         state.snap_scroll = None;
-        state.expected_scroll_offset = scroll_offset;
+        state.moved_by_others_since_this_controller_left_it = !scrolling_box_remains;
+    }
+
+    pub fn did_move_scroller(&mut self, stable_node_id: AsyncScrollNodeStableID) {
+        if let Some(state) = self.nodes.get_mut(&stable_node_id) {
+            state.moved_by_others_since_this_controller_left_it = true;
+        }
     }
 
     pub fn did_retarget_scroll(
@@ -360,7 +339,7 @@ impl ScrollSnapController {
         let state = self.node_state(target.stable_node_id);
         // A gesture ends once its steps stop arriving, and once anything but this controller has moved the scrolling box.
         let gesture_ended = state.gesture_input_deadline.is_some_and(|deadline| now > deadline)
-            || (state.snap_scroll.is_none() && state.expected_scroll_offset != Some(current_scroll_offset));
+            || (state.snap_scroll.is_none() && state.moved_by_others_since_this_controller_left_it);
         if gesture_ended {
             state.unsnapped_scroll_destination = None;
         }
@@ -399,7 +378,7 @@ impl ScrollSnapController {
         }
         if selection.position == in_flight_destination.unwrap_or(current_scroll_offset) {
             if state.snap_scroll.is_none() {
-                state.expected_scroll_offset = Some(current_scroll_offset);
+                state.moved_by_others_since_this_controller_left_it = false;
             }
             return Some(StepDecision::StepConsumed(StepConsumed::default()));
         }
@@ -478,7 +457,7 @@ impl ScrollSnapController {
         state.gesture_input_deadline = Some(now + USER_SCROLL_SETTLE_DELAY);
         if selection.position == in_flight_destination.unwrap_or(current_scroll_offset) {
             if state.snap_scroll.is_none() {
-                state.expected_scroll_offset = Some(current_scroll_offset);
+                state.moved_by_others_since_this_controller_left_it = false;
             }
             let updated_scroll = state.snap_scroll.as_ref().map(|snap_scroll| StartedUserScroll {
                 stable_node_id: target.stable_node_id,

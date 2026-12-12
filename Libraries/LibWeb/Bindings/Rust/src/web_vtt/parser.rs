@@ -31,7 +31,7 @@ fn utf16(string: &str) -> Vec<u16> {
 }
 
 fn skip_whitespace(lexer: &mut GenericLexer<'_, u16>) {
-    lexer.ignore_while(|code_unit| is_ascii_whitespace(code_unit.into()));
+    lexer.ignore_while(is_ascii_whitespace);
 }
 
 fn collect_ascii_digits<'a>(lexer: &mut GenericLexer<'a, u16>) -> &'a [u16] {
@@ -45,7 +45,7 @@ fn interpret_as_base_ten_integer(digits: &[u16]) -> u64 {
 }
 
 // https://w3c.github.io/webvtt/#collect-a-webvtt-timestamp
-fn collect_a_webvtt_timestamp(lexer: &mut GenericLexer<'_, u16>) -> Option<f64> {
+pub(super) fn collect_a_webvtt_timestamp(lexer: &mut GenericLexer<'_, u16>) -> Option<f64> {
     // 1. Let input and position be the same variables as those of the same name in the algorithm that invoked these
     //    steps.
 
@@ -200,7 +200,7 @@ fn is_block_keyword(buffer: &[u16], keyword: &str) -> bool {
     let Some(remainder) = buffer.strip_prefix(keyword.as_slice()) else {
         return false;
     };
-    remainder.iter().all(|&code_unit| is_ascii_whitespace(code_unit.into()))
+    remainder.iter().all(|&code_unit| is_ascii_whitespace(code_unit))
 }
 
 struct Parser<'a> {

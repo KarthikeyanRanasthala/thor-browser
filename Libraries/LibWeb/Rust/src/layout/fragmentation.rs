@@ -59,7 +59,7 @@ pub(crate) const MAXIMUM_COLUMN_COUNT: usize = 1000;
 
 pub(crate) fn effects_need_unbroken_box(style: ComputedValuesView<'_>) -> bool {
     crate::painting::style_queries::clip_path_has_value(style.mask())
-        || crate::painting::style_queries::mask_layers_have_image(style.mask())
+        || crate::painting::style_queries::has_css_mask_image(style.mask())
         || style.effects().backdrop_filter.operations.length != 0
 }
 
@@ -226,7 +226,7 @@ pub(crate) struct LineRootFragmentation {
 /// The layout of a box in the pass that measures the contents of a multicol container, which later passes over the
 /// columns place wherever the box stays unbroken.
 pub(super) struct ColumnBoxLayout {
-    pub(super) entry: std::sync::Arc<in_flow_block_cache::InFlowBlockEntry>,
+    pub(super) kept: block_formatting_context::KeptLayout,
     pub(super) fragment: std::sync::Arc<fragment_tree::Fragment>,
     /// How far a column has to reach below the start of the box's border box for nothing in the box to break.
     pub(super) block_size_that_stays_unbroken: CssPixels,

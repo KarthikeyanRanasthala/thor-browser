@@ -72,6 +72,83 @@ unsafe extern "C" {
     );
 }
 
+/// The cursors a page can ask its client to show, as Gfx::StandardCursor numbers them.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(dead_code, reason = "the client shows the cursors that no CSS cursor maps to")]
+pub enum StandardCursor {
+    None,
+    Hidden,
+    Arrow,
+    Crosshair,
+    IBeam,
+    ResizeHorizontal,
+    ResizeVertical,
+    ResizeDiagonalTLBR,
+    ResizeDiagonalBLTR,
+    ResizeColumn,
+    ResizeRow,
+    Hand,
+    Help,
+    OpenHand,
+    Drag,
+    DragCopy,
+    DragLink,
+    Move,
+    Wait,
+    Progress,
+    Disallowed,
+    Eyedropper,
+    ZoomIn,
+    ZoomOut,
+}
+
+/// The cursor the client shows for the CSS predefined cursor `css_cursor`, or None for `auto` and `context-menu`.
+pub(crate) fn standard_cursor_for_css_cursor(css_cursor: u8) -> StandardCursor {
+    use crate::css::css_enums::cursor_predefined;
+    match css_cursor {
+        cursor_predefined::CROSSHAIR | cursor_predefined::CELL => StandardCursor::Crosshair,
+        cursor_predefined::GRAB => StandardCursor::OpenHand,
+        cursor_predefined::GRABBING => StandardCursor::Drag,
+        cursor_predefined::POINTER => StandardCursor::Hand,
+        cursor_predefined::HELP => StandardCursor::Help,
+        cursor_predefined::NONE => StandardCursor::Hidden,
+        cursor_predefined::NOT_ALLOWED | cursor_predefined::NO_DROP => StandardCursor::Disallowed,
+        cursor_predefined::TEXT | cursor_predefined::VERTICAL_TEXT => StandardCursor::IBeam,
+        cursor_predefined::MOVE | cursor_predefined::ALL_SCROLL => StandardCursor::Move,
+        cursor_predefined::PROGRESS => StandardCursor::Progress,
+        cursor_predefined::WAIT => StandardCursor::Wait,
+        cursor_predefined::COL_RESIZE => StandardCursor::ResizeColumn,
+        cursor_predefined::E_RESIZE | cursor_predefined::W_RESIZE | cursor_predefined::EW_RESIZE => {
+            StandardCursor::ResizeHorizontal
+        }
+        cursor_predefined::ROW_RESIZE => StandardCursor::ResizeRow,
+        cursor_predefined::N_RESIZE | cursor_predefined::S_RESIZE | cursor_predefined::NS_RESIZE => {
+            StandardCursor::ResizeVertical
+        }
+        cursor_predefined::NE_RESIZE | cursor_predefined::SW_RESIZE | cursor_predefined::NESW_RESIZE => {
+            StandardCursor::ResizeDiagonalBLTR
+        }
+        cursor_predefined::NW_RESIZE | cursor_predefined::SE_RESIZE | cursor_predefined::NWSE_RESIZE => {
+            StandardCursor::ResizeDiagonalTLBR
+        }
+        cursor_predefined::ZOOM_IN => StandardCursor::ZoomIn,
+        cursor_predefined::ZOOM_OUT => StandardCursor::ZoomOut,
+        cursor_predefined::COPY => StandardCursor::DragCopy,
+        cursor_predefined::ALIAS => StandardCursor::DragLink,
+        cursor_predefined::DEFAULT => StandardCursor::Arrow,
+        // FIXME: No corresponding Gfx standard cursor, fall through to None.
+        // cursor_predefined::CONTEXT_MENU
+        _ => StandardCursor::None,
+    }
+}
+
+/// See standard_cursor_for_css_cursor().
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_standard_cursor_for_css_cursor(css_cursor: u8) -> StandardCursor {
+    standard_cursor_for_css_cursor(css_cursor)
+}
+
 /// The cursor of a page, which the host hands a hover with its plan: what the page asks its client to show, and the
 /// calls that reach it from any thread. The cursor is retained for as long as a plan holds it.
 #[repr(C)]
@@ -80,8 +157,8 @@ pub struct FfiPageCursor {
     pub cursor: *const std::ffi::c_void,
     pub retain: Option<unsafe extern "C" fn(*const std::ffi::c_void)>,
     pub release: Option<unsafe extern "C" fn(*const std::ffi::c_void)>,
-    /// Asks the page to show the cursor of a CSS predefined cursor, never `auto`.
-    pub request: Option<unsafe extern "C" fn(*const std::ffi::c_void, u8)>,
+    /// Asks the page to show a cursor.
+    pub request: Option<unsafe extern "C" fn(*const std::ffi::c_void, StandardCursor)>,
 }
 
 /// The cursor of a page a plan holds a reference to.
@@ -108,11 +185,11 @@ impl PageCursor {
         Some(Self(ffi))
     }
 
-    /// Asks the page to show the CSS predefined cursor `cursor`.
+    /// Asks the page to show the cursor of the CSS predefined cursor `cursor`, never `auto`.
     fn request(&self, cursor: u8) {
         if let Some(request) = self.0.request {
             // SAFETY: The reference keeps the cursor live.
-            unsafe { request(self.0.cursor, cursor) };
+            unsafe { request(self.0.cursor, standard_cursor_for_css_cursor(cursor)) };
         }
     }
 }
@@ -613,6 +690,9 @@ struct CursorHit {
     hit_node: NodeSlotId,
     /// The element the hit dispatches to.
     element: StyleNodeID,
+    /// The element whose box the cursor resolves against: `element`, or for a hit in text whose parent element has no
+    /// box of its own, the element of the box the text is in.
+    cursor_element: StyleNodeID,
     /// Whether the hit is in a text fragment.
     in_text: bool,
 }
@@ -831,7 +911,7 @@ impl Lane {
                 Err(HoverDeclined::Handed(_)) => "handed to a same-process iframe".to_string(),
                 Err(HoverDeclined::Park(reason)) => format!("parked: {reason}"),
             };
-            eprintln!(
+            ak::warnln!(
                 "{} hover lane: pointer {:?}: {outcome} in {} us",
                 log_time(),
                 pointer.position,
@@ -935,7 +1015,7 @@ impl Lane {
                     return Err(HoverDeclined::Park(reason));
                 }
                 if logs_hover() {
-                    eprintln!("{} hover lane: move left to the host: {reason}", log_time());
+                    ak::warnln!("{} hover lane: move left to the host: {reason}", log_time());
                 }
                 self.parked = parked;
                 self.hovered.target = target_before;
@@ -1140,16 +1220,16 @@ impl Lane {
             {
                 if logs_hover() {
                     if let Some(refusal) = wave.refusal {
-                        eprintln!("{} hover lane: wave refused: {refusal}", log_time());
+                        ak::warnln!("{} hover lane: wave refused: {refusal}", log_time());
                     }
                     if !compositor_animations_stop {
-                        eprintln!(
+                        ak::warnln!(
                             "{} hover lane: wave refused: compositor animations a step ends and keeps alike",
                             log_time()
                         );
                     }
                     if samples_overlap {
-                        eprintln!(
+                        ak::warnln!(
                             "{} hover lane: wave refused: an element inherits what another's samples animate",
                             log_time()
                         );
@@ -1157,7 +1237,7 @@ impl Lane {
                     let engine = state.engine_mut();
                     for row in &wave.rows {
                         if let Some(refusal) = engine.hover_row_refusal(row) {
-                            eprintln!(
+                            ak::warnln!(
                                 "{} hover lane: row of style node {} (reaction {:#x}, plan {}, step {}, composed {}, \
                                  records {}->{}) refused: {refusal}",
                                 log_time(),
@@ -1178,7 +1258,7 @@ impl Lane {
                             None => None,
                         };
                         if let Some(refusal) = refusal {
-                            eprintln!(
+                            ak::warnln!(
                                 "{} hover lane: box of style node {} refused: {refusal}",
                                 log_time(),
                                 row.style_node
@@ -1249,7 +1329,7 @@ impl Lane {
             && let Err(super::Park(reason)) = self.find_inheriting_again(state)
         {
             if logs_hover() {
-                eprintln!("{} hover lane: move left to the host: {reason}", log_time());
+                ak::warnln!("{} hover lane: move left to the host: {reason}", log_time());
             }
             self.parked = true;
             return Err(HoverDeclined::Park(reason));
@@ -1261,7 +1341,7 @@ impl Lane {
         for (node, rebuild) in rebuilt_elements {
             if state.engine_mut().show_boxes_a_hover_builds(node, rebuild).is_err() {
                 if logs_hover() {
-                    eprintln!(
+                    ak::warnln!(
                         "{} hover lane: boxes of style node {} left to the host: boxes only the host builds",
                         log_time(),
                         node.raw()
@@ -1283,7 +1363,7 @@ impl Lane {
         let marked = self.mark_all_for_tree_build(state, marks);
         if let Err(super::Park(reason)) = marked {
             if logs_hover() {
-                eprintln!("{} hover lane: boxes left to the host: {reason}", log_time());
+                ak::warnln!("{} hover lane: boxes left to the host: {reason}", log_time());
             }
             self.parked = true;
             return Err(HoverDeclined::Park("a box the host builds"));
@@ -1295,7 +1375,7 @@ impl Lane {
             && let Err(super::Park(reason)) = self.sample_started_transitions(state, timestamp)
         {
             if logs_hover() {
-                eprintln!("{} hover lane: transitions left to the host: {reason}", log_time());
+                ak::warnln!("{} hover lane: transitions left to the host: {reason}", log_time());
             }
             self.parked = true;
             return Err(HoverDeclined::Park(reason));
@@ -1386,8 +1466,8 @@ impl Lane {
                 return None;
             }
             let resolved = crate::painting::hit_test::resolve::resolve_hit(&source, &hit.item, hit.local_point);
-            let target = if kind == NodeKind::Viewport {
-                plan.style.as_ref().map(|&(root, _)| root)
+            let (target, cursor_target) = if kind == NodeKind::Viewport {
+                plan.style.as_ref().map(|&(root, _)| (root, root))
             } else {
                 let identity = if !resolved.dispatch.is_none() {
                     resolved.dispatch
@@ -1397,7 +1477,13 @@ impl Lane {
                 if identity.is_none() || identity.is_document {
                     return None;
                 }
-                Self::element_for_dispatch_in(&source, item.hit_node, StyleNodeID::from_raw(identity.style_node)?)
+                let node = StyleNodeID::from_raw(identity.style_node)?;
+                dispatch_and_cursor_elements(
+                    Self::element_for_dispatch_in(&source, item.hit_node, node),
+                    frame.cursors.text_for_dispatch(node),
+                    resolved.is_text_fragment,
+                    |element| !frame.bound_rows.row(element).is_invalid(),
+                )
             }?;
             if let Some(reporter) = &plan.link_reporter {
                 reporter.report(
@@ -1412,7 +1498,7 @@ impl Lane {
             if cursor.is_cursor_value {
                 return None;
             }
-            let boxed = !frame.bound_rows.row(target).is_invalid();
+            let boxed = !frame.bound_rows.row(cursor_target).is_invalid();
             let shows_text = if frame.cursors.is_editable(target) {
                 true
             } else if !resolved.is_text_fragment || !boxed {
@@ -1420,7 +1506,7 @@ impl Lane {
             } else if source.node_flags_if_live(item.hit_node) & NodeFlag::IsInUserAgentShadowTree as u32 != 0 {
                 return None;
             } else {
-                frame.cursors.text_may_be_selected(target)?
+                frame.cursors.text_may_be_selected(cursor_target)?
             };
             let cursor = match cursor.predefined {
                 _ if !shows_text && !boxed => cursor_predefined::DEFAULT,
@@ -1564,6 +1650,7 @@ impl Lane {
             return Ok(HoverTarget::Element(CursorHit {
                 hit_node: paintable,
                 element: root,
+                cursor_element: root,
                 in_text: false,
             }));
         } else if !resolved.dispatch.is_none() {
@@ -1578,15 +1665,22 @@ impl Lane {
         // The host walks from the box whose style admitted the hit: a text fragment's parent box, or the box hit.
         let hit_node = item.hit_node;
         let in_text = resolved.is_text_fragment;
-        self.element_for_dispatch(state, hit_node, node)
-            .map(|element| {
-                HoverTarget::Element(CursorHit {
-                    hit_node,
-                    element,
-                    in_text,
-                })
+        let boxed_element = Self::element_for_dispatch_in(state.arena.arena(), hit_node, node)
+            .and_then(|element| state.engine_mut().element_for_hover_dispatch(element));
+        let text_parent = state.engine_mut().text_for_hover_dispatch(node);
+        let Some((element, cursor_element)) =
+            dispatch_and_cursor_elements(boxed_element, text_parent, in_text, |element| {
+                !state.arena.arena().bound_row(element).is_invalid()
             })
-            .ok_or(HoverDeclined::Unmoved("no element the host dispatches to"))
+        else {
+            return Err(HoverDeclined::Unmoved("no element the host dispatches to"));
+        };
+        Ok(HoverTarget::Element(CursorHit {
+            hit_node,
+            element,
+            cursor_element,
+            in_text,
+        }))
     }
 
     /// The device scroll offsets of the visual context tree's nodes as the screen shows them: those of the frame the
@@ -1630,19 +1724,6 @@ impl Lane {
         offsets
     }
 
-    /// The element the host dispatches a move at `node`, hit in `paintable`, to: the generator of a pseudo-element's
-    /// box, and the nearest element for a text node. None where the host dispatches nothing, under a disabled form
-    /// control.
-    fn element_for_dispatch(
-        &self,
-        state: &mut RenderState,
-        paintable: NodeSlotId,
-        node: StyleNodeID,
-    ) -> Option<StyleNodeID> {
-        let node = Self::element_for_dispatch_in(state.arena.arena(), paintable, node)?;
-        state.engine_mut().element_for_hover_dispatch(node)
-    }
-
     fn element_for_dispatch_in(
         arena: &impl crate::painting::paint_read::PaintRead,
         paintable: NodeSlotId,
@@ -1675,6 +1756,24 @@ impl Lane {
     }
 }
 
+/// The element a move dispatches to and the element whose box its cursor resolves against, given the element of the box
+/// the hit is in and, for a hit on a text node, the text's parent in the flat tree: the move dispatches to the text's
+/// parent, which has no box of its own when it is `display: contents`, and the cursor over the text then resolves against
+/// the box the text is in.
+fn dispatch_and_cursor_elements(
+    boxed_element: Option<StyleNodeID>,
+    text_parent: Option<StyleNodeID>,
+    in_text: bool,
+    has_box: impl FnOnce(StyleNodeID) -> bool,
+) -> Option<(StyleNodeID, StyleNodeID)> {
+    let element = text_parent.or(boxed_element)?;
+    let cursor_element = match boxed_element {
+        Some(boxed_element) if in_text && !has_box(element) => boxed_element,
+        _ => element,
+    };
+    Some((element, cursor_element))
+}
+
 /// The CSS predefined cursor the host shows over `hit` as it handles a move there (see `EventHandler::update_cursor`):
 /// the first of the hit box's `cursor` values, where `auto` shows the text cursor over the editable element the hit
 /// dispatches to and over text that may be selected, and the default cursor otherwise. None where only the host
@@ -1683,7 +1782,7 @@ fn cursor_for_hit(state: &mut RenderState, hit: CursorHit) -> Option<u8> {
     use crate::css::css_enums::cursor_predefined;
     use crate::painting::paint_read::{GeometryRead, PaintRow};
     let (engine, arena) = state.engine_and_arena();
-    let boxed = !arena.bound_row(hit.element).is_invalid();
+    let boxed = !arena.bound_row(hit.cursor_element).is_invalid();
     let style = arena.node(hit.hit_node)?.style()?;
     let cursor = style.inherited_ui().cursor.as_slice().first()?;
     // An image cursor shows the image the host decoded.
@@ -1699,7 +1798,7 @@ fn cursor_for_hit(state: &mut RenderState, hit: CursorHit) -> Option<u8> {
         // host reads.
         return None;
     } else {
-        engine.hover_text_may_be_selected(hit.element)?
+        engine.hover_text_may_be_selected(hit.cursor_element)?
     };
     // An element without a box shows the default cursor, unless it shows the text cursor.
     if !shows_text && !boxed {

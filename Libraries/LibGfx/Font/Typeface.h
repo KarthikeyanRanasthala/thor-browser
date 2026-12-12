@@ -18,6 +18,7 @@
 #include <LibCore/AnonymousBuffer.h>
 #include <LibCore/MappedFile.h>
 #include <LibGfx/Font/FaceDescription.h>
+#include <LibGfx/Font/FontPalette.h>
 #include <LibGfx/Font/FontVariationSettings.h>
 #include <LibGfx/Forward.h>
 #include <LibGfx/RasterizerData.h>
@@ -58,12 +59,36 @@ struct SystemUIFontStyle {
     u8 slope;
 };
 
+// The small capitals that a font draws for the font that hands it its letters. Rust reads the value as the case mapping
+// the font shapes text with.
+enum class SmallCapsVariant : u8 {
+    None,
+    // The face's uppercase glyphs at the size of small capitals: the font shapes text as uppercase.
+    Synthesized,
+    // The face's own small capitals: the font shapes text as lowercase, with them turned on.
+    Native,
+};
+
+// The language whose case mapping a small caps variant shapes text with, as Rust reads it.
+enum class CaseLanguage : u8 {
+    Default,
+    Turkic,
+    Lithuanian,
+    Greek,
+    Armenian,
+};
+
 // https://drafts.csswg.org/css-fonts-4/#font-synthesis-intro
 // How a font is drawn bolder or slanted than its face, where the face lacks the weight or style asked for.
 struct FontSynthesis {
     bool bold { false };
     // The angle of a synthetic oblique, in degrees; positive slants the glyphs' tops toward the end of the line.
     float oblique_angle { 0 };
+    // The small capitals the font draws for another font, and the language whose case mapping it shapes text with.
+    SmallCapsVariant small_caps { SmallCapsVariant::None };
+    CaseLanguage case_language { CaseLanguage::Default };
+    // Whether the font may synthesize small capitals that font-variant-caps asks for and its face lacks.
+    bool allows_small_caps { true };
 
     bool operator==(FontSynthesis const&) const = default;
 };
@@ -79,6 +104,17 @@ struct FontSynthesisRequest {
     float oblique_angle { 14 };
     bool allows_weight { true };
     bool allows_style { true };
+    bool allows_small_caps { true };
+};
+
+// https://drafts.csswg.org/css-fonts-4/#font-metrics-override-desc
+// The ascent, descent and line gap that an @font-face rule gives its face, as fractions of the font's size.
+struct FontMetricsOverrides {
+    Optional<float> ascent;
+    Optional<float> descent;
+    Optional<float> line_gap;
+
+    bool operator==(FontMetricsOverrides const&) const = default;
 };
 
 struct FontCacheKey {
@@ -86,12 +122,16 @@ struct FontCacheKey {
     Vector<FontVariationAxis> axes;
     Gfx::ShapeFeatures shape_features;
     FontSynthesis synthesis;
+    FontMetricsOverrides metrics_overrides;
+    FontPalette palette;
 
     // Sizes and values compare by their bits, as the hash reads them, so that a key with NaN finds itself.
     bool operator==(FontCacheKey const& other) const
     {
         if (bit_cast<u32>(point_size) != bit_cast<u32>(other.point_size) || axes.size() != other.axes.size() || shape_features != other.shape_features
-            || synthesis.bold != other.synthesis.bold || bit_cast<u32>(synthesis.oblique_angle) != bit_cast<u32>(other.synthesis.oblique_angle))
+            || synthesis.bold != other.synthesis.bold || bit_cast<u32>(synthesis.oblique_angle) != bit_cast<u32>(other.synthesis.oblique_angle)
+            || synthesis.small_caps != other.synthesis.small_caps || synthesis.case_language != other.synthesis.case_language
+            || synthesis.allows_small_caps != other.synthesis.allows_small_caps || metrics_overrides != other.metrics_overrides || palette != other.palette)
             return false;
         for (size_t index = 0; index < axes.size(); ++index) {
             if (axes[index].tag != other.axes[index].tag || bit_cast<u32>(axes[index].value) != bit_cast<u32>(other.axes[index].value))
@@ -106,7 +146,10 @@ struct FontCacheKey {
         for (auto const& axis : axes)
             h = pair_int_hash(h, pair_int_hash(axis.tag.to_u32(), bit_cast<u32>(axis.value)));
         h = pair_int_hash(h, Traits<Gfx::ShapeFeatures>::hash(shape_features));
-        h = pair_int_hash(h, pair_int_hash(synthesis.bold, bit_cast<u32>(synthesis.oblique_angle)));
+        h = pair_int_hash(h, pair_int_hash(synthesis.bold | (to_underlying(synthesis.small_caps) << 1) | (synthesis.allows_small_caps << 3) | (to_underlying(synthesis.case_language) << 4), bit_cast<u32>(synthesis.oblique_angle)));
+        for (auto override : { metrics_overrides.ascent, metrics_overrides.descent, metrics_overrides.line_gap })
+            h = pair_int_hash(h, override.has_value() ? (*override == 0 ? 0u : bit_cast<u32>(*override)) : 0xffffffffu);
+        h = pair_int_hash(h, palette.hash());
         return h;
     }
 };
@@ -142,8 +185,7 @@ public:
 
     u32 glyph_count() const;
     u16 units_per_em() const;
-    u32 glyph_id_for_code_point(u32 code_point) const;
-    FlyString const& family() const;
+    Utf16FlyString const& family() const;
     u16 weight() const;
     u16 width() const;
     u8 slope() const;
@@ -153,9 +195,19 @@ public:
     RefPtr<FontDataBacking> font_data_backing() const { return m_font_data; }
     u32 collection_index() const { return m_ttc_index; }
 
-    [[nodiscard]] NonnullRefPtr<Font> font(float point_size, FontVariationSettings const& variations = {}, Gfx::ShapeFeatures const& shape_features = {}, FontSynthesis synthesis = {}) const;
+    [[nodiscard]] NonnullRefPtr<Font> font(float point_size, FontVariationSettings const& variations = {}, Gfx::ShapeFeatures const& shape_features = {}, FontSynthesis synthesis = {}, FontMetricsOverrides const& metrics_overrides = {}, FontPalette palette = {}) const;
     // A font that measures and shapes text like font() but draws nothing. Each call makes a new font.
-    [[nodiscard]] NonnullRefPtr<Font> invisible_font(float point_size, FontVariationSettings const& variations = {}, Gfx::ShapeFeatures const& shape_features = {}, FontSynthesis synthesis = {}) const;
+    [[nodiscard]] NonnullRefPtr<Font> invisible_font(float point_size, FontVariationSettings const& variations = {}, Gfx::ShapeFeatures const& shape_features = {}, FontSynthesis synthesis = {}, FontMetricsOverrides const& metrics_overrides = {}, FontPalette palette = {}) const;
+
+    // https://learn.microsoft.com/en-us/typography/opentype/spec/cpal
+    // How many palettes the face's CPAL table has, and the first of them that is usable with a light or a dark
+    // background, if any.
+    u16 color_palette_count() const;
+    enum class PaletteBackground : u8 {
+        Light,
+        Dark,
+    };
+    Optional<u16> color_palette_usable_with(PaletteBackground) const;
 
     void set_system_font_identifier(SystemFontIdentifier identifier) { m_system_font_identifier = identifier; }
     Optional<SystemFontIdentifier> system_font_identifier() const { return m_system_font_identifier; }
@@ -196,9 +248,6 @@ public:
 
     virtual bool is_core_text() const { return false; }
 
-    // How many glyph pages the calling thread has filled in, for tests of its glyph page caches.
-    static u64 glyph_pages_populated_on_this_thread();
-
 protected:
     enum class FontDataFormat : u8 {
         RawFontData,
@@ -235,19 +284,6 @@ private:
     // A font that is being destroyed leaves the cache of its typeface.
     void forget_font(Font const&) const;
 
-    // This cache stores information per code point.
-    // It's segmented into pages with data about 256 code points each.
-    struct GlyphPage {
-        AK_ALLOC_WITH_KMALLOC;
-
-        static constexpr size_t glyphs_per_page = 256;
-        u16 glyph_ids[glyphs_per_page];
-    };
-
-    [[nodiscard]] GlyphPage const& glyph_page(size_t page_index) const;
-    void populate_glyph_page(GlyphPage&, size_t page_index) const;
-    hb_font_t* cmap_font() const;
-
     // Addresses can be reused after destruction, so per-thread caches and other processes name a typeface by a
     // monotonic identity.
     u64 m_id { 0 };
@@ -258,8 +294,6 @@ private:
     mutable OnceFlag m_harfbuzz_face_once;
     mutable hb_blob_t* m_harfbuzz_blob { nullptr };
     mutable hb_face_t* m_harfbuzz_face { nullptr };
-    mutable OnceFlag m_cmap_font_once;
-    mutable hb_font_t* m_cmap_font { nullptr };
     mutable OnceFlag m_description_once;
     mutable Optional<FaceDescription> m_description;
     mutable OnceFlag m_bounding_box_once;

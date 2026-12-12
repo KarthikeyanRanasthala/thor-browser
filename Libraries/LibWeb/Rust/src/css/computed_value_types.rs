@@ -219,6 +219,7 @@ pub struct BoxValues {
     pub column_count_has_value: bool,
     pub column_count: i32,
     pub continue_: u8,
+    pub text_box_trim: u8,
     pub max_lines: i32,
     pub has_z_index: bool,
     pub z_index: i32,
@@ -475,6 +476,23 @@ pub mod user_agent_margin_side {
     pub const LEFT: u8 = 1 << 3;
 }
 
+/// The gap decoration values of one axis of a container.
+// https://drafts.csswg.org/css-gaps-1/#gap-decorations
+#[repr(C)]
+#[derive(Clone, PartialEq)]
+pub struct ComputedGapRules {
+    /// The computed lists of colors, styles and widths, which can hold repeat() functions.
+    pub color: ComputedStyleValueHandle,
+    pub style: ComputedStyleValueHandle,
+    pub width: ComputedStyleValueHandle,
+    pub inset_cap_start: ComputedStyleValueHandle,
+    pub inset_cap_end: ComputedStyleValueHandle,
+    pub inset_junction_start: ComputedStyleValueHandle,
+    pub inset_junction_end: ComputedStyleValueHandle,
+    pub rule_break: u8,
+    pub visibility_items: u8,
+}
+
 /// The non-inherited values of how a box lays out and outlines that no more specific group holds:
 /// appearance, fragmentation breaks, columns, object fitting, outlines, overflow clip margins and
 /// float shapes.
@@ -509,6 +527,9 @@ pub struct MiscLayoutValues {
     pub shape_image_threshold: f64,
     pub shape_margin: ComputedStyleValueHandle,
     pub shape_outside: ComputedStyleValueHandle,
+    pub column_rules: ComputedGapRules,
+    pub row_rules: ComputedGapRules,
+    pub rule_overlap: u8,
     pub content_visibility: u8,
 }
 
@@ -561,6 +582,14 @@ pub struct InheritedTextLayoutFacts {
     pub text_indent: ComputedTextIndent,
 }
 
+/// A computed text-box-edge: its over and under edge codes.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ComputedTextBoxEdge {
+    pub over: u8,
+    pub under: u8,
+}
+
 /// A computed text-underline-position pair.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -602,6 +631,7 @@ pub struct InheritedTextValues {
     pub text_wrap_style: u8,
     pub text_decoration_skip_ink: u8,
     pub text_underline_position: ComputedTextUnderlinePosition,
+    pub text_box_edge: ComputedTextBoxEdge,
     pub text_underline_offset: ComputedTextUnderlineOffset,
     pub overflow_wrap: u8,
     pub block_ellipsis: ComputedStyleValueHandle,
@@ -658,6 +688,12 @@ pub struct MaskValues {
     pub mask_origin: ComputedStyleValueHandle,
     pub mask_size: ComputedStyleValueHandle,
     pub mask_composite: ComputedStyleValueHandle,
+    pub mask_border_source: ComputedStyleValueHandle,
+    pub mask_border_slice: ComputedStyleValueHandle,
+    pub mask_border_width: ComputedStyleValueHandle,
+    pub mask_border_outset: ComputedStyleValueHandle,
+    pub mask_border_repeat: ComputedStyleValueHandle,
+    pub mask_border_mode: ComputedStyleValueHandle,
 }
 
 /// The background computed values. Rust keeps every canonical longhand while
@@ -697,10 +733,7 @@ pub struct FontValues {
     pub resolved_font_cap_height: f32,
     pub resolved_font_zero_advance: f32,
     pub resolved_first_available_font: *const std::ffi::c_void,
-    pub font_cascade_list: libgfx_rust::font::FontCascadeListHandle,
-    /// The same cascade, frozen at publication: what the render pipeline reads. The live
-    /// list beside it is the document's, and only the document thread may look a code point
-    /// up in it.
+    /// The cascade, or null for a style that a unit test resolved.
     pub frozen_font_list: libgfx_rust::font::FrozenFontListRef,
     pub font_weight: f64,
     pub font_width: f64,
@@ -712,6 +745,7 @@ pub struct FontValues {
     pub font_optical_sizing: ComputedStyleValueHandle,
     pub font_synthesis_weight: ComputedStyleValueHandle,
     pub font_synthesis_style: ComputedStyleValueHandle,
+    pub font_synthesis_small_caps: ComputedStyleValueHandle,
     pub font_feature_settings: ComputedStyleValueHandle,
     pub font_kerning: ComputedStyleValueHandle,
     pub font_language_override: ComputedStyleValueHandle,
@@ -751,6 +785,15 @@ impl FontValues {
                 *value
             }
             _ => self.font_size.to_double(),
+        }
+    }
+
+    /// Whether the cascades of both fonts resolve every code point to the same fonts. This compares what the frozen
+    /// lists select, and not the identities of the cascades.
+    pub fn font_cascade_resolves_like(&self, other: &Self) -> bool {
+        match (self.frozen_font_list.list(), other.frozen_font_list.list()) {
+            (Some(list), Some(other_list)) => list.resolves_like(other_list),
+            _ => self.frozen_font_list == other.frozen_font_list,
         }
     }
 
@@ -1046,7 +1089,7 @@ pub struct ComputedFilter {
     pub operations: RetainedComputedFilterOperationList,
 }
 
-/// Layout-compatible with CSS::ShadowData.
+/// One computed shadow layer, whose color may be `currentcolor`.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
 pub struct ComputedShadow {

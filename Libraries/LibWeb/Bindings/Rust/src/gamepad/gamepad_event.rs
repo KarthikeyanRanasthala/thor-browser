@@ -13,9 +13,10 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 use libjs_rust::api::{Gc, Realm, Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::EventInit;
 use crate::gamepad::gamepad::Gamepad;
 
@@ -27,7 +28,6 @@ pub(crate) struct GamepadEventInit {
 
 // https://w3c.github.io/gamepad/#dom-gamepadevent
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct GamepadEvent {
     event: CppEvent,
     gamepad: Option<Ref<Gamepad>>,
@@ -62,7 +62,7 @@ impl GamepadEvent {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: GamepadEventInit,
     ) -> WebIdlResult<Ref<GamepadEvent>> {
@@ -73,7 +73,7 @@ impl GamepadEvent {
         &self.event
     }
 
-    pub(crate) fn gamepad(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<Gamepad>>> {
+    pub(crate) fn gamepad(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<Gamepad>>> {
         Ok(self.gamepad)
     }
 }

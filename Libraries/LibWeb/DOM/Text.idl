@@ -1,10 +1,10 @@
 // https://dom.spec.whatwg.org/#text
 [Exposed=Window]
 interface Text : CharacterData {
-    constructor(optional DOMString data = "");
+    [ImplementedIn=Rust] constructor(optional DOMString data = "");
 
-    [NewObject] Text splitText(unsigned long offset);
-    readonly attribute DOMString wholeText;
+    [ImplementedIn=Rust, NewObject] Text splitText(unsigned long offset);
+    [ImplementedIn=Rust] readonly attribute DOMString wholeText;
 };
 
 Text includes Slottable;

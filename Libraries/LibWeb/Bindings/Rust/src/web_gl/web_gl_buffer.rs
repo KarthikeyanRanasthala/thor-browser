@@ -14,7 +14,6 @@ use super::web_gl_object::WebGLObject;
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct WebGLBuffer {
     object: WebGLObject,
     #[gc(untraced)]
@@ -43,6 +42,10 @@ impl WebGLBuffer {
 
     pub(crate) fn kind_allows_binding_to(&self, target: u32) -> bool {
         self.kind.allows_binding_to(target)
+    }
+
+    pub(crate) fn kind(&self) -> Option<BufferKind> {
+        self.kind.get()
     }
 
     pub(crate) fn was_bound_as(&self, kind: BufferKind) {

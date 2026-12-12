@@ -14,6 +14,11 @@
 
 namespace MediaClient {
 
+Media::DecoderError media_server_gone_error()
+{
+    return Media::DecoderError::with_description(Media::DecoderErrorCategory::Unknown, "The media server is gone"sv);
+}
+
 static constexpr int IDLE_EXIT_DELAY_MS = 30'000;
 
 // A connection serves the thread that made it, so each agent has one of its own.
@@ -64,7 +69,7 @@ void Client::die()
         playback_manager->connection_lost({});
     auto pending_audio_data_decodes = move(m_pending_audio_data_decodes);
     for (auto& [id, callback] : pending_audio_data_decodes)
-        callback(Media::DecoderError::with_description(Media::DecoderErrorCategory::Unknown, "The media server is gone"sv));
+        callback(media_server_gone_error());
     auto pending_file_media_support_requests = move(m_pending_file_media_support_requests);
     for (auto& [id, promise] : pending_file_media_support_requests)
         promise->reject(Error::from_string_literal("The media server is gone"));
@@ -104,6 +109,15 @@ void Client::request_video_decoder_server_connection(u64 request_id)
         }
         self->async_video_decoder_server_connection_ready(request_id, handle.release_value());
     });
+}
+
+void Client::video_decoder_server_unresponsive()
+{
+    if (!on_video_decoder_server_unresponsive) {
+        dbgln("A MediaServer reported an unresponsive VideoDecoderServer to a non-controller");
+        return;
+    }
+    on_video_decoder_server_unresponsive();
 }
 
 u64 Client::allocate_id()
@@ -300,10 +314,16 @@ void Client::playback_session_clock_changed(u64 session_id, Media::MediaTimeRead
         playback_manager->clock_changed({}, move(time_reader));
 }
 
-void Client::playback_session_media_source_added(u64 session_id, Optional<u64> stream_id, Vector<Media::Track> audio_tracks, Vector<Media::Track> video_tracks, Optional<Media::Track> preferred_audio_track, Optional<Media::Track> preferred_video_track, Optional<UnixDateTime> start_time_realtime, AK::Duration earliest_possible_position, Media::DemuxerScanState scan_state)
+void Client::playback_session_media_source_added(u64 session_id, u64 stream_id, Vector<Media::Track> audio_tracks, Vector<Media::Track> video_tracks, Optional<Media::Track> preferred_audio_track, Optional<Media::Track> preferred_video_track, Optional<UnixDateTime> start_time_realtime, AK::Duration earliest_possible_position, Media::DemuxerScanState scan_state)
 {
     if (auto* playback_manager = find_playback_manager(session_id))
         playback_manager->media_source_added({}, stream_id, move(audio_tracks), move(video_tracks), move(preferred_audio_track), move(preferred_video_track), start_time_realtime, earliest_possible_position, move(scan_state));
+}
+
+void Client::playback_session_source_buffer_media_source_added(u64 session_id, u64 source_buffer_id, Vector<Media::Track> audio_tracks, Vector<Media::Track> video_tracks, Optional<Media::Track> preferred_audio_track, Optional<Media::Track> preferred_video_track, Optional<UnixDateTime> start_time_realtime, AK::Duration earliest_possible_position)
+{
+    if (auto* playback_manager = find_playback_manager(session_id))
+        playback_manager->source_buffer_media_source_added({}, source_buffer_id, move(audio_tracks), move(video_tracks), move(preferred_audio_track), move(preferred_video_track), start_time_realtime, earliest_possible_position);
 }
 
 void Client::playback_session_media_stream_source_failed(u64 session_id, u64 stream_id, Media::DecoderError error)
@@ -316,6 +336,12 @@ void Client::playback_session_duration_changed(u64 session_id, AK::Duration dura
 {
     if (auto* playback_manager = find_playback_manager(session_id))
         playback_manager->duration_changed({}, duration);
+}
+
+void Client::playback_session_debug_info_reported(u64 session_id, Media::PlaybackDebugInfo info)
+{
+    if (auto* playback_manager = find_playback_manager(session_id))
+        playback_manager->debug_info_reported({}, move(info));
 }
 
 void Client::playback_session_seek_decided(u64 session_id, u64 seek_request_id, Media::SeekDecision decision)
@@ -350,6 +376,24 @@ void Client::playback_session_video_resized(u64 session_id, Media::VideoSinkHand
 {
     if (auto* playback_manager = find_playback_manager(session_id))
         playback_manager->video_resized({}, handle, Gfx::Size<u32> { width, height });
+}
+
+void Client::playback_session_live_source_added(u64 session_id, u64 source_id, Media::Track track)
+{
+    if (auto* playback_manager = find_playback_manager(session_id))
+        playback_manager->live_source_added({}, source_id, move(track));
+}
+
+void Client::playback_session_live_source_failed(u64 session_id, u64 source_id, Media::DecoderError error)
+{
+    if (auto* playback_manager = find_playback_manager(session_id))
+        playback_manager->live_source_failed({}, source_id, move(error));
+}
+
+void Client::playback_session_live_source_keyframe_needed(u64 session_id, u64 source_id)
+{
+    if (auto* playback_manager = find_playback_manager(session_id))
+        playback_manager->live_source_keyframe_needed({}, source_id);
 }
 
 void Client::source_buffer_duration_received(u64 session_id, u64 source_buffer_id, double duration)

@@ -18,6 +18,7 @@ use crate::css::css_enums::keyword;
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style_value::{COUNTER_FUNCTION_COUNTER, StyleValueData};
 use crate::css::style_value::{ContentPayload, CounterPayload};
+use ak::character_types::is_ascii_space;
 use std::sync::Arc;
 
 /// What a list marker whose `content` is `normal` shows, resolved from the published records of the
@@ -408,9 +409,7 @@ pub(crate) fn content_is_white_space(style: ComputedValuesView<'_>) -> bool {
     value_list(content_payload.content.optional_data())
         .iter()
         .all(|item| match item.optional_data() {
-            Some(StyleValueData::String { string, .. }) => {
-                string.units().iter().all(|unit| matches!(unit, 0x09..=0x0d | 0x20))
-            }
+            Some(StyleValueData::String { string, .. }) => string.units().iter().all(|&unit| is_ascii_space(unit)),
             Some(StyleValueData::Keyword { keyword }) => {
                 !matches!(*keyword, keyword::OPEN_QUOTE | keyword::CLOSE_QUOTE)
             }
@@ -424,6 +423,29 @@ fn value_list(value: Option<&StyleValueData>) -> &[crate::css::style_value::Reta
         Some(StyleValueData::ValueList { values, .. }) => values.as_slice(),
         _ => &[],
     }
+}
+
+/// Whether a list marker shows the symbol of the predefined disc, circle or square counter style, which authors can't
+/// redefine: Its `content` is `normal`, it has no `list-style-image`, and its list item's `list-style-type` names one
+/// of those styles.
+pub(crate) fn marker_shows_predefined_symbol(
+    marker_style: ComputedValuesView<'_>,
+    list_item_style: ComputedValuesView<'_>,
+) -> bool {
+    if !marker_style.content_keyword_is_normal() || marker_style.list_style_image_is_set() {
+        return false;
+    }
+    let Some(StyleValueData::CounterStyle(counter_style)) = list_item_style.inherited_list().list_style_type.data()
+    else {
+        return false;
+    };
+    if counter_style.is_symbols {
+        return false;
+    }
+    let name = counter_style.name.units();
+    ["disc", "circle", "square"]
+        .iter()
+        .any(|predefined| predefined.encode_utf16().eq(name.iter().copied()))
 }
 
 pub(crate) fn content_is_normal(content: Option<&StyleValueData>) -> bool {

@@ -1061,6 +1061,21 @@
     "to-zero",
     "up"
   ],
+  "rule-break": [
+    "none",
+    "normal",
+    "intersection"
+  ],
+  "rule-overlap": [
+    "row-over-column",
+    "column-over-row"
+  ],
+  "rule-visibility-items": [
+    "all",
+    "around",
+    "between",
+    "normal"
+  ],
   "scroll-behavior": [
     "auto",
     "smooth"
@@ -1169,6 +1184,27 @@
     "start",
     "middle",
     "end"
+  ],
+  "text-box-edge-over": [
+    "auto",
+    "text",
+    "ideographic",
+    "ideographic-ink",
+    "cap",
+    "ex"
+  ],
+  "text-box-edge-under": [
+    "auto",
+    "text",
+    "ideographic",
+    "ideographic-ink",
+    "alphabetic"
+  ],
+  "text-box-trim": [
+    "none",
+    "trim-start",
+    "trim-end",
+    "trim-both"
   ],
   "text-decoration-line": [
     "none",
@@ -1347,7 +1383,6 @@
   ],
   "white-space-collapse": [
     "collapse",
-    "discard",
     "preserve",
     "preserve-breaks",
     "preserve-spaces",

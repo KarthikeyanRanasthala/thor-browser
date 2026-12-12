@@ -235,7 +235,7 @@ pub(super) fn unreadable_record_damage() -> u32 {
     damage.pack()
 }
 
-fn style_value_is_none(value: Option<&StyleValueData>) -> bool {
+pub(crate) fn style_value_is_none(value: Option<&StyleValueData>) -> bool {
     match value {
         Some(StyleValueData::Keyword { keyword }) => *keyword == crate::css::css_enums::keyword::NONE,
         Some(StyleValueData::ValueList { values, .. }) => values
@@ -261,6 +261,7 @@ fn value_creates_stacking_context(property: u16, values: ComputedValuesView<'_>)
         property_id::BACKDROP_FILTER => !effects.backdrop_filter.operations.as_slice().is_empty(),
         property_id::CLIP_PATH => !style_value_is_none(mask.clip_path.data()),
         property_id::MASK_IMAGE => !style_value_is_none(mask.mask_image.data()),
+        property_id::MASK_BORDER_SOURCE => !style_value_is_none(mask.mask_border_source.data()),
         property_id::VIEW_TRANSITION_NAME => {
             !style_value_is_none(values.misc_interaction().view_transition_name.data())
         }
@@ -320,6 +321,9 @@ fn will_change_creates_stacking_context(values: ComputedValuesView<'_>) -> bool 
                 | property_id::CLIP_PATH
                 | property_id::MASK
                 | property_id::MASK_IMAGE
+                | property_id::MASK_BORDER
+                | property_id::MASK_BORDER_SOURCE
+                | property_id::_WEBKIT_MASK_BOX_IMAGE
                 | property_id::ISOLATION
                 | property_id::MIX_BLEND_MODE
                 | property_id::Z_INDEX
@@ -347,6 +351,13 @@ fn will_change_covers_property(property: u16, values: ComputedValuesView<'_>) ->
                 )
             })
         }
+        // NB: Its shorthands name it too.
+        property_id::MASK_BORDER_SOURCE => will_change_mentions(values, |named| {
+            matches!(
+                named,
+                property_id::MASK_BORDER_SOURCE | property_id::MASK_BORDER | property_id::_WEBKIT_MASK_BOX_IMAGE
+            )
+        }),
         property_id::OPACITY
         | property_id::FILTER
         | property_id::BACKDROP_FILTER
@@ -391,6 +402,7 @@ fn has_transform_style_grouping_property(values: ComputedValuesView<'_>) -> bool
         || !style_value_is_none(mask.clip_path.data())
         || effects.isolation == crate::css::css_enums::isolation::ISOLATE
         || !style_value_is_none(mask.mask_image.data())
+        || !style_value_is_none(mask.mask_border_source.data())
         || effects.mix_blend_mode != crate::css::css_enums::mix_blend_mode::NORMAL
         || !effects.backdrop_filter.operations.as_slice().is_empty()
 }
@@ -462,6 +474,8 @@ fn accumulated_visual_context_property_always_requires_repaint(property: u16) ->
             | property_id::BORDER_BOTTOM_RIGHT_RADIUS
             | property_id::BORDER_TOP_LEFT_RADIUS
             | property_id::BORDER_TOP_RIGHT_RADIUS
+            | property_id::MASK_BORDER_OUTSET
+            | property_id::MASK_BORDER_SOURCE
             | property_id::MASK_IMAGE
             | property_id::MASK_TYPE
             | property_id::MIX_BLEND_MODE
@@ -574,10 +588,16 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
     ) {
         return StyleInvalidation::full();
     }
+    // NB: Style containment scopes the counters that the descendants increment and set, which the build resolves.
+    let style_containment_changed = || {
+        crate::painting::style_queries::has_style_containment(old)
+            != crate::painting::style_queries::has_style_containment(new)
+    };
     if matches!(
         property,
         property_id::COUNTER_RESET | property_id::COUNTER_SET | property_id::COUNTER_INCREMENT
-    ) {
+    ) || (matches!(property, property_id::CONTAIN | property_id::CONTAINER_TYPE) && style_containment_changed())
+    {
         let mut result = StyleInvalidation::default();
         result.ensure_level(INVALIDATION_REBUILD_LAYOUT_TREE);
         return result;
@@ -590,6 +610,22 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
     };
     if matches!(property, property_id::CONTAINER_NAME | property_id::CONTAINER_TYPE) {
         result.recompute_descendants = true;
+    }
+    if matches!(
+        property,
+        property_id::BACKGROUND_ATTACHMENT
+            | property_id::BACKGROUND_CLIP
+            | property_id::BACKGROUND_IMAGE
+            | property_id::BORDER_TOP_COLOR
+            | property_id::BORDER_RIGHT_COLOR
+            | property_id::BORDER_BOTTOM_COLOR
+            | property_id::BORDER_LEFT_COLOR
+            | property_id::COLOR
+    ) && [old, new]
+        .into_iter()
+        .any(crate::painting::record::paint::background_resolution::has_attached_background)
+    {
+        result.ensure_visual_context(VISUAL_CONTEXT_REBUILD);
     }
     // The clip that `overflow: clip` gives a box's visual context reaches out by the box's overflow-clip-margin.
     if matches!(
@@ -905,7 +941,10 @@ impl RetainedState {
             }
             if matches!(
                 property,
-                property_id::BACKGROUND_IMAGE | property_id::BORDER_IMAGE_SOURCE | property_id::MASK_IMAGE
+                property_id::BACKGROUND_IMAGE
+                    | property_id::BORDER_IMAGE_SOURCE
+                    | property_id::MASK_IMAGE
+                    | property_id::MASK_BORDER_SOURCE
             ) {
                 ffi_result.requires_style_resource_update = true;
             }
@@ -1198,7 +1237,7 @@ fn compare_record_views(
                         != new_longhands.handle(property).map(RetainedStyleValueData::pointer)
             })
     {
-        eprintln!("the engine records that share a group read different values of a longhand it holds");
+        ak::warnln!("the engine records that share a group read different values of a longhand it holds");
         std::process::abort();
     }
     packed
@@ -1412,10 +1451,7 @@ pub(crate) fn element_record_damage_of_views(facts: ElementDamageFacts, record_m
     let is_inline_level_absolutely_positioned = |values: ComputedValuesView<'_>| {
         values.is_absolutely_positioned() && values.display_before_box_type_transformation().is_inline_outside()
     };
-    let font_lists_equal = old_values
-        .font()
-        .font_cascade_list
-        .resolves_like(&new_values.font().font_cascade_list);
+    let font_lists_equal = old_values.font().font_cascade_resolves_like(new_values.font());
     let color_changed = old_values.inherited_text().color != new_values.inherited_text().color;
     let stroke_uses_current_color = stroke_uses_current_color(old_values) || stroke_uses_current_color(new_values);
     let table_fixup_child_changed = is_table_fixup_child(old_values) != is_table_fixup_child(new_values);
@@ -1547,6 +1583,15 @@ fn pseudo_element_record_damage_of_views(
     // Generated content and the marker live inside the box's own layout subtree, so, like a
     // 'content' change, a counter style change rebuilds from the box rather than its parent.
     if counter_styles_changed {
+        damage.merge(StyleInvalidation::rebuild_layout_tree_from(REBUILD_ROOT_SELF));
+    }
+    let old_clip_path = crate::painting::style_queries::handle_value(&old_values.mask().clip_path);
+    let new_clip_path = crate::painting::style_queries::handle_value(&new_values.mask().clip_path);
+    if old_clip_path != new_clip_path
+        && [old_clip_path, new_clip_path]
+            .iter()
+            .any(|clip_path| matches!(clip_path, Some(StyleValueData::Url { .. })))
+    {
         damage.merge(StyleInvalidation::rebuild_layout_tree_from(REBUILD_ROOT_SELF));
     }
     // A display: contents pseudo-element has no principal layout node to receive its updated

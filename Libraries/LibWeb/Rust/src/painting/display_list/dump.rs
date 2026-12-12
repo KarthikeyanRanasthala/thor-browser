@@ -14,13 +14,13 @@ use super::dump_format::{
     json_float_rect, json_int_rect, json_name, path_description, push_clip_radii, push_fields, push_value,
 };
 use super::layers::planning::{LayerStackInputs, PlannedLayers, plan_layer_stack};
-use super::layers::{LayerIndex, VisualContextNodeNamer, WindowServerCompositing, WindowServerPresentationOfMedia};
+use super::layers::{LayerContent, LayerIndex, VisualContextNodeNamer, WindowServerPresentationOfMedia};
 use super::nested_records::{
     NestedRecordsRole, for_each_command_including_nested, for_each_nested_record_span, span_bytes,
 };
 use super::record_fields::visit_command_fields;
 use super::recorder::{RecordNotes, RecordOrigin};
-use super::storage::{ChunkIndexInList, DisplayListStorage, ListPosition};
+use super::storage::{ChunkIndexInList, DisplayListStorage};
 use crate::layout::LayoutNodeArena;
 use crate::layout::node_data::NodeSlotId;
 use crate::painting::dump::{push_affine_transform, push_float_rect};
@@ -31,8 +31,8 @@ use crate::painting::visual_context::dump::{DumpedNode, SlotKind, tree_section_t
 use crate::stage::MainThread;
 use libcompositing_rust::visual_context::CompositorScrollTable;
 use libgfx_rust::path::Path;
-use libgfx_rust::{FloatPoint, FloatRect, IntRect};
-use std::collections::HashMap;
+use libgfx_rust::{FloatPoint, FloatRect, IntRect, IntSize};
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fmt::Write;
 
@@ -67,28 +67,25 @@ pub struct FfiDisplayListDumpOptions {
 #[repr(C)]
 pub struct FfiPaintingDumpCallbacks {
     context: *mut c_void,
-    /// Describes the row in the slot, as its layout node describes itself.
-    debug_description: extern "C" fn(context: *mut c_void, slot: NodeSlotId, description_sink: *mut c_void),
     append_text: extern "C" fn(context: *mut c_void, bytes: *const u8, byte_count: usize),
     /// Describes the font, a `Gfx::Font`, by its family, pixel size and weight.
     describe_font: extern "C" fn(context: *mut c_void, font: *const c_void, description_sink: *mut c_void),
+    gain_map_size: extern "C" fn(context: *mut c_void, image_frame: *const c_void, size: &mut IntSize),
 }
 
 impl FfiPaintingDumpCallbacks {
-    fn debug_description(&self, _: &MainThread, slot: NodeSlotId) -> String {
-        let mut description = Vec::new();
-        // The C++ host fills the description sink synchronously through the exported push
-        // function.
-        (self.debug_description)(self.context, slot, (&raw mut description).cast());
-        String::from_utf8_lossy(&description).into_owned()
-    }
-
     fn describe_font(&self, _: &MainThread, font: &libgfx_rust::font::FontHandle) -> String {
         let mut description = Vec::new();
         // The C++ host fills the description sink synchronously through the exported push function, and the handle
         // keeps the font alive for the call.
         (self.describe_font)(self.context, font.as_raw(), (&raw mut description).cast());
         String::from_utf8_lossy(&description).into_owned()
+    }
+
+    fn gain_map_size(&self, _: &MainThread, frame: &libgfx_rust::image_frame::ImageFrameHandle) -> Option<IntSize> {
+        let mut size = IntSize::default();
+        (self.gain_map_size)(self.context, frame.as_raw(), &mut size);
+        (!size.is_empty()).then_some(size)
     }
 
     fn append_text(&self, _: &MainThread, text: &str) {
@@ -186,10 +183,10 @@ pub unsafe extern "C" fn render_state_dump_compositor_animations(
                 (kind, element)
             })
             .collect::<Vec<_>>();
-        let summary = tree.visual_animation_summary();
         (
             lines,
-            u8::from(summary.share_timing_anchor) | (u8::from(summary.targets_are_valid) << 1),
+            u8::from(tree.visual_animations_share_timing_anchor())
+                | (u8::from(tree.visual_animations_target_valid_nodes()) << 1),
         )
     });
     for (kind, element) in lines {
@@ -208,18 +205,13 @@ pub unsafe extern "C" fn render_state_dump_compositor_animations(
 #[repr(C)]
 pub struct FfiVisualContextNodeOwnerCallbacks {
     context: *mut c_void,
-    /// Describes the row in the slot, as its layout node describes itself.
-    debug_description: extern "C" fn(context: *mut c_void, slot: NodeSlotId, description_sink: *mut c_void),
     /// Takes the description of the owner of the node at `position` among the nodes asked of.
     take_owner: extern "C" fn(context: *mut c_void, position: usize, bytes: *const u8, byte_count: usize),
 }
 
 impl FfiVisualContextNodeOwnerCallbacks {
-    fn take_owner(&self, _: &MainThread, slot: NodeSlotId, position: usize) {
-        let mut description = Vec::new();
-        // The C++ host fills the description sink synchronously through the exported push function, and copies the
-        // description it takes.
-        (self.debug_description)(self.context, slot, (&raw mut description).cast());
+    fn take_owner(&self, _: &MainThread, description: &str, position: usize) {
+        // The C++ host copies the description it takes synchronously.
         (self.take_owner)(self.context, position, description.as_ptr(), description.len());
     }
 }
@@ -232,10 +224,11 @@ impl FfiVisualContextNodeOwnerCallbacks {
 /// # Safety
 ///
 /// `host` must be a live document host, on its document's thread. Each pointer and count of indices must make a
-/// valid slice for this call, and the callbacks are called synchronously, with a `Vec<u8>` sink the host fills through
-/// `layout_arena_paint_push_bytes`.
+/// valid slice for this call, `document` must be the live document of `host`, and the callbacks are called
+/// synchronously.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn painting_describe_owners_of_visual_context_nodes(
+    document: &crate::dom::node::NodeCell,
     host: &crate::render_state::DocumentHost,
     read: &crate::render_state::BegunRead,
     viewport: NodeSlotId,
@@ -246,7 +239,9 @@ pub unsafe extern "C" fn painting_describe_owners_of_visual_context_nodes(
     callbacks: FfiVisualContextNodeOwnerCallbacks,
 ) -> u64 {
     // SAFETY: Guaranteed by the entry point's contract.
-    let main_thread = unsafe { main_thread(host) };
+    let mut main_thread = unsafe { main_thread(host) };
+    // SAFETY: The document is live.
+    let document = unsafe { crate::dom::node_ref::NodeRef::from_cell(document, &main_thread) };
     // SAFETY: As above.
     let Some(visual_context_tree) = (unsafe { crate::painting::ffi::main_visual_context_tree(host, read) }) else {
         return 0;
@@ -275,7 +270,8 @@ pub unsafe extern "C" fn painting_describe_owners_of_visual_context_nodes(
     });
     for (position, owner) in live_owners.into_iter().enumerate() {
         if let Some(owner) = owner {
-            callbacks.take_owner(&main_thread, owner, position);
+            let description = crate::dom::box_description::describe_box(&mut main_thread, document, host, read, owner);
+            callbacks.take_owner(&main_thread, &description, position);
         }
     }
     visual_context_tree.structural_epoch
@@ -288,10 +284,11 @@ pub unsafe extern "C" fn painting_describe_owners_of_visual_context_nodes(
 /// # Safety
 ///
 /// `host` must be a live document host, on its document's thread; `display_list` is the storage handle of the display
-/// list, and it and every storage handle `callbacks` returns must remain live for this call. `debug_description` is
-/// called synchronously with a `Vec<u8>` sink the host fills through `layout_arena_paint_push_bytes`.
+/// list, and it and every storage handle `callbacks` returns must remain live for this call. `document` must be the
+/// live document of `host`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn painting_dump(
+    document: &crate::dom::node::NodeCell,
     host: &crate::render_state::DocumentHost,
     read: &crate::render_state::BegunRead,
     viewport: NodeSlotId,
@@ -312,11 +309,13 @@ pub unsafe extern "C" fn painting_dump(
         options
     };
     // SAFETY: Guaranteed by the entry point's contract.
-    let main_thread = unsafe { main_thread(host) };
+    let mut main_thread = unsafe { main_thread(host) };
+    // SAFETY: The document is live.
+    let document = unsafe { crate::dom::node_ref::NodeRef::from_cell(document, &main_thread) };
     // SAFETY: As above.
-    let visual_context_tree = unsafe { crate::painting::ffi::main_visual_context_tree(host, read) }
+    let published_visual_context_tree = unsafe { crate::painting::ffi::main_visual_context_tree(host, read) }
         .expect("a document with a committed viewport box has a visual context tree");
-    let visual_context_tree = visual_context_tree.as_ref();
+    let visual_context_tree = published_visual_context_tree.as_ref();
     let recording =
         crate::painting::ffi::read_arena(host, read, (), |arena, ()| arena.paint_state().last_recording.clone())
             .expect("the dump records the document first");
@@ -344,12 +343,16 @@ pub unsafe extern "C" fn painting_dump(
     let owner_labels = record_notes
         .as_ref()
         .filter(|_| options.owners)
-        .map(|notes| owner_labels(host, read, &main_thread, &callbacks, notes))
+        .map(|notes| owner_labels(host, read, &mut main_thread, document, notes))
         .unwrap_or_default();
+    let resources = recording.resources.with_vector_image_resources();
+    let gain_map_sizes: HashMap<u64, IntSize> = resources
+        .image_frames
+        .iter()
+        .filter_map(|(id, frame)| Some((*id, callbacks.gain_map_size(&main_thread, frame)?)))
+        .collect();
     let font_descriptions = options.fonts.then(|| {
-        recording
-            .resources
-            .with_vector_image_resources()
+        resources
             .fonts
             .iter()
             .map(|(id, font)| (*id, callbacks.describe_font(&main_thread, font)))
@@ -360,12 +363,39 @@ pub unsafe extern "C" fn painting_dump(
     } else {
         DumpNames::numbering_nodes_in_print_order()
     };
-    let record_ids = options
-        .record_ids
-        .then(|| RecordIdsOfTopLevelRecords::of(&display_list));
+    let scroll_state = host.scroll_state();
+    let scroll_offsets = scroll_state.device_offsets();
+    let tree_of_layer_plans = crate::painting::visual_context::VisualContextTree::with_visual_viewport_at_identity(
+        &published_visual_context_tree,
+    );
+    // Only the compositor knows which scrollers are in use, so the plan here is made as if every scroller that a wheel
+    // can scroll were.
+    let planned_layers = plan_layer_stack(&LayerStackInputs {
+        list: &display_list,
+        tree: &tree_of_layer_plans,
+        scroll_offsets,
+        viewport_rect: device_viewport_rect,
+        scrollers_in_use: &tree_of_layer_plans
+            .compositor_scroll_table()
+            .scrollers_a_wheel_can_scroll(),
+        still_canvases: &[],
+    });
+    let layer_records = LayerRecords::of(
+        &display_list,
+        planned_layers.stack.layers().len(),
+        |header, run| layer_labelling_top_level_record(&planned_layers, header, run),
+        options.record_ids,
+        &gain_map_sizes,
+    );
     let nodes = visual_context_tree.reachable_nodes_in_print_order(display_list.runs(), &mut names, |kind, index| {
         let owner = owners.owner(kind, index)?;
-        Some(callbacks.debug_description(&main_thread, owner))
+        Some(crate::dom::box_description::describe_box(
+            &mut main_thread,
+            document,
+            host,
+            read,
+            owner,
+        ))
     });
     let mut output = String::new();
     if options.jsonl {
@@ -377,7 +407,7 @@ pub unsafe extern "C" fn painting_dump(
                 "version": 1,
                 "viewport": json_int_rect(device_viewport_rect),
                 "node_names": if options.raw_node_indices { "raw-indices" } else { "print-order" },
-                "record_count": record_ids.as_ref().map_or(0, |record_ids| record_ids.record_count),
+                "record_count": layer_records.record_count,
             }),
         );
         for node in &nodes {
@@ -392,28 +422,18 @@ pub unsafe extern "C" fn painting_dump(
         visual_context_tree.compositor_scroll_table(),
         options.jsonl,
     );
-    let scroll_state = host.scroll_state();
-    let scroll_offsets = scroll_state.device_offsets();
-    let planned_layers = plan_layer_stack(&LayerStackInputs {
-        list: &display_list,
-        tree: visual_context_tree,
-        scroll_offsets,
-        viewport_rect: device_viewport_rect,
-    });
     let presentation_of_media = planned_layers.stack.window_server_presentation_of_media(
         &display_list,
-        visual_context_tree,
+        &tree_of_layer_plans,
         scroll_offsets,
         device_viewport_rect,
-        WINDOW_SERVER_THE_DUMP_TELLS_LAYERS_FOR,
     );
     dump_layers(
         &mut output,
         &mut names,
-        &display_list,
         &planned_layers,
         &presentation_of_media,
-        record_ids.as_ref(),
+        &layer_records,
         options.jsonl,
     );
     if !options.jsonl {
@@ -433,6 +453,7 @@ pub unsafe extern "C" fn painting_dump(
             prints_glyph_run_texts: options.text,
         }),
         font_descriptions,
+        gain_map_sizes: &gain_map_sizes,
         chunk_starts: if options.chunks {
             ChunkStart::of_list(&display_list)
         } else {
@@ -683,53 +704,60 @@ fn dump_compositor_scroll_table(
     }
 }
 
-// A dump tells what the most capable window server can show of the layers, whichever window server shows the page, if
-// any does, so that it reads the same on every platform.
-const WINDOW_SERVER_THE_DUMP_TELLS_LAYERS_FOR: WindowServerCompositing = WindowServerCompositing {
-    shows_tiles_of_painted_layers: true,
-    filters_what_is_below_layers: true,
-};
 const HEADER_OF_LAYERS_SECTION: &str =
     "Layers (for a window server that shows tiles and filters what is below layers):";
 
+#[allow(clippy::too_many_arguments)]
 fn dump_layers(
     output: &mut String,
     names: &mut DumpNames,
-    display_list: &DisplayListStorage,
     planned_layers: &PlannedLayers,
     presentation_of_media: &WindowServerPresentationOfMedia,
-    record_ids: Option<&RecordIdsOfTopLevelRecords>,
+    layer_records: &LayerRecords,
     jsonl: bool,
 ) {
-    let record_id_ranges_by_layer = record_ids.map(|record_ids| {
-        record_ids.record_id_ranges_by_layer_joining_adjacent_ranges(planned_layers.stack.layers.len(), |position| {
-            let (header, _) = display_list.record_at(position);
-            layers_labelling_top_level_record(planned_layers, &header, position)
-        })
-    });
     let names = DumpNodeNamer(std::cell::RefCell::new(names));
+    let describe_records = |layer: LayerIndex| {
+        layer_records
+            .ranges_by_layer
+            .get(layer.0)
+            .filter(|_| !jsonl)
+            .map(|ranges| describe_record_id_ranges(ranges))
+    };
+    let lines = planned_layers
+        .layer_lines(presentation_of_media, &names, describe_records)
+        .into_iter()
+        .map(|(layer, mut line)| {
+            if let Some(layer) = layer
+                && layer_records.layers_with_gain_maps.contains(&layer)
+                && matches!(planned_layers.stack.layer(layer).content, LayerContent::Painted(_))
+            {
+                write!(
+                    line,
+                    " ({})",
+                    presentation_of_media.gain_map_description_of_painted_layer(&planned_layers.stack, layer)
+                )
+                .unwrap();
+            }
+            (layer, line)
+        });
     if jsonl {
-        for (layer, line) in planned_layers.layer_lines(presentation_of_media, &names, |_| None) {
+        for (layer, line) in lines {
             let mut object = serde_json::Map::new();
             object.insert("type".into(), serde_json::json!("layer"));
             if let Some(layer) = layer {
                 object.insert("name".into(), serde_json::json!(format!("L{}", layer.0)));
             }
             object.insert("line".into(), serde_json::json!(line));
-            if let (Some(layer), Some(ranges)) = (layer, &record_id_ranges_by_layer) {
-                object.insert("records".into(), json_record_id_ranges(&ranges[layer.0]));
+            if let Some(ranges) = layer.and_then(|layer| layer_records.ranges_by_layer.get(layer.0)) {
+                object.insert("records".into(), json_record_id_ranges(ranges));
             }
             push_json_line(output, serde_json::Value::Object(object));
         }
         return;
     }
     writeln!(output, "\n{HEADER_OF_LAYERS_SECTION}").unwrap();
-    let describe_records = |layer: LayerIndex| {
-        record_id_ranges_by_layer
-            .as_ref()
-            .map(|ranges| describe_record_id_ranges(&ranges[layer.0]))
-    };
-    for (_, line) in planned_layers.layer_lines(presentation_of_media, &names, describe_records) {
+    for (_, line) in lines {
         writeln!(output, "  {line}").unwrap();
     }
 }
@@ -746,68 +774,85 @@ impl VisualContextNodeNamer for DumpNodeNamer<'_> {
     }
 }
 
-fn layers_labelling_top_level_record(
+fn for_each_top_level_record_in_chunk(
+    display_list: &DisplayListStorage,
+    chunk_index: usize,
+    mut visit: impl FnMut(usize, ContextRef, &DisplayListCommandHeader, &[u8]),
+) {
+    let chunk_index = ChunkIndexInList(chunk_index as u32);
+    let chunk = display_list.chunk(chunk_index);
+    let first_run = display_list.first_run_of_chunk(chunk_index);
+    for (index, run) in chunk.runs().iter().enumerate() {
+        let bytes = &chunk.records()[run.offset as usize..(run.offset + run.size) as usize];
+        for_each_command(bytes, |header, offset, payload| {
+            let record = &bytes[offset..offset + HEADER_SIZE + payload.len()];
+            visit(first_run + index, run.context, header, record);
+        });
+    }
+}
+
+fn layer_labelling_top_level_record(
     planned_layers: &PlannedLayers,
     header: &DisplayListCommandHeader,
-    position: ListPosition,
-) -> Vec<LayerIndex> {
-    let mut layers = if header.command_type.is_compositor_metadata() {
-        Vec::new()
-    } else {
-        planned_layers.layers_of_record(position)
-    };
-    if layers.is_empty() {
-        layers.push(planned_layers.stack.base_layer);
+    run_index: usize,
+) -> LayerIndex {
+    if header.command_type.is_compositor_metadata() {
+        return planned_layers.stack.base_layer;
     }
-    layers
+    planned_layers
+        .stack
+        .layer_of_run(run_index)
+        .unwrap_or(planned_layers.stack.base_layer)
 }
 
-/// The numbers of the records of a list, nested ones too, in paint order, by the top-level record that holds them.
-struct RecordIdsOfTopLevelRecords {
-    // In paint order: where each top-level record is, with the numbers of the first and the last record it holds.
-    top_level_records: Vec<(ListPosition, u32, u32)>,
+/// Nested records belong to the layer of the top-level record that holds them.
+#[derive(Default)]
+struct LayerRecords {
     record_count: u32,
+    // Empty unless the dump includes record ids. Each range includes both ends.
+    ranges_by_layer: Vec<Vec<(u32, u32)>>,
+    layers_with_gain_maps: HashSet<LayerIndex>,
 }
 
-impl RecordIdsOfTopLevelRecords {
-    fn of(display_list: &DisplayListStorage) -> Self {
-        let mut top_level_records = Vec::new();
-        let mut record_count = 0;
-        for (chunk_index, chunk) in display_list.chunks().iter().enumerate() {
-            for run in chunk.runs() {
-                let run_bytes = &chunk.records()[run.offset as usize..(run.offset + run.size) as usize];
-                for_each_command(run_bytes, |_, offset_in_run, payload| {
-                    let first_id = record_count + 1;
-                    let record_bytes = &run_bytes[offset_in_run..offset_in_run + HEADER_SIZE + payload.len()];
-                    for_each_command_including_nested(record_bytes, &mut |_, _, _| record_count += 1);
-                    let position =
-                        ListPosition::new(ChunkIndexInList(chunk_index as u32), run.offset + offset_in_run as u32);
-                    top_level_records.push((position, first_id, record_count));
-                });
-            }
-        }
-        Self {
-            top_level_records,
-            record_count,
-        }
-    }
-
-    fn record_id_ranges_by_layer_joining_adjacent_ranges(
-        &self,
+impl LayerRecords {
+    fn of(
+        display_list: &DisplayListStorage,
         layer_count: usize,
-        layers_of_top_level_record: impl Fn(ListPosition) -> Vec<LayerIndex>,
-    ) -> Vec<Vec<(u32, u32)>> {
-        let mut ranges_by_layer: Vec<Vec<(u32, u32)>> = vec![Vec::new(); layer_count];
-        for &(position, first_id, last_id) in &self.top_level_records {
-            for layer in layers_of_top_level_record(position) {
-                let ranges = &mut ranges_by_layer[layer.0];
-                match ranges.last_mut() {
-                    Some(range) if range.1 + 1 == first_id => range.1 = last_id,
-                    _ => ranges.push((first_id, last_id)),
-                }
-            }
+        layer_of_record: impl Fn(&DisplayListCommandHeader, usize) -> LayerIndex,
+        print_record_ids: bool,
+        gain_map_sizes: &HashMap<u64, IntSize>,
+    ) -> Self {
+        let mut records = Self::default();
+        if print_record_ids {
+            records.ranges_by_layer.resize_with(layer_count, Vec::new);
+        } else if gain_map_sizes.is_empty() {
+            return records;
         }
-        ranges_by_layer
+        for index in 0..display_list.chunks().len() {
+            for_each_top_level_record_in_chunk(display_list, index, |run, _, header, bytes| {
+                let first_id = records.record_count + 1;
+                let mut draws_gain_map = false;
+                for_each_command_including_nested(bytes, &mut |command_type, _, payload| {
+                    records.record_count += 1;
+                    draws_gain_map |= gain_map_size_of_command(gain_map_sizes, command_type, payload).is_some();
+                });
+                if !print_record_ids && !draws_gain_map {
+                    return;
+                }
+                let layer = layer_of_record(header, run);
+                if draws_gain_map {
+                    records.layers_with_gain_maps.insert(layer);
+                }
+                if print_record_ids {
+                    let ranges = &mut records.ranges_by_layer[layer.0];
+                    match ranges.last_mut() {
+                        Some(range) if range.1 + 1 == first_id => range.1 = records.record_count,
+                        _ => ranges.push((first_id, records.record_count)),
+                    }
+                }
+            });
+        }
+        records
     }
 }
 
@@ -884,8 +929,8 @@ fn record_notes_in_tape_order(display_list: &RecordedDisplayList, notes: &Record
 fn owner_labels(
     host: &crate::render_state::DocumentHost,
     read: &crate::render_state::BegunRead,
-    main_thread: &MainThread,
-    callbacks: &FfiPaintingDumpCallbacks,
+    main_thread: &mut MainThread,
+    document: crate::dom::node_ref::NodeRef,
     notes: &[RecordNote],
 ) -> HashMap<NodeSlotId, String> {
     let owners: Vec<NodeSlotId> = notes
@@ -903,7 +948,12 @@ fn owner_labels(
     });
     live_owners
         .into_iter()
-        .map(|owner| (owner, callbacks.debug_description(main_thread, owner)))
+        .map(|owner| {
+            (
+                owner,
+                crate::dom::box_description::describe_box(main_thread, document, host, read, owner),
+            )
+        })
         .collect()
 }
 
@@ -928,6 +978,7 @@ struct RecordDump<'a> {
     record_notes: Option<RecordNotesInDumpOrder>,
     // The descriptions of the fonts the glyph runs draw with, by their ids, where the dump prints them.
     font_descriptions: Option<HashMap<u64, String>>,
+    gain_map_sizes: &'a HashMap<u64, IntSize>,
     // The chunks of the list in paint order, where the dump marks them.
     chunk_starts: Vec<ChunkStart>,
     current_chunk: Option<String>,
@@ -1028,44 +1079,33 @@ impl RecordDump<'_> {
         self.current_chunk = Some(chunk.name.clone());
     }
 
-    // A top-level command can be drawn into several layers, one per tile, where a canvas, video or another space sits
-    // between it and what is painted before it. Its nested records draw into the same layers.
     fn dump_top_level_commands_with_their_layers(
         &mut self,
         display_list: &DisplayListStorage,
         planned_layers: &PlannedLayers,
     ) {
-        for (chunk_index, chunk) in display_list.chunks().iter().enumerate() {
-            self.mark_chunk_start(chunk_index);
-            for run in chunk.runs() {
-                let run_bytes = &chunk.records()[run.offset as usize..(run.offset + run.size) as usize];
-                for_each_command(run_bytes, |header, offset_in_run, payload| {
-                    let position =
-                        ListPosition::new(ChunkIndexInList(chunk_index as u32), run.offset + offset_in_run as u32);
-                    let layer_names: Vec<String> = layers_labelling_top_level_record(planned_layers, header, position)
-                        .iter()
-                        .map(|layer| format!("L{}", layer.0))
-                        .collect();
-                    self.layer_label_of_current_top_level_record = layer_names.join(",");
-                    let record_bytes = &run_bytes[offset_in_run..offset_in_run + HEADER_SIZE + payload.len()];
-                    if self.jsonl {
-                        self.dump_command_bytes(record_bytes, run.context, RecordPlace::TOP_LEVEL);
-                        return;
+        for index in 0..display_list.chunks().len() {
+            self.mark_chunk_start(index);
+            for_each_top_level_record_in_chunk(display_list, index, |run, context, header, record_bytes| {
+                let layer = layer_labelling_top_level_record(planned_layers, header, run);
+                self.layer_label_of_current_top_level_record = format!("L{}", layer.0);
+                if self.jsonl {
+                    self.dump_command_bytes(record_bytes, context, RecordPlace::TOP_LEVEL);
+                    return;
+                }
+                let layer_label = format!("{} ", self.layer_label_of_current_top_level_record);
+                let record_dump_start = self.output.len();
+                self.dump_command_bytes(record_bytes, context, RecordPlace::TOP_LEVEL);
+                let record_dump = self.output.split_off(record_dump_start);
+                for (line_index, line) in record_dump.split_inclusive('\n').enumerate() {
+                    if line_index == 0 {
+                        self.output.push_str(&layer_label);
+                    } else {
+                        self.output.extend(std::iter::repeat_n(' ', layer_label.len()));
                     }
-                    let layer_label = format!("{} ", self.layer_label_of_current_top_level_record);
-                    let record_dump_start = self.output.len();
-                    self.dump_command_bytes(record_bytes, run.context, RecordPlace::TOP_LEVEL);
-                    let record_dump = self.output.split_off(record_dump_start);
-                    for (line_index, line) in record_dump.split_inclusive('\n').enumerate() {
-                        if line_index == 0 {
-                            self.output.push_str(&layer_label);
-                        } else {
-                            self.output.extend(std::iter::repeat_n(' ', layer_label.len()));
-                        }
-                        self.output.push_str(line);
-                    }
-                });
-            }
+                    self.output.push_str(line);
+                }
+            });
         }
     }
 
@@ -1091,12 +1131,15 @@ impl RecordDump<'_> {
                 if self.prints_record_ids {
                     write!(self.output, "#{record_id} ").unwrap();
                 }
-                write!(self.output, "{}@", header.command_type.name()).unwrap();
+                write!(self.output, "{:?}@", header.command_type).unwrap();
                 write_context(self.output, self.names, context);
                 let fields = command_fields(header.command_type, payload);
                 push_fields(self.output, &fields, self.names);
+                if let Some(size) = gain_map_size_of_command(self.gain_map_sizes, header.command_type, payload) {
+                    write!(self.output, " gain_map={}x{}", size.width, size.height).unwrap();
+                }
                 if header.inline_clip_count > 0 {
-                    dump_inline_clips(self.output, self.names, header, payload);
+                    dump_inline_clips(self.output, header, payload);
                 }
                 if let Some(transform) = inline_transform_of(header, payload) {
                     self.output.push_str(" inline_transform=");
@@ -1202,7 +1245,7 @@ impl RecordDump<'_> {
         let mut record = serde_json::Map::new();
         record.insert("type".into(), json!("record"));
         record.insert("id".into(), json!(record_id));
-        record.insert("op".into(), json!(header.command_type.name()));
+        record.insert("op".into(), json!(format!("{:?}", header.command_type)));
         record.insert("depth".into(), json!(place.depth));
         if let Some((parent_id, role)) = place.nested_in {
             record.insert("parent".into(), json!(parent_id));
@@ -1215,8 +1258,11 @@ impl RecordDump<'_> {
         record.insert("context".into(), json_context(self.names, context));
         let fields = command_fields(header.command_type, payload);
         record.insert("fields".into(), json_fields(&fields, self.names));
+        if let Some(size) = gain_map_size_of_command(self.gain_map_sizes, header.command_type, payload) {
+            record.insert("gain_map".into(), json!({ "width": size.width, "height": size.height }));
+        }
         if header.inline_clip_count > 0 {
-            record.insert("inline_clips".into(), json_inline_clips(self.names, header, payload));
+            record.insert("inline_clips".into(), json_inline_clips(header, payload));
         }
         if let Some(transform) = inline_transform_of(header, payload) {
             record.insert(
@@ -1244,6 +1290,19 @@ impl RecordDump<'_> {
     }
 }
 
+fn gain_map_size_of_command(
+    gain_map_sizes: &HashMap<u64, IntSize>,
+    command_type: DisplayListCommandType,
+    payload: &[u8],
+) -> Option<IntSize> {
+    if command_type != DisplayListCommandType::DrawScaledDecodedImageFrame {
+        return None;
+    }
+    gain_map_sizes
+        .get(&read_command::<DrawScaledDecodedImageFrame>(payload).frame_id.0)
+        .copied()
+}
+
 fn push_json_line(output: &mut String, value: serde_json::Value) {
     output.push_str(&value.to_string());
     output.push('\n');
@@ -1267,7 +1326,7 @@ fn json_context(names: &mut DumpNames, context: ContextRef) -> serde_json::Value
     serde_json::Value::Object(object)
 }
 
-fn json_inline_clips(names: &mut DumpNames, header: &DisplayListCommandHeader, payload: &[u8]) -> serde_json::Value {
+fn json_inline_clips(header: &DisplayListCommandHeader, payload: &[u8]) -> serde_json::Value {
     use serde_json::json;
     serde_json::Value::Array(
         inline_clips_of(header, payload)
@@ -1284,9 +1343,6 @@ fn json_inline_clips(names: &mut DumpNames, header: &DisplayListCommandHeader, p
                 }
                 if clip.mode == ClipMode::Difference {
                     object.insert("mode".into(), json!("difference"));
-                }
-                if clip.has_own_space {
-                    object.insert("space".into(), json_name(names.spatial(clip.space), clip.space.0));
                 }
                 serde_json::Value::Object(object)
             })
@@ -1343,7 +1399,7 @@ fn command_fields(command_type: DisplayListCommandType, payload: &[u8]) -> Vec<(
     fields
 }
 
-fn dump_inline_clips(output: &mut String, names: &mut DumpNames, header: &DisplayListCommandHeader, payload: &[u8]) {
+fn dump_inline_clips(output: &mut String, header: &DisplayListCommandHeader, payload: &[u8]) {
     output.push_str(" inline_clips=[");
     let count = header.inline_clip_count as usize;
     let entries_size = count * INLINE_CLIP_ENTRY_SIZE;
@@ -1375,9 +1431,6 @@ fn dump_inline_clips(output: &mut String, names: &mut DumpNames, header: &Displa
         }
         if clip.mode == ClipMode::Difference {
             output.push_str(" mode=difference");
-        }
-        if clip.has_own_space {
-            write!(output, " in {}", names.spatial(clip.space)).unwrap();
         }
     }
     output.push(']');
@@ -1457,7 +1510,7 @@ mod tests {
             let bytes = builder.bytes();
             let header = read_header(bytes);
             let payload = &bytes[HEADER_SIZE..HEADER_SIZE + header.payload_size as usize];
-            let mut output = format!("{}@", header.command_type.name());
+            let mut output = format!("{:?}@", header.command_type);
             let mut names = DumpNames::default();
             write_context(&mut output, &mut names, builder.command_runs()[0].context);
             push_fields(&mut output, &command_fields(header.command_type, payload), &mut names);
@@ -1505,23 +1558,16 @@ mod tests {
             &builder.finish(),
             std::sync::Arc::new(VisualContextTree::create_identity()),
         );
-        let record_ids = RecordIdsOfTopLevelRecords::of(&display_list);
-        let positions: Vec<ListPosition> = record_ids
-            .top_level_records
-            .iter()
-            .map(|&(position, _, _)| position)
-            .collect();
-        let ranges = record_ids.record_id_ranges_by_layer_joining_adjacent_ranges(3, |position| {
-            match positions.iter().position(|&top_level| top_level == position) {
-                Some(0) => vec![LayerIndex(0)],
-                Some(1) => vec![LayerIndex(1), LayerIndex(2)],
-                _ => vec![LayerIndex(0), LayerIndex(2)],
-            }
-        });
-        assert_eq!(record_ids.record_count, 5);
+        let layer_of = |header: &DisplayListCommandHeader, _| match header.command_type {
+            DisplayListCommandType::DrawIsolatedGroup => LayerIndex(1),
+            _ => LayerIndex(0),
+        };
+        let records = LayerRecords::of(&display_list, 3, layer_of, true, &HashMap::new());
+        assert_eq!(records.record_count, 5);
+        let ranges = records.ranges_by_layer;
         assert_eq!(describe_record_id_ranges(&ranges[0]), "#1,#5");
         assert_eq!(describe_record_id_ranges(&ranges[1]), "#2-#4");
-        assert_eq!(describe_record_id_ranges(&ranges[2]), "#2-#5");
+        assert!(ranges[2].is_empty());
     }
 
     #[test]

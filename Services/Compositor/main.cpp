@@ -18,14 +18,19 @@
 #ifdef ENABLE_THORVG_GL
 #    include <Compositor/ThorVGGLTarget.h>
 #endif
+#ifndef LADYBIRD_WITHOUT_SKIA
+#    include <Compositor/VideoFrameSkia.h>
+#endif
 #include <LibCore/ArgsParser.h>
 #include <LibCore/CrashHandler.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/InheritedHandles.h>
 #include <LibCore/Platform/TaskRole.h>
 #include <LibCore/Platform/ThreadQoS.h>
 #include <LibCore/Process.h>
 #include <LibCore/ResourceImplementationFile.h>
 #include <LibCore/StatsLog.h>
+#include <LibCore/System.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/GpuDeviceIdentity.h>
 #include <LibIPC/SingleServer.h>
@@ -34,6 +39,10 @@
 
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
+#if !defined(AK_OS_WINDOWS)
+    MUST(Core::System::signal(SIGPIPE, SIG_IGN));
+#endif
+
     AK::set_rich_debug_enabled(true);
 
     StringView mach_server_name;
@@ -75,7 +84,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     Compositor::DisplayListPlayerThorVG::set_enabled(use_thorvg);
 #endif
 
-    auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "Compositor"sv));
+    auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "ladybird-gpu"sv));
 
     if (resource_root.is_empty())
         return Error::from_string_literal("--resource-root is required");
@@ -105,10 +114,18 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         Compositor::set_presentation_drm_format_modifiers(move(modifiers));
     }
 
+#if defined(AK_OS_WINDOWS)
+    if (auto crash_report = Core::take_inherited_handle("crash-report"sv); !crash_report.is_error()) {
+        if (auto result = Core::CrashHandler::initialize(crash_report.value()); result.is_error())
+            warnln("Could not install crash report handler: {}", result.error());
+        (void)crash_report.release_value().release();
+    }
+#else
     if (crash_report_fd >= 0) {
         if (auto result = Core::CrashHandler::initialize(crash_report_fd); result.is_error())
             warnln("Could not install crash report handler: {}", result.error());
     }
+#endif
 
     if (wait_for_debugger)
         Core::Process::wait_for_debugger_and_break();
@@ -137,6 +154,9 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 #endif
 
 #ifndef LADYBIRD_WITHOUT_SKIA
+    // Test results must not depend on which of Skia's raster pipelines the CPU that runs them gets.
+    if (!enable_test_mode)
+        Gfx::SkiaBackendContext::initialize_cpu_raster_for_this_cpu();
     if (features.is_enabled(PlatformFeatures::Feature::GpuPainting))
         Gfx::SkiaBackendContext::initialize_gpu_backend(preferred_gpu_device);
     auto skia_backend_context = Gfx::SkiaBackendContext::the_main_thread_context();
@@ -150,19 +170,35 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         warnln("Unable to drain the main dispatch queue, so HDR video will not show: {}", result.error());
 #endif
 
+    Core::CrashHandler::refresh_loaded_images();
+
     if (!disable_sandbox)
         TRY(Compositor::apply_sandbox(mach_server_name, cache_path, resource_root));
 
     Optional<Gfx::GpuDeviceIdentity> gpu_device_identity;
+    Optional<Gfx::DrmRenderNode> gpu_render_node;
 #ifdef USE_VULKAN_DMABUF_IMAGES
     // Hardware decoding only starts once the GPU it decodes on is named, which is only done when its frames can be imported.
-    if (skia_backend_context && features.is_enabled(PlatformFeatures::Feature::YCbCrImport) && skia_backend_context->vulkan_context().can_sample_through_ycbcr_conversion)
+    if (skia_backend_context && features.is_enabled(PlatformFeatures::Feature::YCbCrImport) && skia_backend_context->vulkan_context().can_sample_through_ycbcr_conversion) {
         gpu_device_identity = skia_backend_context->vulkan_context().device_identity;
+        gpu_render_node = skia_backend_context->vulkan_context().render_node;
+        Compositor::allow_video_surface_import();
+    }
+#endif
+#if defined(AK_OS_MACOS) && !defined(LADYBIRD_WITHOUT_SKIA)
+    // Any GPU the Compositor paints with can sample an IOSurface, so importing one needs no device to be named.
+    Compositor::allow_video_surface_import();
+#endif
+#ifdef USE_DIRECTX
+    if (skia_backend_context && features.is_enabled(PlatformFeatures::Feature::Direct3DVideoImport)) {
+        gpu_device_identity = Gfx::GpuDeviceIdentity::from_direct3d_adapter_luid(skia_backend_context->direct3d_context().adapter_luid());
+        Compositor::allow_video_surface_import();
+    }
 #endif
 
     auto client = TRY(IPC::take_over_accepted_client_from_system_server<Compositor::ConnectionFromClient>(
         mach_server_name, move(skia_backend_context), enable_test_mode));
-    client->async_gpu_device_identity_reported(move(gpu_device_identity));
+    client->async_gpu_device_reported(move(gpu_device_identity), gpu_render_node);
 
     if (stats_log)
         stats_log->start_sampling([](JsonObject& values) {

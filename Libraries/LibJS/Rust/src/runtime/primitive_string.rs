@@ -8,11 +8,11 @@ use core::cell::{Cell, UnsafeCell};
 use core::hash::BuildHasher;
 
 use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
+use smallvec::SmallVec;
 
 use crate::gc::class::{Class, ExternalMemorySize, GcCell, define_cell};
-use crate::gc::root::MarkedVec;
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::{CHARACTERS_TO_ATOM_CACHE_SIZE, StringToAtomCacheEntry, Vm};
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::member::NullableMember;
@@ -79,7 +79,7 @@ const _: () = assert!(size_of::<Substring>() == 32);
 
 // SAFETY: The characters hold no cells.
 unsafe impl Trace for InlineString {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.base.trace(visitor);
     }
 }
@@ -139,9 +139,15 @@ pub const KEY_STRING_MAX_LENGTH: usize = INLINE_STRING_CAPACITY;
 /// that a template literal with a few substitutions makes on the way to its string.
 const REMEMBERED_KEY_CONCATENATION_DEPTH: usize = 3;
 
+// Multiply by XXH64 prime 1 and take the high bits so that both the first and last bytes
+// of a short string contribute to the index. The JIT emits the same lookup.
+pub(crate) const FLY_STRING_HASH_MULTIPLIER: u64 = 0x9e37_79b1_85eb_ca87;
+pub(crate) const FLY_STRING_HASH_SHIFT: u8 = 64 - crate::interpreter::vm::FLY_STRING_CACHE_SIZE.ilog2() as u8;
+
 impl PrimitiveString {
-    fn fly_string_cache_hash(string: &Utf16FlyString) -> usize {
-        u64_hash(string.raw_identity() as u64) as usize
+    fn fly_string_cache_slot<'a>(vm: &'a Vm, string: &Utf16FlyString) -> &'a Cell<Option<Gc<Self>>> {
+        let hash = (string.raw_identity() as u64).wrapping_mul(FLY_STRING_HASH_MULTIPLIER);
+        &vm.fly_string_cache()[(hash >> FLY_STRING_HASH_SHIFT) as usize]
     }
 
     fn short_flat_string(&self) -> Option<&Utf16String> {
@@ -159,7 +165,11 @@ impl PrimitiveString {
         rhs: &PrimitiveString,
     ) -> Option<Gc<PrimitiveString>> {
         let string = concatenate_short_ascii_strings(lhs.short_flat_string()?, rhs.short_flat_string()?)?;
-        Some(Self::create(vm, string))
+        // Both operands are non-empty, so the result has at least two characters.
+        Some(Self::create_from_nontrivial_fly_string(
+            vm,
+            &to_utf16_fly_string(&string),
+        ))
     }
 
     pub fn create(vm: &Vm, string: Utf16String) -> Gc<PrimitiveString> {
@@ -176,7 +186,7 @@ impl PrimitiveString {
         }
 
         if has_short_ascii_storage(&string) {
-            return Self::create_from_fly_string(vm, &to_utf16_fly_string(&string));
+            return Self::create_from_nontrivial_fly_string(vm, &to_utf16_fly_string(&string));
         }
 
         vm.heap().allocate(|_| Self::new(string))
@@ -206,7 +216,60 @@ impl PrimitiveString {
     }
 
     pub fn create_from_utf16_view(vm: &Vm, string: Utf16View<'_>) -> Gc<PrimitiveString> {
+        if let Utf16View::Ascii(characters) = string {
+            return Self::create_from_ascii(vm, characters);
+        }
         Self::create(vm, string.to_utf16_string())
+    }
+
+    /// Creates a string directly from concatenated views without intermediate `Utf16StringBuilder` allocations,
+    /// using inline ASCII storage whenever the concatenated result is short ASCII.
+    pub fn create_from_views(vm: &Vm, views: &[Utf16View<'_>]) -> Gc<PrimitiveString> {
+        let mut total_length = 0usize;
+        let mut all_ascii = true;
+        for view in views {
+            total_length += view.length_in_code_units();
+            if !matches!(view, Utf16View::Ascii(_)) {
+                all_ascii = false;
+            }
+        }
+        if total_length == 0 {
+            return vm.empty_string();
+        }
+        if all_ascii && total_length <= INLINE_STRING_CAPACITY {
+            if total_length == 1 {
+                let byte = views
+                    .iter()
+                    .find_map(|view| match view {
+                        Utf16View::Ascii([byte, ..]) => Some(*byte),
+                        _ => None,
+                    })
+                    .expect("total_length is 1");
+                return vm.single_ascii_character_string(byte);
+            }
+            let mut inline_characters = [0u8; INLINE_STRING_CAPACITY];
+            let mut offset = 0usize;
+            for view in views {
+                let Utf16View::Ascii(bytes) = view else {
+                    unreachable!("all_ascii was checked");
+                };
+                inline_characters[offset..offset + bytes.len()].copy_from_slice(bytes);
+                offset += bytes.len();
+            }
+            return Self::create_from_inline_characters(vm, inline_characters, total_length);
+        }
+        if all_ascii {
+            let string = Utf16String::from_latin1_concatenation(
+                total_length,
+                true,
+                views.iter().map(|view| match view {
+                    Utf16View::Ascii(bytes) => *bytes,
+                    _ => unreachable!("all_ascii was checked"),
+                }),
+            );
+            return vm.heap().allocate(|_| Self::new(string));
+        }
+        Self::create(vm, concatenate(views))
     }
 
     pub fn create_from_utf8(vm: &Vm, string: &str) -> Gc<PrimitiveString> {
@@ -226,8 +289,12 @@ impl PrimitiveString {
             }
         }
 
-        let string_cache = vm.fly_string_cache();
-        let cache_slot = &string_cache[Self::fly_string_cache_hash(string) & (string_cache.len() - 1)];
+        Self::create_from_nontrivial_fly_string(vm, string)
+    }
+
+    /// The caller has already handled the empty string and single ASCII characters.
+    fn create_from_nontrivial_fly_string(vm: &Vm, string: &Utf16FlyString) -> Gc<PrimitiveString> {
+        let cache_slot = Self::fly_string_cache_slot(vm, string);
         if let Some(cached_string) = cache_slot.get()
             && cached_string
                 .resolved_utf16_string()
@@ -262,8 +329,7 @@ impl PrimitiveString {
             }
         }
 
-        let string_cache = vm.fly_string_cache();
-        let cache_slot = &string_cache[Self::fly_string_cache_hash(string) & (string_cache.len() - 1)];
+        let cache_slot = Self::fly_string_cache_slot(vm, string);
 
         let interned_string = vm.interned_strings().borrow().get(&string.raw_identity()).copied();
         if let Some(interned_string) = interned_string {
@@ -355,20 +421,24 @@ impl PrimitiveString {
             return Ok(lhs);
         }
 
+        Ok(Self::concatenate_non_empty(vm, lhs, rhs))
+    }
+
+    /// The concatenation of non-empty strings whose lengths add up to less than `u32::MAX`.
+    pub(crate) fn concatenate_non_empty(
+        vm: &Vm,
+        lhs: Gc<PrimitiveString>,
+        rhs: Gc<PrimitiveString>,
+    ) -> Gc<PrimitiveString> {
         if let Some(short_flat_string) = Self::try_create_short_flat_concatenated_string(vm, &lhs, &rhs) {
-            return Ok(short_flat_string);
+            return short_flat_string;
         }
 
         // OPTIMIZATION: Copying a few ASCII characters is cheaper than making a rope and resolving it later.
         if let Some(inline_string) = Self::try_create_inline_concatenated_string(vm, &lhs, &rhs) {
-            return Ok(inline_string);
+            return inline_string;
         }
 
-        Ok(Self::create_rope(vm, lhs, rhs))
-    }
-
-    /// The rope string of the non-empty strings `lhs` and `rhs`, whose lengths add up to less than `u32::MAX`.
-    pub(crate) fn create_rope(vm: &Vm, lhs: Gc<PrimitiveString>, rhs: Gc<PrimitiveString>) -> Gc<PrimitiveString> {
         vm.heap().allocate(|_| RopeString::new(lhs, rhs)).upcast()
     }
 
@@ -850,68 +920,36 @@ impl RopeString {
         }
     }
 
+    #[cfg_attr(
+        ladybird_gc_lints,
+        expect(
+            gc_container_on_stack,
+            reason = "nothing here allocates a cell, and this rope keeps its pieces alive"
+        )
+    )]
     fn concatenate_pieces(&self) -> Utf16String {
-        // OPTIMIZATION: Most ropes have a few pieces, which are gathered without allocating.
-        const INLINE_PIECES: usize = 8;
-        let mut pieces = [self.lhs(); INLINE_PIECES];
-        let mut piece_count = 0;
-        let mut stack = [self.lhs(); INLINE_PIECES];
-        stack[0] = self.rhs();
-        stack[1] = self.lhs();
-        let mut stack_depth = 2;
-        while stack_depth > 0 {
-            stack_depth -= 1;
-            let current = stack[stack_depth];
-            if current.deferred_kind() == DeferredKind::Rope {
-                if stack_depth + 2 > INLINE_PIECES {
-                    return self.concatenate_many_pieces();
-                }
-                let current_rope_string = current.as_rope_string();
-                stack[stack_depth] = current_rope_string.rhs();
-                stack[stack_depth + 1] = current_rope_string.lhs();
-                stack_depth += 2;
-                continue;
+        // Visit the right side first so that a left-associated chain like a + b + c
+        // needs only one pending subtree. Keep short chains entirely on the stack.
+        let mut pending = SmallVec::<[Gc<PrimitiveString>; 8]>::new();
+        let mut pieces = SmallVec::<[Utf16StringUnits<'_>; 16]>::new();
+        pending.push(self.lhs());
+        let mut current = self.rhs();
+        loop {
+            while current.deferred_kind() == DeferredKind::Rope {
+                let rope = current.as_rope_string();
+                pending.push(rope.lhs());
+                current = rope.rhs();
             }
-            if piece_count == INLINE_PIECES {
-                return self.concatenate_many_pieces();
-            }
-            pieces[piece_count] = current;
-            piece_count += 1;
+            // SAFETY: This rope keeps its pieces alive until we finish concatenating.
+            // Taking their views and copying the characters cannot trigger a collection.
+            let piece = unsafe { current.as_non_null().as_ref() };
+            pieces.push(piece.utf16_string_view().as_units());
+            let Some(next) = pending.pop() else {
+                break;
+            };
+            current = next;
         }
-
-        let mut views = [Utf16View::Ascii(&[]); INLINE_PIECES];
-        for (view, piece) in views.iter_mut().zip(&pieces[..piece_count]) {
-            *view = piece.utf16_string_view();
-        }
-        concatenate(&views[..piece_count])
-    }
-
-    fn concatenate_many_pieces(&self) -> Utf16String {
-        let vm = Vm::of_cell(self);
-
-        // This list will hold all the pieces of the rope that need to be assembled
-        // into the resolved string.
-        let pieces = MarkedVec::with_capacity(vm, 2);
-
-        // NOTE: We traverse the rope tree without using recursion, since we'd run out of
-        //       stack space quickly when handling a long sequence of unresolved concatenations.
-        let stack = MarkedVec::with_capacity(vm, 2);
-        stack.push(self.rhs());
-        stack.push(self.lhs());
-        while let Some(current) = stack.pop() {
-            if current.deferred_kind() == DeferredKind::Rope {
-                let current_rope_string = current.as_rope_string();
-                stack.push(current_rope_string.rhs());
-                stack.push(current_rope_string.lhs());
-                continue;
-            }
-
-            pieces.push(current);
-        }
-
-        let pieces = pieces.values();
-        let views: Vec<Utf16View<'_>> = pieces.iter().map(|piece| piece.utf16_string_view()).collect();
-        concatenate(&views)
+        Utf16String::from_units_concatenation(pieces.iter().rev().copied())
     }
 }
 

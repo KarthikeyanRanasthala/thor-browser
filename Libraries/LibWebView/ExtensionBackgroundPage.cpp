@@ -1,0 +1,178 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
+#include <AK/LexicalPath.h>
+#include <LibCore/EventLoop.h>
+#include <LibGfx/SystemTheme.h>
+#include <LibWebCommon/WebView/Utilities.h>
+#include <LibWebView/Application.h>
+#include <LibWebView/CanonicalDocument.h>
+#include <LibWebView/CanonicalTraversable.h>
+#include <LibWebView/Extension.h>
+#include <LibWebView/ExtensionBackgroundPage.h>
+#include <LibWebView/ExtensionRegistry.h>
+#include <LibWebView/HeadlessWebView.h>
+#include <LibWebView/WebContentPage.h>
+
+namespace WebView {
+
+// The view of a background page. It is no window that WebDriver or the user can see, and script cannot close it.
+class BackgroundPageView final : public HeadlessWebView {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    static ErrorOr<NonnullOwnPtr<BackgroundPageView>> create()
+    {
+        auto theme_path = LexicalPath::join(s_ladybird_resource_root, "themes"sv, "Default.ini"sv);
+        auto theme = TRY(Gfx::load_system_theme(theme_path.string()));
+        auto view = adopt_own(*new BackgroundPageView(move(theme)));
+        // NB: A hidden page has no rendering opportunities, so nothing paints it.
+        TRY(view->initialize_tab(Web::HTML::VisibilityState::Hidden));
+        return view;
+    }
+
+private:
+    explicit BackgroundPageView(Core::AnonymousBuffer theme)
+        : HeadlessWebView(move(theme), { 800, 600 })
+    {
+        m_is_extension_background_page = true;
+
+        // NB: Nobody sees the page, or answers its dialogs, so they close at once.
+        on_request_alert = [this](auto const&) { alert_closed(); };
+        on_request_confirm = [this](auto const&) { confirm_closed(false); };
+        on_request_prompt = [this](auto const&, auto const&) { prompt_closed({}); };
+        on_request_before_unload = [](auto const&, auto on_complete) { on_complete(true); };
+    }
+};
+
+NonnullOwnPtr<ExtensionBackgroundPage> ExtensionBackgroundPage::create(Extension& extension)
+{
+    return adopt_own(*new ExtensionBackgroundPage(extension));
+}
+
+ExtensionBackgroundPage::ExtensionBackgroundPage(Extension& extension)
+    : m_extension(extension)
+{
+}
+
+ExtensionBackgroundPage::~ExtensionBackgroundPage()
+{
+    did_stop_for_good("The extension unloaded"_string);
+}
+
+void ExtensionBackgroundPage::when_loaded_for_testing(Function<void(Optional<String>)> callback)
+{
+    // NB: A page that loaded and then stopped for good is not loaded any more.
+    if (m_stopped_for_good_because.has_value()) {
+        callback(m_stopped_for_good_because);
+        return;
+    }
+    if (has_finished_loading()) {
+        callback({});
+        return;
+    }
+    m_on_load_for_testing.append(move(callback));
+}
+
+void ExtensionBackgroundPage::did_stop_for_good(String reason)
+{
+    m_stopped_for_good_because = move(reason);
+    for (auto& callback : exchange(m_on_load_for_testing, {}))
+        callback(m_stopped_for_good_because);
+}
+
+// NB: An extension whose background page is not persistent would have it started and stopped as events need it. Until
+//     the browser can do that, it runs for as long as the extension is loaded, as a persistent one does.
+void ExtensionBackgroundPage::start()
+{
+    auto const& url = m_extension.background_page_url();
+    if (!m_extension.is_loaded() || !url.has_value() || m_view)
+        return;
+
+    auto view = BackgroundPageView::create();
+    if (view.is_error()) {
+        warnln("Unable to start the background page of the extension {}: {}", m_extension.id(), view.error());
+        did_stop_for_good(MUST(String::formatted("The background page could not start: {}", view.error())));
+        return;
+    }
+    m_view = view.release_value();
+    m_view->on_web_content_crashed = [weak_this = make_weak_ptr(), view_id = m_view->view_id()](auto) {
+        // NB: The view is not destroyed while it reports the crash. It may report more than once, and only the view that
+        //     still runs the page may restart it, not one that replaced it meanwhile.
+        Core::deferred_invoke([weak_this, view_id] {
+            if (weak_this && weak_this->m_view && weak_this->m_view->view_id() == view_id)
+                weak_this->did_crash();
+        });
+    };
+    // NB: A page that loaded and ran its scripts works, so only crashes that keep it from that count against it. The
+    //     page may change its URL, or go to another page of its extension, as it loads, so any load of the extension's
+    //     origin counts.
+    m_load_finished_at = {};
+    m_view->on_load_finish = [this](URL::URL const& loaded_url) {
+        auto const& background_page_url = m_extension.background_page_url();
+        if (!background_page_url.has_value() || !loaded_url.origin().is_same_origin(background_page_url->origin()))
+            return;
+        m_restarts_after_crashes = 0;
+        m_load_finished_at = MonotonicTime::now();
+        fire_installed_once();
+        for (auto& callback : exchange(m_on_load_for_testing, {}))
+            callback({});
+    };
+    // NB: Placement gives the page the extension's process as it loads, since the page's origin is the extension's.
+    m_view->load_from_browser_ui(*url);
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/onInstalled
+// NB: The page added its listeners as its scripts ran, which they did before its load finished.
+// FIXME: Fire it with the reason "update" for an extension that is developed, whose version changed since it last loaded.
+void ExtensionBackgroundPage::fire_installed_once()
+{
+    auto const& previous_version = m_extension.previous_version();
+    if (m_has_fired_installed || (!m_extension.is_new_to_profile() && !previous_version.has_value()) || !m_view->has_traversable())
+        return;
+    auto const& document = m_view->traversable().active_document();
+    auto host = document.host();
+    if (!host || !host->is_open() || document.extension_uuid() != m_extension.uuid())
+        return;
+    m_has_fired_installed = true;
+    JsonObject details;
+    if (m_extension.is_new_to_profile()) {
+        details.set("reason"sv, "install"sv);
+    } else {
+        details.set("reason"sv, "update"sv);
+        details.set("previousVersion"sv, *previous_version);
+    }
+    details.set("temporary"sv, false);
+    JsonArray arguments;
+    arguments.must_append(move(details));
+    host->async_deliver_extension_event(document.id(), {}, 0, "runtime.onInstalled"_string, arguments.serialized());
+    // NB: Until now, the extension is told again as it next loads, as after the browser closed before this.
+    Application::extension_registry().did_deliver_install_event(m_extension);
+}
+
+void ExtensionBackgroundPage::did_crash()
+{
+    m_view = nullptr;
+    // NB: A page that crashes after each load that finishes would reset its count for ever, so its restarts in all
+    //     also have a limit. A page that ran for a long time before it crashed is not in such a loop, so that limit
+    //     does not count its crash, and a browser that runs for weeks keeps the page.
+    auto ran_for_long = m_load_finished_at.has_value() && MonotonicTime::now() - *m_load_finished_at >= crash_loop_run_time;
+    if (ran_for_long)
+        m_restarts_in_total = 0;
+    if (m_restarts_after_crashes >= max_restarts_after_crashes || m_restarts_in_total >= max_restarts_in_total) {
+        warnln("The background page of the extension {} crashed too often, and is not started again", m_extension.id());
+        did_stop_for_good("The background page crashed too often"_string);
+        return;
+    }
+    ++m_restarts_after_crashes;
+    ++m_restarts_in_total;
+    warnln("The background page of the extension {} crashed, starting it again", m_extension.id());
+    start();
+}
+
+}

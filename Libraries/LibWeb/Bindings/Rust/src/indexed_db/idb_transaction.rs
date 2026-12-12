@@ -14,11 +14,12 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Realm, Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::html::dom_string_list::DOMStringList;
 use crate::indexed_db::cpp::{DomException, devtools_client_is_active, notify_devtools_of_committed_changes};
 use crate::indexed_db::idb_database::{IDBDatabase, IDBTransactionDurability};
@@ -29,6 +30,8 @@ use crate::indexed_db::internal::algorithms::{abort_a_transaction, commit_a_tran
 use crate::indexed_db::internal::mutation_log::{MutationLog, MutationLogRef, TransactionChanges};
 use crate::indexed_db::internal::object_store::ObjectStoreRef;
 use crate::indexed_db::internal::request_list::RequestList;
+use crate::indexed_db::remote;
+use libwebcommon_rust::indexed_db::backend::{Mode, Request};
 
 /// The enumeration IDBTransactionMode of IndexedDB/IDBTransaction.idl.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,7 +51,6 @@ pub(crate) enum TransactionState {
 
 // AD-HOC: Per-store mutation logs for data and schema change reversion.
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 struct StoreMutationLog {
     store: ObjectStoreRef,
     log: MutationLogRef,
@@ -56,7 +58,6 @@ struct StoreMutationLog {
 
 // https://w3c.github.io/IndexedDB/#transaction
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct IDBTransaction {
     event_target: CppEventTarget,
 
@@ -98,6 +99,13 @@ pub(crate) struct IDBTransaction {
 
     store_mutation_logs: GcRefCell<Vec<StoreMutationLog>>,
     original_version: Cell<u64>,
+    // Whether the backend confirmed that it committed the transaction, whose complete event is then on its way.
+    commit_confirmed: Cell<bool>,
+
+    #[gc(untraced)]
+    remote_client: Cell<u64>,
+    #[gc(untraced)]
+    remote_id: Cell<u64>,
 }
 
 impl Wrappable for IDBTransaction {
@@ -138,10 +146,54 @@ impl IDBTransaction {
             index_handles: GcRefCell::new(Vec::new()),
             store_mutation_logs: GcRefCell::new(Vec::new()),
             original_version: Cell::new(0),
+            commit_confirmed: Cell::new(false),
+            remote_client: Cell::new(connection.remote_client()),
+            remote_id: Cell::new(0),
         });
         transaction.event_target.set_owner(transaction);
         connection.add_transaction(vm, transaction);
+
+        if mode != IDBTransactionMode::Versionchange {
+            let id = remote::next_id(vm);
+            transaction.remote_id.set(id);
+            remote::register_transaction(vm, transaction);
+            remote::send(
+                transaction.remote_client(),
+                Request::CreateTransaction {
+                    connection: connection.remote_id(),
+                    transaction: id,
+                    scope: scope.iter().map(|store| remote::name_from(&store.name())).collect(),
+                    mode: match mode {
+                        IDBTransactionMode::Readonly => Mode::ReadOnly,
+                        IDBTransactionMode::Readwrite => Mode::ReadWrite,
+                        IDBTransactionMode::Versionchange => Mode::VersionChange,
+                    },
+                    strict: durability == IDBTransactionDurability::Strict,
+                },
+            );
+        }
         transaction
+    }
+
+    pub(crate) fn commit_confirmed(&self) -> bool {
+        self.commit_confirmed.get()
+    }
+
+    pub(crate) fn set_commit_confirmed(&self) {
+        self.commit_confirmed.set(true);
+    }
+
+    pub(crate) fn remote_client(&self) -> u64 {
+        self.remote_client.get()
+    }
+
+    pub(crate) fn remote_id(&self) -> u64 {
+        self.remote_id.get()
+    }
+
+    pub(crate) fn set_remote_id(vm: &Vm, this: Ref<IDBTransaction>, id: u64) {
+        this.remote_id.set(id);
+        remote::register_transaction(vm, this);
     }
 
     pub(crate) fn event_target(&self) -> &CppEventTarget {
@@ -302,10 +354,6 @@ impl IDBTransaction {
         }
     }
 
-    pub(crate) fn original_version(&self) -> u64 {
-        self.original_version.get()
-    }
-
     pub(crate) fn set_up_mutation_log_for_new_store(&self, vm: &Vm, store: ObjectStoreRef) {
         let log = MutationLog::create(vm);
         store.set_mutation_log(Some(log));
@@ -325,8 +373,10 @@ impl IDBTransaction {
             log.revert(vm, *store, database, self.connection);
         }
 
-        database.set_version(self.original_version.get());
-        self.connection.set_version(self.original_version.get());
+        if self.is_upgrade_transaction() {
+            database.set_version(self.original_version.get());
+            self.connection.set_version(self.original_version.get());
+        }
     }
 
     pub(crate) fn discard_mutation_logs(&self, vm: &Vm) {
@@ -356,7 +406,7 @@ impl IDBTransaction {
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbtransaction-objectstorenames
-    pub(crate) fn object_store_names(&self, cx: &mut CallContext) -> WebIdlResult<Ref<DOMStringList>> {
+    pub(crate) fn object_store_names(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DOMStringList>> {
         // 1. Let names be a list of the names of the object stores in this's scope.
         let names = self
             .scope
@@ -369,24 +419,24 @@ impl IDBTransaction {
         Ok(create_a_sorted_name_list(cx.vm(), names))
     }
 
-    pub(crate) fn mode(&self, _: &mut CallContext) -> WebIdlResult<IDBTransactionMode> {
+    pub(crate) fn mode(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<IDBTransactionMode> {
         Ok(self.mode)
     }
 
-    pub(crate) fn durability(&self, _: &mut CallContext) -> WebIdlResult<IDBTransactionDurability> {
+    pub(crate) fn durability(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<IDBTransactionDurability> {
         Ok(self.durability)
     }
 
-    pub(crate) fn connection(&self, _: &mut CallContext) -> WebIdlResult<Ref<IDBDatabase>> {
+    pub(crate) fn connection(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<IDBDatabase>> {
         Ok(self.connection)
     }
 
-    pub(crate) fn error(&self, cx: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
+    pub(crate) fn error(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
         Ok(self.error_object().map(|error| error.wrapper(cx)))
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbtransaction-abort
-    pub(crate) fn abort(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn abort(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // 1. If this's state is committing or finished, then throw an "InvalidStateError" DOMException.
         if this.state.get() == TransactionState::Committing || this.state.get() == TransactionState::Finished {
             return Err(invalid_state_error("Transaction is ending"));
@@ -398,7 +448,7 @@ impl IDBTransaction {
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbtransaction-commit
-    pub(crate) fn commit(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn commit(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // 1. If this's state is not active, then throw an "InvalidStateError" DOMException.
         if this.state.get() != TransactionState::Active {
             return Err(invalid_state_error("Transaction is not active while committing"));
@@ -413,7 +463,7 @@ impl IDBTransaction {
     // https://w3c.github.io/IndexedDB/#dom-idbtransaction-objectstore
     pub(crate) fn object_store(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         name: Utf16String,
     ) -> WebIdlResult<Ref<IDBObjectStore>> {
         // 1. If this's state is finished, then throw an "InvalidStateError" DOMException.

@@ -395,6 +395,93 @@ pub(crate) fn normalized_component_values_equal(
     first_sink.content_equals(&second_sink)
 }
 
+/// Whether two component value lists are the same text: their original text when both keep it, else their normalized
+/// serialization.
+pub(crate) fn component_values_text_equal(
+    first: &[crate::css::parser::component_value::ComponentValue],
+    second: &[crate::css::parser::component_value::ComponentValue],
+) -> bool {
+    if keeps_source_text(first) && keeps_source_text(second) {
+        source_texts_equal(first, second)
+    } else {
+        normalized_component_values_equal(first, second)
+    }
+}
+
+/// Whether every token of component values, and the opening and closing of every function and block, keeps its text.
+fn keeps_source_text(values: &[crate::css::parser::component_value::ComponentValue]) -> bool {
+    use crate::css::parser::component_value::ComponentKind;
+    values.iter().all(|value| match &value.kind {
+        ComponentKind::Token(_) => value.original_source_text.len() != 0,
+        ComponentKind::Function { values, .. } | ComponentKind::SimpleBlock { values, .. } => {
+            value.opening_source_length != 0
+                && value.closing_source_length != 0
+                && value.opening_source_length + value.closing_source_length <= value.original_source_text.len()
+                && keeps_source_text(values)
+        }
+    })
+}
+
+/// Whether component values that keep their text are the same tokens, each spelled the same. A function or block
+/// compares its own opening and closing text, and the values it holds now, which substitution may have replaced.
+fn source_texts_equal(
+    first: &[crate::css::parser::component_value::ComponentValue],
+    second: &[crate::css::parser::component_value::ComponentValue],
+) -> bool {
+    use crate::css::css_tokenizer::ParserTokenKind;
+    use crate::css::parser::component_value::{ComponentKind, ComponentValue, source_is_whitespace};
+    fn opening(value: &ComponentValue) -> impl Iterator<Item = u16> + '_ {
+        value.original_source_text.iter().take(value.opening_source_length)
+    }
+    fn closing(value: &ComponentValue) -> impl Iterator<Item = u16> + '_ {
+        let length = value.original_source_text.len();
+        value
+            .original_source_text
+            .iter()
+            .skip(length - value.closing_source_length)
+    }
+    first.len() == second.len()
+        && first
+            .iter()
+            .zip(second)
+            .all(|(first, second)| match (&first.kind, &second.kind) {
+                // NB: A whitespace token that stands for a comment is not spelled the same wherever the engine rewrote
+                //     it, so it matches any whitespace token.
+                (
+                    ComponentKind::Token(ParserTokenKind::Whitespace),
+                    ComponentKind::Token(ParserTokenKind::Whitespace),
+                ) if !source_is_whitespace(&first.original_source_text)
+                    || !source_is_whitespace(&second.original_source_text) =>
+                {
+                    true
+                }
+                (ComponentKind::Token(_), ComponentKind::Token(_)) => {
+                    first.original_source_text.iter().eq(second.original_source_text.iter())
+                }
+                (
+                    ComponentKind::Function {
+                        values: first_values, ..
+                    },
+                    ComponentKind::Function {
+                        values: second_values, ..
+                    },
+                )
+                | (
+                    ComponentKind::SimpleBlock {
+                        values: first_values, ..
+                    },
+                    ComponentKind::SimpleBlock {
+                        values: second_values, ..
+                    },
+                ) => {
+                    opening(first).eq(opening(second))
+                        && closing(first).eq(closing(second))
+                        && source_texts_equal(first_values, second_values)
+                }
+                _ => false,
+            })
+}
+
 pub(crate) fn original_component_values_source(
     values: &[crate::css::parser::component_value::ComponentValue],
 ) -> Option<Vec<u16>> {
@@ -1952,11 +2039,23 @@ pub(crate) fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData,
                 }
                 5 => {
                     sink.push_ascii("polygon(");
-                    let mut first = true;
+                    let mut prelude = TextSink::new();
                     if *fill_rule == 1 {
-                        sink.push_ascii("evenodd");
-                        first = false;
+                        prelude.push_ascii("evenodd");
                     }
+                    if v0.optional_data().is_some() {
+                        let mut radius = TextSink::new();
+                        serialize_style_value(&mut radius, v0.data(), mode);
+                        if !sink_is_ascii_str(&radius, "0px") {
+                            if *fill_rule == 1 {
+                                prelude.push_ascii(" ");
+                            }
+                            prelude.push_ascii("round ");
+                            prelude.push_sink(&radius);
+                        }
+                    }
+                    let mut first = prelude.len() == 0;
+                    sink.push_sink(&prelude);
                     for point in points.as_slice() {
                         if !first {
                             sink.push_ascii(", ");
@@ -3216,6 +3315,15 @@ fn serialize_display(sink: &mut TextSink, raw: u32) {
     }
 }
 
+/// Whether two runs of gap decoration longhands hold the same values, regardless of how a color was written.
+fn gap_decoration_values_equal(first: &[&StyleValueData], second: &[&StyleValueData]) -> bool {
+    first.len() == second.len()
+        && first
+            .iter()
+            .zip(second)
+            .all(|(first, second)| crate::css::style_value::optional_style_values_equal(Some(first), Some(second)))
+}
+
 /// Serialize shorthand values directly from their native longhands.
 fn serialize_shorthand(
     sink: &mut TextSink,
@@ -3314,6 +3422,32 @@ fn serialize_shorthand(
         //       CSS-wide keyword, which was handled above; serialize the empty string.
         return;
     }
+    if shorthand_property == property_id::TEXT_BOX {
+        let (Some(trim), Some(edge)) = (
+            longhand(property_id::TEXT_BOX_TRIM),
+            longhand(property_id::TEXT_BOX_EDGE),
+        ) else {
+            unreachable!("Shorthand style values must have valid value graphs");
+        };
+        let trim_is = |expected| matches!(trim, StyleValueData::Keyword { keyword: code } if *code == expected);
+        let edge_is_auto = matches!(edge, StyleValueData::Keyword { keyword: code } if *code == keyword::AUTO);
+        if trim_is(keyword::NONE) && edge_is_auto {
+            sink.push_ascii("normal");
+            return;
+        }
+        // An omitted text-box-trim means trim-both, and an omitted text-box-edge means auto.
+        let write_trim = !trim_is(keyword::TRIM_BOTH) || edge_is_auto;
+        if write_trim {
+            serialize_style_value(sink, trim, mode);
+        }
+        if !edge_is_auto {
+            if write_trim {
+                sink.push_ascii(" ");
+            }
+            serialize_style_value(sink, edge, mode);
+        }
+        return;
+    }
     if matches!(
         shorthand_property,
         property_id::_WEBKIT_LINE_CLAMP | property_id::LINE_CLAMP
@@ -3410,17 +3544,46 @@ fn serialize_shorthand(
         }
         return;
     }
-    if shorthand_property == property_id::BORDER_IMAGE {
-        for (index, (id, separator)) in [
-            (property_id::BORDER_IMAGE_SOURCE, ""),
-            (property_id::BORDER_IMAGE_SLICE, " "),
-            (property_id::BORDER_IMAGE_WIDTH, " / "),
-            (property_id::BORDER_IMAGE_OUTSET, " / "),
-            (property_id::BORDER_IMAGE_REPEAT, " "),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+    if matches!(
+        shorthand_property,
+        property_id::BORDER_IMAGE | property_id::MASK_BORDER | property_id::_WEBKIT_MASK_BOX_IMAGE
+    ) {
+        let components: &[(u16, &str)] = match shorthand_property {
+            property_id::BORDER_IMAGE => &[
+                (property_id::BORDER_IMAGE_SOURCE, ""),
+                (property_id::BORDER_IMAGE_SLICE, " "),
+                (property_id::BORDER_IMAGE_WIDTH, " / "),
+                (property_id::BORDER_IMAGE_OUTSET, " / "),
+                (property_id::BORDER_IMAGE_REPEAT, " "),
+            ],
+            property_id::MASK_BORDER => &[
+                (property_id::MASK_BORDER_SOURCE, ""),
+                (property_id::MASK_BORDER_SLICE, " "),
+                (property_id::MASK_BORDER_WIDTH, " / "),
+                (property_id::MASK_BORDER_OUTSET, " / "),
+                (property_id::MASK_BORDER_REPEAT, " "),
+                (property_id::MASK_BORDER_MODE, " "),
+            ],
+            _ => &[
+                (property_id::MASK_BORDER_SOURCE, ""),
+                (property_id::MASK_BORDER_SLICE, " "),
+                (property_id::MASK_BORDER_WIDTH, " / "),
+                (property_id::MASK_BORDER_OUTSET, " / "),
+                (property_id::MASK_BORDER_REPEAT, " "),
+            ],
+        };
+        // NB: -webkit-mask-box-image always fills the middle, so it can't represent a mask-border-slice without fill,
+        //     except in the initial value of mask-border, where there's no mask border image to fill with.
+        if shorthand_property == property_id::_WEBKIT_MASK_BOX_IMAGE {
+            let slice_fills = matches!(longhand(property_id::MASK_BORDER_SLICE), Some(StyleValueData::BorderImageSlice(payload)) if payload.fill);
+            let all_initial = components
+                .iter()
+                .all(|&(id, _)| longhand(id) == Some(&*shorthand::initial(id)));
+            if !slice_fills && !all_initial {
+                return;
+            }
+        }
+        for (index, &(id, separator)) in components.iter().enumerate() {
             if index > 0 {
                 sink.push_ascii(separator);
             }
@@ -3675,6 +3838,126 @@ fn serialize_shorthand(
             }
         }
         return default_serialize(sink);
+    }
+    if matches!(
+        shorthand_property,
+        property_id::COLUMN_RULE | property_id::ROW_RULE | property_id::RULE
+    ) {
+        let entries: Vec<&StyleValueData> = crate::css::property_metadata::longhands_for_shorthand(shorthand_property)
+            .iter()
+            .map(|&id| longhand(id).expect("Shorthand style values must have valid value graphs"))
+            .collect();
+        if entries.len() == 6 && !gap_decoration_values_equal(&entries[..3], &entries[3..]) {
+            return;
+        }
+        let longhands = &crate::css::property_metadata::longhands_for_shorthand(shorthand_property)[..3];
+        let write_gap_rule = |sink: &mut TextSink, rule: [&StyleValueData; 3]| {
+            let mut wrote_any = false;
+            for (value, &id) in rule.iter().zip(longhands) {
+                let value_sink = sub_sink(value);
+                let mut initial_sink = TextSink::new();
+                initial_sink.push_ascii(property_initial_value(id));
+                if value_sink.content_equals_ascii_case_insensitive(&initial_sink) {
+                    continue;
+                }
+                if wrote_any {
+                    sink.push_ascii(" ");
+                }
+                sink.push_sink(&value_sink);
+                wrote_any = true;
+            }
+            if !wrote_any {
+                serialize_style_value(sink, rule[0], mode);
+            }
+        };
+        let items = |value: &StyleValueData| -> Vec<StyleValueData> {
+            match value {
+                StyleValueData::ValueList { values, .. } => {
+                    values.as_slice().iter().map(|value| value.data().clone()).collect()
+                }
+                value => vec![value.clone()],
+            }
+        };
+        let repeat_arguments = |value: &StyleValueData| -> Option<Vec<StyleValueData>> {
+            let StyleValueData::Function(function) = value else {
+                return None;
+            };
+            Some(items(function.value.data()))
+        };
+        let [widths, styles, colors] = [items(entries[0]), items(entries[1]), items(entries[2])];
+        if widths.len() != styles.len() || widths.len() != colors.len() {
+            return;
+        }
+        let mut serialized = TextSink::new();
+        for (index, ((width, style), color)) in widths.iter().zip(&styles).zip(&colors).enumerate() {
+            if index != 0 {
+                serialized.push_ascii(", ");
+            }
+            match (
+                repeat_arguments(width),
+                repeat_arguments(style),
+                repeat_arguments(color),
+            ) {
+                (None, None, None) => write_gap_rule(&mut serialized, [width, style, color]),
+                (Some(widths), Some(styles), Some(colors)) => {
+                    if widths[0] != styles[0]
+                        || widths[0] != colors[0]
+                        || widths.len() != styles.len()
+                        || widths.len() != colors.len()
+                    {
+                        return;
+                    }
+                    serialized.push_ascii("repeat(");
+                    serialize_style_value(&mut serialized, &widths[0], mode);
+                    for ((width, style), color) in widths.iter().zip(&styles).zip(&colors).skip(1) {
+                        serialized.push_ascii(", ");
+                        write_gap_rule(&mut serialized, [width, style, color]);
+                    }
+                    serialized.push_ascii(")");
+                }
+                _ => return,
+            }
+        }
+        sink.push_sink(&serialized);
+        return;
+    }
+    if let Some(values_per_axis) =
+        crate::css::parser::gap_decorations_parser::shorthand_values_per_axis(shorthand_property)
+    {
+        let entries: Vec<&StyleValueData> = crate::css::property_metadata::longhands_for_shorthand(shorthand_property)
+            .iter()
+            .map(|&id| longhand(id).expect("Shorthand style values must have valid value graphs"))
+            .collect();
+        let mut axes = entries.chunks(values_per_axis);
+        let axis = axes.next().expect("Gap decoration shorthands have longhands");
+        if axes.any(|other| !gap_decoration_values_equal(other, axis)) {
+            return;
+        }
+        let write_pair = |sink: &mut TextSink, start: &StyleValueData, end: &StyleValueData| {
+            serialize_style_value(sink, start, mode);
+            if start != end {
+                sink.push_ascii(" ");
+                serialize_style_value(sink, end, mode);
+            }
+        };
+        match axis {
+            [value] => serialize_style_value(sink, value, mode),
+            [start, end] => write_pair(sink, start, end),
+            [cap_start, ..] if axis.iter().all(|value| value == cap_start) => {
+                serialize_style_value(sink, cap_start, mode);
+            }
+            [cap_start, cap_end, junction_start, junction_end] => {
+                serialize_style_value(sink, cap_start, mode);
+                sink.push_ascii(" ");
+                serialize_style_value(sink, cap_end, mode);
+                sink.push_ascii(" / ");
+                serialize_style_value(sink, junction_start, mode);
+                sink.push_ascii(" ");
+                serialize_style_value(sink, junction_end, mode);
+            }
+            _ => unreachable!("Gap decoration shorthands cover one, two or four longhands per axis"),
+        }
+        return;
     }
     // Shorthands requiring per-layer coordination or grammar disambiguation.
     if [

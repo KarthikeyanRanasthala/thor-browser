@@ -15,17 +15,14 @@
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGMPathElement);
-
-SVGMPathElement::SVGMPathElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGElement(document, move(qualified_name))
+SVGMPathElement::SVGMPathElement(DOM::RustMadePrefix prefix)
+    : SVGElement(prefix)
 {
 }
 
 void SVGMPathElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    SVGURIReferenceMixin::visit_edges(visitor);
 }
 
 void SVGMPathElement::inserted()

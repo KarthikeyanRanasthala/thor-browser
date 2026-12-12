@@ -30,7 +30,7 @@ TEST_CASE(container_mime_types)
              TestCase { "audio"sv, "mpeg"sv, Media::ContainerID::MPEGAudio, Media::ContainerMediaType::Audio },
              TestCase { "audio"sv, "mp3"sv, Media::ContainerID::MPEGAudio, Media::ContainerMediaType::Audio },
              TestCase { "audio"sv, "x-mp3"sv, Media::ContainerID::MPEGAudio, Media::ContainerMediaType::Audio },
-             TestCase { "audio"sv, "aac"sv, Media::ContainerID::ADTS, Media::ContainerMediaType::Audio },
+             TestCase { "audio"sv, "aac"sv, Media::ContainerID::AAC, Media::ContainerMediaType::Audio },
              TestCase { "audio"sv, "flac"sv, Media::ContainerID::FLAC, Media::ContainerMediaType::Audio },
              TestCase { "audio"sv, "wav"sv, Media::ContainerID::WAV, Media::ContainerMediaType::Audio },
              TestCase { "audio"sv, "wave"sv, Media::ContainerID::WAV, Media::ContainerMediaType::Audio },
@@ -51,4 +51,10 @@ TEST_CASE(invalid_container_mime_types)
     EXPECT(!Media::container_mime_type_from_mime_type("video"sv, "mpeg"sv).has_value());
     EXPECT(!Media::container_mime_type_from_mime_type("video"sv, "wav"sv).has_value());
     EXPECT(!Media::container_mime_type_from_mime_type("audio"sv, "unknown"sv).has_value());
+}
+
+TEST_CASE(container_ids_are_formatted_by_name)
+{
+    EXPECT_EQ(ByteString::formatted("{}", Media::ContainerID::WebM), "WebM"sv);
+    EXPECT_EQ(ByteString::formatted("{}", Media::ContainerID::ISOBMFF), "ISOBMFF"sv);
 }

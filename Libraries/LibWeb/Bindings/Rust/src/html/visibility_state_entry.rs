@@ -16,7 +16,6 @@ use crate::performance_timeline::performance_entry::{AnyPerformanceEntry, Perfor
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#visibilitystateentry
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct VisibilityStateEntry {
     entry: PerformanceEntry,
 }
@@ -50,17 +49,11 @@ impl VisibilityStateEntry {
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#visibilitystateentry
-///
-/// # Safety
-///
-/// `vm` must be the live VM, and `visibility_state` a raw AK::Utf16String that C++ hands over.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_html_create_visibility_state_entry(
-    vm: *mut c_void,
-    visibility_state: usize,
+pub extern "C" fn web_rust_html_create_visibility_state_entry(
+    visibility_state: Utf16String,
     timestamp: f64,
 ) -> *mut c_void {
-    // SAFETY: The caller passes the live VM and hands over the string.
-    let (vm, visibility_state) = unsafe { (&*vm.cast::<Vm>(), Utf16String::from_raw_owned(visibility_state)) };
+    let vm = Vm::of_this_thread();
     cell_into_abi(VisibilityStateEntry::create(vm, visibility_state, timestamp))
 }

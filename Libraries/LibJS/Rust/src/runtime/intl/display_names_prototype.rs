@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -41,7 +41,7 @@ fn typed_this_display_names(vm: &Vm) -> ThrowCompletionOr<Gc<DisplayNames>> {
 
 impl DisplayNamesPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<DisplayNamesPrototype> {
-        realm.create_object(vm, |_| DisplayNamesPrototype {
+        realm.create_prototype_object(vm, |_| DisplayNamesPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,

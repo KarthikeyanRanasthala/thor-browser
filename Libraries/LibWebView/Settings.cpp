@@ -20,6 +20,7 @@
 #include <LibWebCommon/Loader/ContentBlocking.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Settings.h>
 #include <LibWebView/Utilities.h>
 
@@ -33,7 +34,11 @@ static constexpr auto LANGUAGES_KEY = "languages"sv;
 static constexpr auto TRANSLATION_PREFERS_HIGHER_QUALITY_KEY = "translationPrefersHigherQuality"sv;
 
 static constexpr auto APPEARANCE_KEY = "appearance"sv;
+static constexpr auto SHOW_ALL_TABS_BUTTON_KEY = "showAllTabsButton"sv;
+static constexpr auto SHOW_SIDEBAR_BUTTON_KEY = "showSidebarButton"sv;
+static constexpr auto SHOW_HOME_BUTTON_KEY = "showHomeButton"sv;
 static constexpr auto SHOW_MENU_BAR_KEY = "showMenuBar"sv;
+static constexpr auto ALWAYS_SHOW_SCROLLBARS_KEY = "alwaysShowScrollbars"sv;
 static constexpr auto SHOW_BOOKMARKS_BAR_KEY = "showBookmarksBar"sv;
 static constexpr auto INTERFACE_THEME_KEY = "interfaceTheme"sv;
 static constexpr auto WEBSITE_COLOR_SCHEME_KEY = "websiteColorScheme"sv;
@@ -220,12 +225,21 @@ static auto const& CONFIG_VARIABLE_DEFINITIONS = *new Array<ConfigVariableDefini
         .default_value = false,
         .array_element_type = {},
     },
+    {
+        .id = ConfigVariableID::OfferToTrustInvalidCertificates,
+        .name = "security.certificates.offer_to_trust_invalid"sv,
+        .title = "Offer to trust any certificate that fails verification"sv,
+        .description = "Also ask for certificates that fail verification for any other reason, such as one that has expired, was issued for another site, or comes from an issuer Ladybird doesn't trust. Any of these may mean someone is intercepting the connection."sv,
+        .default_value = false,
+        .array_element_type = {},
+        .depends_on = ConfigVariableID::OfferToTrustSelfSignedCertificates,
+    },
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     {
         .id = ConfigVariableID::UpdateCheckInterval,
         .name = "updates.check_interval_minutes"sv,
         .title = "Update check interval"sv,
-        .description = "How many minutes Ladybird waits after one check for a newer release before it checks again, while it checks for updates by itself. At least 5."sv,
+        .description = "Minutes between update checks after the one at startup, at least 5."sv,
         .default_value = 4 * 60,
         .array_element_type = {},
     },
@@ -279,6 +293,8 @@ static constexpr StringView show_bookmarks_bar_to_string(ShowBookmarksBar show_b
         return "never"sv;
     case ShowBookmarksBar::OnHover:
         return "onHover"sv;
+    case ShowBookmarksBar::OnNewTabPage:
+        return "onNewTabPage"sv;
     }
     VERIFY_NOT_REACHED();
 }
@@ -291,6 +307,8 @@ static constexpr Optional<ShowBookmarksBar> bookmarks_bar_position_from_string(S
         return ShowBookmarksBar::Never;
     if (show_bookmarks_bar == "onHover"sv)
         return ShowBookmarksBar::OnHover;
+    if (show_bookmarks_bar == "onNewTabPage"sv)
+        return ShowBookmarksBar::OnNewTabPage;
     return {};
 }
 
@@ -855,7 +873,11 @@ JsonValue Settings::serialize_json() const
     settings.set(TRANSLATION_PREFERS_HIGHER_QUALITY_KEY, m_translation_prefers_higher_quality);
 
     JsonObject appearance;
+    appearance.set(SHOW_ALL_TABS_BUTTON_KEY, m_appearance.show_all_tabs_button);
+    appearance.set(SHOW_SIDEBAR_BUTTON_KEY, m_appearance.show_sidebar_button);
+    appearance.set(SHOW_HOME_BUTTON_KEY, m_appearance.show_home_button);
     appearance.set(SHOW_MENU_BAR_KEY, m_appearance.show_menu_bar);
+    appearance.set(ALWAYS_SHOW_SCROLLBARS_KEY, m_appearance.always_show_scrollbars);
     appearance.set(SHOW_BOOKMARKS_BAR_KEY, show_bookmarks_bar_to_string(m_appearance.show_bookmarks_bar));
     appearance.set(INTERFACE_THEME_KEY, theme_preference_to_string(m_appearance.interface_theme));
     appearance.set(WEBSITE_COLOR_SCHEME_KEY, theme_preference_to_string(m_appearance.website_color_scheme));
@@ -1041,7 +1063,7 @@ ErrorOr<void> Settings::complete_first_run()
 {
     auto was_complete = m_first_run_complete;
     m_first_run_complete = true;
-    auto result = write_json_file(m_settings_path, serialize_json());
+    auto result = write_settings_file(serialize_json());
     if (result.is_error()) {
         m_first_run_complete = was_complete;
         return result.release_error();
@@ -1096,6 +1118,19 @@ void Settings::set_new_tab_page_url(URL::URL new_tab_page_url)
         observer.new_tab_page_url_changed();
 }
 
+bool Settings::is_builtin_new_tab_page(URL::URL const& url) const
+{
+    if (url.scheme() != "about"sv)
+        return false;
+    if (url == URL::about_newtab())
+        return true;
+    // Web content can write into about:blank and about:srcdoc, so a page there may not be empty, even when one of them
+    // is chosen as the new tab page.
+    if (url.serialize_path().is_one_of("blank"sv, "srcdoc"sv))
+        return false;
+    return url == m_new_tab_page_url;
+}
+
 void Settings::set_restore_previous_session(bool restore_previous_session)
 {
     m_restore_previous_session = restore_previous_session;
@@ -1146,8 +1181,17 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
 
     Appearance appearance;
 
+    if (auto show_all_tabs_button = settings.as_object().get_bool(SHOW_ALL_TABS_BUTTON_KEY); show_all_tabs_button.has_value())
+        appearance.show_all_tabs_button = *show_all_tabs_button;
+    if (auto show_sidebar_button = settings.as_object().get_bool(SHOW_SIDEBAR_BUTTON_KEY); show_sidebar_button.has_value())
+        appearance.show_sidebar_button = *show_sidebar_button;
+    if (auto show_home_button = settings.as_object().get_bool(SHOW_HOME_BUTTON_KEY); show_home_button.has_value())
+        appearance.show_home_button = *show_home_button;
     if (auto show_menu_bar = settings.as_object().get_bool(SHOW_MENU_BAR_KEY); show_menu_bar.has_value())
         appearance.show_menu_bar = *show_menu_bar;
+    if (auto always_show_scrollbars = settings.as_object().get_bool(ALWAYS_SHOW_SCROLLBARS_KEY); always_show_scrollbars.has_value())
+        appearance.always_show_scrollbars = *always_show_scrollbars;
+
     if (auto show_bookmarks_bar = settings.as_object().get_string(SHOW_BOOKMARKS_BAR_KEY); show_bookmarks_bar.has_value()) {
         if (auto parsed = bookmarks_bar_position_from_string(*show_bookmarks_bar); parsed.has_value())
             appearance.show_bookmarks_bar = *parsed;
@@ -1229,6 +1273,80 @@ void Settings::set_force_dark_for_host(String const& host, bool enabled)
     persist_settings();
     for (auto& observer : m_observers)
         observer.content_settings_changed();
+}
+
+bool Settings::force_dark_for_host(StringView host, IsPrivate is_private) const
+{
+    if (is_private == IsPrivate::Yes) {
+        if (auto enabled = m_private_force_dark_per_host.get(host); enabled.has_value())
+            return *enabled;
+    }
+    return force_dark_for_host(host);
+}
+
+void Settings::set_force_dark_for_host(String const& host, bool enabled, IsPrivate is_private)
+{
+    if (is_private == IsPrivate::No) {
+        set_force_dark_for_host(host, enabled);
+        return;
+    }
+    if (host.is_empty() || m_private_force_dark_per_host.get(host) == enabled)
+        return;
+    m_private_force_dark_per_host.set(host, enabled);
+    if (on_private_force_dark_change)
+        on_private_force_dark_change(host, enabled);
+    for (auto& observer : m_observers)
+        observer.content_settings_changed();
+}
+
+HashMap<String, bool> Settings::force_dark_per_host(IsPrivate is_private) const
+{
+    auto per_host = m_content_settings.force_dark_per_host;
+    if (is_private == IsPrivate::Yes) {
+        for (auto const& [host, enabled] : m_private_force_dark_per_host)
+            per_host.set(host, enabled);
+    }
+    return per_host;
+}
+
+void Settings::reset_private_force_dark_for_host(StringView host)
+{
+    if (!m_private_force_dark_per_host.remove(host))
+        return;
+    if (on_private_force_dark_change)
+        on_private_force_dark_change(MUST(String::from_utf8(host)), {});
+    for (auto& observer : m_observers)
+        observer.content_settings_changed();
+}
+
+double Settings::zoom_for_host(StringView host, IsPrivate is_private) const
+{
+    if (is_private == IsPrivate::Yes) {
+        if (auto zoom_level = m_private_zoom_per_host.get(host); zoom_level.has_value())
+            return *zoom_level;
+    }
+    return zoom_for_host(host);
+}
+
+void Settings::set_zoom_for_host(String const& host, double zoom_level, IsPrivate is_private)
+{
+    if (is_private == IsPrivate::No) {
+        set_zoom_for_host(host, zoom_level);
+        return;
+    }
+    if (host.is_empty() || m_private_zoom_per_host.get(host) == zoom_level)
+        return;
+    m_private_zoom_per_host.set(host, zoom_level);
+    for (auto& observer : m_observers)
+        observer.content_settings_changed();
+}
+
+void Settings::forget_private_host_settings()
+{
+    m_private_force_dark_per_host.clear();
+    m_private_zoom_per_host.clear();
+    if (on_private_host_settings_forgotten)
+        on_private_host_settings_forgotten();
 }
 
 void Settings::reset_host_setting(HostSetting setting, Optional<StringView> host)
@@ -1321,6 +1439,14 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings)
 
 void Settings::set_tab_settings(TabSettings tab_settings)
 {
+    // A collapsed sidebar leaves the toolbar across the top of the window, so switching to everything in the sidebar
+    // opens the sidebar to show the choice. It can be collapsed again afterwards.
+    auto everything_in_sidebar = [](TabSettings const& settings) {
+        return settings.vertical_tabs_enabled && settings.everything_in_sidebar;
+    };
+    if (everything_in_sidebar(tab_settings) && !everything_in_sidebar(m_tab_settings))
+        tab_settings.vertical_tabs_expanded = true;
+
     m_tab_settings = tab_settings;
     persist_settings();
 
@@ -1750,12 +1876,25 @@ void Settings::persist_settings()
     auto settings = serialize_json();
 
     if (!m_settings_path.is_empty()) {
-        if (auto result = write_json_file(m_settings_path, settings); result.is_error())
+        if (auto result = write_settings_file(settings); result.is_error())
             warnln("Unable to persist Ladybird settings: {}", result.error());
     }
 
     if (on_persist)
         on_persist(settings);
+}
+
+ErrorOr<void> Settings::write_settings_file(JsonValue const& settings)
+{
+    auto result = write_json_file(m_settings_path, settings);
+
+    if (m_last_save_failed != result.is_error()) {
+        m_last_save_failed = result.is_error();
+        for (auto& observer : m_observers)
+            observer.save_failure_changed();
+    }
+
+    return result;
 }
 
 void Settings::add_observer(Badge<SettingsObserver>, SettingsObserver& observer)

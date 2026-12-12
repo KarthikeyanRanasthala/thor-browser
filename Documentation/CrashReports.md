@@ -1,19 +1,22 @@
 # Crash reports
 
-On macOS and Linux, Ladybird saves local text reports when the browser or a
-helper process crashes: WebContent, RequestServer, ImageDecoder, Compositor,
-MediaServer, AudioServer and VideoDecoderServer. A worker runs on a thread of a
+On macOS, Linux and Windows, Ladybird saves local text reports when the browser
+or a helper process crashes: WebContent, RequestServer, ImageDecoder, Compositor,
+MediaServer, AudioServer, CameraServer and VideoDecoderServer. A worker runs on a thread of a
 WebContent process, so its crash is a WebContent crash and is reported as one.
 Reports are stored in
 `~/Library/Application Support/Ladybird/CrashReports/` on macOS and
 `~/.local/share/Ladybird/CrashReports/` on Linux, or under
-`$XDG_DATA_HOME/Ladybird/CrashReports/` if that variable is set.
+`$XDG_DATA_HOME/Ladybird/CrashReports/` if that variable is set. On Windows,
+they are stored in `%LOCALAPPDATA%\Ladybird\Profiles\<profile>\CrashReports\`.
 The directory is private to the current user, and report files are read-only,
-with mode `0400`.
+with mode `0400`. On Windows, the directory must be owned by the current user
+and must not be a junction or other link, it takes its permissions from the
+profile directory, and report files have the read-only attribute.
 Reports awaiting review are always kept; of the reports that have already been
 offered, the newest 20 are kept. Filenames start with a UTC date and time,
 for example
-`2026-09-06T12-34-56Z-WebContent-a1B2c3.txt`, so they sort chronologically.
+`2026-09-06T12-34-56Z-ladybird-render-a1B2c3.txt`, so they sort chronologically.
 Hyphens in the time keep filenames compatible with Windows; the random suffix
 avoids collisions. Retention includes reports saved with the older filenames.
 Nothing is uploaded automatically.
@@ -103,10 +106,20 @@ It snapshots native executable ranges and binary IDs before sandboxing. The
 POSIX signal handler writes fixed-size records to the descriptor, starting with
 the termination reason. It walks a bounded frame-pointer chain using Mach reads
 on macOS and a preopened `/proc/self/mem` descriptor on Linux. Unreadable memory
-ends the walk. Linux also has a bounded stack-scan fallback for code without
-frame pointers. The handler does not allocate, format strings, acquire
-application locks, or symbolize the stack. Signal termination is preserved so
-the operating system can still handle the crash normally.
+ends the walk. WebAssembly frames keep their caller's frame pointer and return
+address in another place than native frames do, so the WebAssembly engine tells
+the walk the caller of each of its frames. A WebAssembly call that JavaScript
+Promise Integration can suspend runs on a stack of its own, and calls imported
+functions back on the thread's stack; the walk follows both switches between
+the two stacks. Linux also has a bounded stack-scan
+fallback for code without frame pointers. The handler does not allocate, format
+strings, acquire application locks, or symbolize the stack. Signal termination
+is preserved so the operating system can still handle the crash normally.
+
+In builds with cpptrace, the stack of a failed assertion or a Rust panic is the
+backtrace that the process prints to its terminal. Where that backtrace stops at
+JIT code or at a switch of stacks, or takes the wrong caller for a WebAssembly
+frame, the frame-pointer walk continues it.
 
 After process exit, the browser reads a bounded number of records and formats
 the report. It never copies arbitrary child-process text into the report. Clean
@@ -123,15 +136,36 @@ describing the launch that recovers it.
 
 The capture implementation and bounded record format live in LibCore, so all
 helpers can install the handler before sandboxing without linking browser UI
-code. Browser-owned report formatting and storage remain in LibWebView. Windows
-capture is not implemented yet; it will need native binary IDs, stack capture,
-storage and exit-status handling.
+code. Browser-owned report formatting and storage remain in LibWebView.
+
+On Windows, an unhandled exception filter and a C runtime `SIGABRT` handler
+write the same records. The filter runs after the vectored handlers that recover
+from faults in compiled Wasm code. The handler walks the crashing thread's stack
+with the unwind tables that the Windows x64 ABI requires, which JIT code
+registers as well. It identifies each binary by the GUID and age of its PDB, or
+by its link timestamp and image size when it was linked without debug
+information, and records addresses relative to where the binary was loaded.
+Once the record is written, the process ends with the exception code, or with
+exit code 3 after `abort()`. A `__fastfail`, which Control Flow Guard and stack
+cookie failures and Rust aborts end in, skips every handler in the process, so
+a fatal Rust panic is recorded by its panic hook before it gets there.
+
+A helper's record on Windows is a temporary file that is deleted once the last
+handle to it closes, and the child inherits its handle. Windows has no signals,
+so a report names the exception that ended the process, and the exception the
+handler captured, with their codes. The browser sends the exception and its code
+along with a submitted report. Exit codes 0 and 1 do not produce reports,
+because Ladybird and Task Manager both end a process with exit code 1, and
+neither does an exit by Ctrl+C. Frames carry binary IDs and addresses only,
+without symbol names.
 
 ## Limitations and symbolication
 
-Only the crashing thread is captured. Stacks can be partial due to corruption,
-missing frame pointers, JIT code, or modules loaded after handler
-initialization. An alternate signal stack protects main-thread stack overflow;
+Only the crashing thread is captured. Stacks can be partial due to corruption
+or missing frame pointers. The frame-pointer walk lists frames in JIT code, or
+in modules loaded since the list of modules was last taken, as `unavailable`,
+and the stack-scan fallback on Linux leaves them out. An alternate
+signal stack protects main-thread stack overflow;
 stack overflow on other threads may only produce a minimal report. Early startup
 crashes and other exits that bypass the handler also produce minimal
 reports for helpers. Helper reports require the browser to survive long enough
@@ -149,3 +183,15 @@ the user's ASLR slide. The report itself contains no local binary paths.
 
 On Linux, use `readelf -n <binary>` to match the ELF build ID, then
 `addr2line -f -C -e <binary> <object-address>` with matching debug symbols.
+
+On Windows, a build ID is the binary's PDB GUID followed by its age as eight
+hex digits, which `llvm-readobj --coff-debug-directory <binary>` prints as
+`PDBGUID` and `PDBAge`. Use `llvm-symbolizer --obj=<binary> --relative-address
+<object-address>` with the matching PDB next to the binary. A build configured
+with `LADYBIRD_GENERATE_SYMBOL_FILES` names its PDBs without a path, and its
+`ladybird_Symbols` component holds every binary that the browser installs in a
+folder named by the build ID that reports give for it, with its PDB next to it,
+so `llvm-symbolizer --obj=symbols/<build-id>/<binary>` finds both. DLLs from
+vcpkg ports that are built without PDBs, such as Skia's, are kept there without
+one, in a folder named by the link timestamp and image size that identify them
+instead.

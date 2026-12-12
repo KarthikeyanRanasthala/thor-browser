@@ -9,7 +9,9 @@
 
 #![allow(unsafe_code)]
 
-use core::ffi::{c_int, c_void};
+#[cfg(not(windows))]
+use core::ffi::c_int;
+use core::ffi::c_void;
 use core::marker::PhantomData;
 
 use crate::attachment::Attachment;
@@ -18,10 +20,14 @@ use crate::wire::{
     SyncMessage, decode_message_header,
 };
 
-/// A Mach port name and its disposition on Apple, and a descriptor elsewhere: `IPC::RawAttachment`.
+/// A Mach port name and its disposition on Apple, a handle or socket and its kind on Windows, and a descriptor elsewhere:
+/// `IPC::RawAttachment`.
 #[repr(C)]
 pub struct RawAttachment {
+    #[cfg(not(windows))]
     value: c_int,
+    #[cfg(windows)]
+    value: usize,
     disposition: u32,
 }
 
@@ -53,8 +59,10 @@ impl RawAttachment {
         }
         #[cfg(windows)]
         {
+            use crate::transport_windows::{DescriptorKind, OwnedDescriptor};
+            let kind = DescriptorKind::from_raw(self.disposition).expect("a raw attachment names a known kind");
             // SAFETY: The caller hands over the descriptor.
-            Attachment::from_descriptor(unsafe { crate::transport_windows::OwnedDescriptor::from_raw(self.value) })
+            Attachment::from_descriptor(unsafe { OwnedDescriptor::from_raw(self.value, kind) })
         }
     }
 
@@ -96,10 +104,19 @@ impl RawAttachment {
         }
         #[cfg(windows)]
         {
+            let (value, kind) = attachment.into_raw();
             Self {
-                value: attachment.into_descriptor().into_raw(),
-                disposition: 0,
+                value,
+                disposition: kind as u32,
             }
+        }
+    }
+
+    #[cfg(all(windows, not(any(test, feature = "local_handle_broker"))))]
+    pub(crate) fn placeholder() -> Self {
+        Self {
+            value: 0,
+            disposition: 0,
         }
     }
 }
@@ -113,6 +130,31 @@ pub struct RawMessage<'a> {
     outcome: *mut c_void,
     respond: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>, ak::Span<'_, RawAttachment>),
     did_misbehave: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>),
+}
+
+/// One reference to the immutable storage an `IPC::RawMessage` received.
+#[repr(C)]
+pub struct FfiReceivedMessageBytes {
+    bytes: ak::Span<'static, u8>,
+    owner: *mut c_void,
+    destroy: unsafe extern "C" fn(*mut c_void),
+}
+
+// SAFETY: C++ lends bytes for the lifetime of the owner. Its storage is immutable and atomically reference counted,
+// and the destruction callback may release the owner from any thread.
+unsafe impl Send for FfiReceivedMessageBytes {}
+
+impl FfiReceivedMessageBytes {
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
+
+impl Drop for FfiReceivedMessageBytes {
+    fn drop(&mut self) {
+        // SAFETY: IPC::RawMessage::release_payload gave us this owner and the callback that releases it.
+        unsafe { (self.destroy)(self.owner) };
+    }
 }
 
 impl RawMessage<'_> {
@@ -191,8 +233,12 @@ pub struct FfiConnection {
 }
 
 const _: () = {
+    #[cfg(not(windows))]
     assert!(size_of::<RawAttachment>() == 8);
+    #[cfg(windows)]
+    assert!(size_of::<RawAttachment>() == 16);
     assert!(size_of::<RawMessage<'_>>() == 7 * size_of::<usize>());
+    assert!(size_of::<FfiReceivedMessageBytes>() == 4 * size_of::<usize>());
     assert!(size_of::<FfiThreadSafeMessagePoster>() == 4 * size_of::<usize>());
     assert!(size_of::<FfiConnection>() == 4 * size_of::<usize>());
 };

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -40,7 +40,7 @@ fn typed_this_segmenter(vm: &Vm) -> ThrowCompletionOr<Gc<Segmenter>> {
 
 impl SegmenterPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<SegmenterPrototype> {
-        realm.create_object(vm, |_| SegmenterPrototype {
+        realm.create_prototype_object(vm, |_| SegmenterPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,

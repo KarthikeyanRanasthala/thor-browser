@@ -15,8 +15,8 @@ use libjs_abi::value as nan_box;
 
 use super::strict_at;
 use crate::bytecode::executable::{
-    Executable, KeyedPropertyLookup, KeyedPropertyLookupCache, ObjectPropertyIteratorCache,
-    ObjectPropertyIteratorCacheData, ObjectPropertyIteratorFastPath, PropertyLookupCache, PropertyLookupCacheEntryType,
+    KeyedPropertyLookup, KeyedPropertyLookupCache, ObjectPropertyIteratorCache, ObjectPropertyIteratorCacheData,
+    ObjectPropertyIteratorFastPath, PropertyLookupCache, PropertyLookupCacheEntryType,
 };
 use crate::bytecode::op;
 use crate::bytecode::operand::UNCACHED_SITE;
@@ -41,7 +41,7 @@ use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
-use crate::runtime::object::{IndexedStorageKind, Object};
+use crate::runtime::object::{IndexedStorageKind, Object, WantedAccessorParts};
 use crate::runtime::private_environment::{PrivateEnvironment, PrivateName};
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
@@ -164,7 +164,11 @@ pub fn get_by_id_cached_accessor(
     let holder = entry.prototype.unwrap_or(object);
     let value = holder.get_direct(entry.property_offset);
     assert!(value.is_accessor());
-    let getter = value.as_accessor().getter();
+    // NB: The lookup without the cache gives a property that holds a shared accessor one of its own.
+    if property_access::is_shared_accessor(value) {
+        return get_by_id(vm, pc, instruction, values);
+    }
+    let getter = value.as_accessor().getter(vm);
     let result = asm_try!(vm, pc, get_cached_property_value(vm, value, Value::from_object(object)));
     if let Some(getter) = getter
         && function_object_as_object(getter).is_direct_getter_function()
@@ -174,7 +178,7 @@ pub fn get_by_id_cached_accessor(
         if completed.shape == Some(ShapeKey::of(object.shape())) {
             let completed_holder = completed.prototype.unwrap_or(object);
             let completed_value = completed_holder.get_direct(completed.property_offset);
-            if completed_value.is_accessor() && completed_value.as_accessor().getter() == Some(getter) {
+            if completed_value.is_accessor() && completed_value.as_accessor().getter(vm) == Some(getter) {
                 completed_entry.getter.set(Some(getter));
             }
         }
@@ -347,6 +351,10 @@ pub fn get_by_value(
         values.dst = value;
         return SlowPathControl::continue_at(pc + op::GetByValue::LENGTH);
     }
+    if let Some(value) = try_get_indexed_element_without_lookup(base_value, property_key_value) {
+        values.dst = value;
+        return SlowPathControl::continue_at(pc + op::GetByValue::LENGTH);
+    }
     let object = asm_try!(
         vm,
         pc,
@@ -394,14 +402,6 @@ pub fn get_by_value_with_this(vm: &Vm, pc: u32, values: &mut op::GetByValueWithT
     SlowPathControl::continue_at(pc + op::GetByValueWithThis::LENGTH)
 }
 
-fn length_property_key(executable: &Executable) -> &PropertyKey {
-    executable.property_key(
-        executable
-            .length_identifier()
-            .expect("an executable that reads a length has the length in its property key table"),
-    )
-}
-
 pub fn get_length(vm: &Vm, pc: u32, instruction: &op::GetLength, values: &mut op::GetLengthValues) -> SlowPathControl {
     let base_value = values.base;
     let executable = vm.current_executable();
@@ -413,7 +413,7 @@ pub fn get_length(vm: &Vm, pc: u32, instruction: &op::GetLength, values: &mut op
             vm,
             GetByIdMode::Length,
             || base_text(vm),
-            length_property_key(&executable),
+            &vm.names.length,
             base_value,
             base_value,
             cache,
@@ -440,7 +440,7 @@ pub fn get_length_with_this(
             vm,
             GetByIdMode::Length,
             || None,
-            length_property_key(&executable),
+            &vm.names.length,
             base_value,
             this_value,
             cache,
@@ -827,12 +827,12 @@ pub fn init_object_literal_property(
     let property_slot = instruction.property_slot as usize;
 
     let cached_shape = cache.shape.get();
-    let cached_property_offset = cache.property_offsets.borrow().get(property_slot).copied();
+    let property_offsets = &cache.property_offsets;
     if let Some(cached_shape) = cached_shape
         && object.shape() == cached_shape
-        && let Some(property_offset) = cached_property_offset
+        && property_slot < property_offsets.size()
     {
-        object.initialize_direct(property_offset, value);
+        object.initialize_direct(property_offsets.get(property_slot), value);
         return SlowPathControl::continue_at(pc + op::InitObjectLiteralProperty::LENGTH);
     }
 
@@ -847,11 +847,10 @@ pub fn init_object_literal_property(
     if !object.shape().is_dictionary()
         && let Some(metadata) = object.shape().lookup(property_key)
     {
-        let mut property_offsets = cache.property_offsets.borrow_mut();
-        if property_slot >= property_offsets.len() {
-            property_offsets.resize(property_slot + 1, 0);
+        while property_offsets.size() <= property_slot {
+            property_offsets.append(0);
         }
-        property_offsets[property_slot] = metadata.offset;
+        property_offsets.set(property_slot, metadata.offset);
     }
 
     SlowPathControl::continue_at(pc + op::InitObjectLiteralProperty::LENGTH)
@@ -1221,6 +1220,13 @@ fn try_get_fast_property_name_iterator_data(
     Ok(Some(make_result(properties)))
 }
 
+pub(crate) fn cached_property_iterator_for_shape(object: Gc<Object>) -> Option<Gc<ObjectPropertyIteratorCacheData>> {
+    object
+        .shape()
+        .property_iterator_cache()
+        .filter(|cache| object_property_iterator_cache_matches(object, cache))
+}
+
 // 14.7.5.9 EnumerateObjectProperties ( O ), https://tc39.es/ecma262/#sec-enumerate-object-properties
 fn get_object_property_iterator_impl(
     vm: &Vm,
@@ -1255,9 +1261,7 @@ fn get_object_property_iterator_impl(
 
     // Keep a snapshot on the shape so sites that alternate between shapes can reuse
     // previously collected keys instead of rebuilding the list each time.
-    if let Some(shape_cache) = object.shape().property_iterator_cache()
-        && object_property_iterator_cache_matches(object, &shape_cache)
-    {
+    if let Some(shape_cache) = cached_property_iterator_for_shape(object) {
         if let Some(cache) = cache {
             cache.data.set(Some(shape_cache));
         }
@@ -1311,9 +1315,7 @@ fn get_object_property_iterator_impl(
         object_to_check = current.internal_get_prototype_of(vm)?;
     }
 
-    // A slow-path snapshot has no fast path to revalidate; enumeration filters deleted keys with
-    // has_property() at each step. It is not cached on the site, because the key set depends on the
-    // receiver rather than only its shape.
+    // These keys belong to this receiver. Each step checks the first descriptor along its prototype chain.
     Ok(ObjectPropertyIteratorCacheData::create(vm, &properties))
 }
 
@@ -1325,8 +1327,7 @@ pub fn get_object_property_iterator(
 ) -> SlowPathControl {
     let executable = vm.current_executable();
     let cache = executable.object_property_iterator_cache(instruction.cache);
-    // ToObject the enumeration source once here. The boxed receiver, not the raw source value, is
-    // what ObjectPropertyIteratorNext revalidates against and calls has_property() on.
+    // Box the source once for the lifetime of this enumeration.
     let receiver = asm_try!(vm, pc, values.object.to_object(vm));
     let keys = asm_try!(vm, pc, get_object_property_iterator_impl(vm, receiver, Some(cache)));
     values.dst_keys = Value::with_cell_tag(nan_box::IS_CELL_BIT, keys);
@@ -1334,11 +1335,7 @@ pub fn get_object_property_iterator(
     SlowPathControl::continue_at(pc + op::GetObjectPropertyIterator::LENGTH)
 }
 
-// Advance a for-in enumeration by one step. The receiver, its flattened key snapshot, and the cursor
-// are all passed in explicitly; there is no iterator object. This is the slow companion to the flap
-// fast path, reached once the snapshot's shape guards no longer hold (or never held, for a snapshot
-// with no fast path), so it filters every remaining key with has_property() the way the spec's
-// deleted-property invariant requires.
+// The interpreter uses this path for generic snapshots and when the snapshot's shape guards stop holding.
 fn object_property_iterator_next_step(
     vm: &Vm,
     receiver: Gc<Object>,
@@ -1362,7 +1359,26 @@ fn object_property_iterator_next_step(
         };
 
         // Invariant 2: a property deleted before the iterator reaches it is skipped.
-        if !receiver.has_property(vm, &entry)? {
+        let mut object = Some(receiver);
+        let mut visited: Option<SeenObjects> = None;
+        let enumerable = loop {
+            let Some(current) = object else { break false };
+            // A prototype cycle passes through an object with its own [[GetPrototypeOf]].
+            if !current.has_ordinary_get_prototype_of() {
+                let visited = visited.get_or_insert_with(|| SeenObjects::new(vm));
+                if visited.contains(current) {
+                    break false;
+                }
+                visited.set(current);
+            }
+            if let Some(descriptor) =
+                current.internal_get_own_property_with_parts(vm, &entry, WantedAccessorParts::Neither)?
+            {
+                break descriptor.enumerable == Some(true);
+            }
+            object = current.internal_get_prototype_of(vm)?;
+        };
+        if !enumerable {
             continue;
         }
 
@@ -1411,6 +1427,29 @@ pub fn object_property_iterator_next(
     SlowPathControl::continue_at(pc + op::ObjectPropertyIteratorNext::LENGTH)
 }
 
+/// The value that reading the element at the index `property` of `base` gives, where the indexed storage of `base`
+/// alone decides it: an element that an ordinary object holds in packed or holey storage, or undefined for an element
+/// that an array lacks while nothing above it in its default prototype chain can hold one.
+fn try_get_indexed_element_without_lookup(base: Value, property: Value) -> Option<Value> {
+    if !base.is_object() || !is_non_negative_int32(property) {
+        return None;
+    }
+    let object = base.as_object();
+    if object.may_interfere_with_indexed_property_access()
+        || object.indexed_storage_kind() == IndexedStorageKind::Dictionary
+    {
+        return None;
+    }
+    if let Some(element) = object.indexed_get(property.as_i32() as u32) {
+        return Some(element.value);
+    }
+    let array = object.downcast::<Array>()?;
+    if array.is_proxy_target() || !array.default_prototype_chain_intact() {
+        return None;
+    }
+    Some(Value::UNDEFINED)
+}
+
 pub fn try_put_by_value_holey_array(values: &op::PutByValueValues) -> bool {
     let base = values.base;
     if !base.is_object() {
@@ -1456,7 +1495,10 @@ pub fn try_inline_get_by_id_accessor(vm: &Vm, pc: u32, instruction: &op::GetById
     let holder = entry.prototype.unwrap_or(object);
     let value = holder.get_direct(entry.property_offset);
     assert!(value.is_accessor());
-    let Some(getter) = value.as_accessor().getter() else {
+    if property_access::is_shared_accessor(value) {
+        return false;
+    }
+    let Some(getter) = value.as_accessor().getter(vm) else {
         return false;
     };
     if entry.prototype.is_none()

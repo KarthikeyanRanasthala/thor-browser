@@ -22,7 +22,6 @@ pub(crate) enum SerializableSteps {
     Rust,
     DOMException,
     QuotaExceededError,
-    RTCEncodedAudioFrame,
 }
 
 // The version after every serializable object's interface identifier in a storage record. Changing it requires
@@ -38,8 +37,9 @@ mod generated {
     use libjs_rust::api::{Gc, Object, Value};
 
     use super::{SerializableRegistryEntry, SerializableSteps};
+    use crate::bindings::WebIdlResult;
     use crate::bindings::structured_data::{SerializationReader, SerializationWriter};
-    use crate::bindings::{CallContext, WebIdlResult};
+    use crate::bindings::world::BrandedCallContext;
 
     pub(crate) const STORAGE_INTERFACES: &[SerializableRegistryEntry] = &[];
 
@@ -69,7 +69,7 @@ mod generated {
 
     pub(crate) fn serialization_steps(
         _: u16,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         _: Gc<Object>,
         _: &mut SerializationWriter,
         _: bool,
@@ -77,7 +77,11 @@ mod generated {
         unreachable!("serialization requires the generated bindings")
     }
 
-    pub(crate) fn deserialization_steps(_: u16, _: &CallContext, _: &mut SerializationReader) -> WebIdlResult<Value> {
+    pub(crate) fn deserialization_steps(
+        _: u16,
+        _: &BrandedCallContext<'_>,
+        _: &mut SerializationReader,
+    ) -> WebIdlResult<Value> {
         unreachable!("serialization requires the generated bindings")
     }
 }

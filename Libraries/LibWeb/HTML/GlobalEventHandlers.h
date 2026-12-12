@@ -111,22 +111,3 @@
     E(onwebkitanimationstart, HTML::EventNames::webkitAnimationStart)         \
     E(onwebkittransitionend, HTML::EventNames::webkitTransitionEnd)           \
     E(onwheel, UIEvents::EventNames::wheel)
-
-namespace Web::HTML {
-
-class WEB_API GlobalEventHandlers {
-public:
-    virtual ~GlobalEventHandlers();
-
-#undef __ENUMERATE
-#define __ENUMERATE(attribute_name, event_name)       \
-    void set_##attribute_name(WebIDL::CallbackType*); \
-    WebIDL::CallbackType* attribute_name();
-    ENUMERATE_GLOBAL_EVENT_HANDLERS(__ENUMERATE)
-#undef __ENUMERATE
-
-protected:
-    virtual GC::Ptr<DOM::EventTarget> global_event_handlers_to_event_target(Utf16FlyString const& event_name) = 0;
-};
-
-}

@@ -8,111 +8,26 @@
 //! DataTransfer, https://html.spec.whatwg.org/multipage/dnd.html#the-datatransfer-interface
 
 use core::cell::{self, Cell, RefCell};
-use core::ffi::c_void;
-use core::ptr::NonNull;
+use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
-use libjs_rust::api::{Gc, GcRefCell, Must, Object, Realm, Trace, Utf16View, Value, Vm};
+use libgfx_rust::IntPoint;
+use libjs_rust::api::{GcRefCell, Must, Object, Trace, Utf16View, Value, Vm};
 
 use super::data_transfer_item::DataTransferItem;
 use super::data_transfer_item_list::DataTransferItemList;
+use super::drag_data_store::{DragDataStore, DragImage, Mode};
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::{CppInterface, ToJs, frozen_array_to_js, sequence_to_js};
-use crate::bindings::interface::{Ref, Wrappable, allocate, cell_from_abi, cell_into_abi};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::setlike::WorldEntries;
-use crate::bindings::{CallContext, WebIdlResult};
-use crate::file_api::file::File;
+use crate::bindings::world::BrandedCallContext;
 use crate::file_api::file_list::FileList;
 
-unsafe extern "C" {
-    fn web_data_transfer_create_writable_store() -> *mut c_void;
-    fn web_data_transfer_store_unref(store: *mut c_void);
-    fn web_data_transfer_store_mode(store: *mut c_void) -> u8;
-    fn web_data_transfer_store_size(store: *mut c_void) -> usize;
-    fn web_data_transfer_store_item(store: *mut c_void, index: usize) -> DragDataStoreItemView;
-    fn web_data_transfer_store_add_text(store: *mut c_void, type_: usize, data: usize);
-    fn web_data_transfer_store_remove_item(store: *mut c_void, index: usize);
-    fn web_data_transfer_store_add_file(store: *mut c_void, file: *mut c_void);
-    fn web_data_transfer_create_file(store: *mut c_void, index: usize) -> *mut c_void;
-    fn web_data_transfer_create_file_entry(store: *mut c_void, index: usize, realm: *mut c_void) -> *mut c_void;
-}
-
-pub(super) const READ_WRITE: u8 = 0;
-pub(super) const PROTECTED: u8 = 2;
-
-// The store is shared with the native drag, drop and clipboard handlers. This holds one reference to it.
-pub(super) struct DragDataStore(NonNull<c_void>);
-
-impl Drop for DragDataStore {
-    fn drop(&mut self) {
-        // SAFETY: This owns a reference to the store.
-        unsafe { web_data_transfer_store_unref(self.0.as_ptr()) };
-    }
-}
-
-#[repr(C)]
-struct DragDataStoreItemView {
-    type_string: usize,
-    data: usize,
-    is_file: bool,
-}
-
-impl DragDataStore {
-    pub(super) fn mode(&self) -> u8 {
-        // SAFETY: This holds the store alive.
-        unsafe { web_data_transfer_store_mode(self.0.as_ptr()) }
-    }
-
-    pub(super) fn len(&self) -> usize {
-        // SAFETY: This holds the store alive.
-        unsafe { web_data_transfer_store_size(self.0.as_ptr()) }
-    }
-
-    pub(super) fn item(&self, index: usize) -> (bool, Utf16FlyString, Utf16String) {
-        // SAFETY: All callers pass an index within the live store. The strings are lent by that item.
-        unsafe {
-            let item = web_data_transfer_store_item(self.0.as_ptr(), index);
-            (
-                item.is_file,
-                Utf16FlyString::from_raw_borrowed(item.type_string),
-                Utf16String::from_raw_borrowed(item.data),
-            )
-        }
-    }
-
-    pub(super) fn add_text(&self, type_string: &Utf16FlyString, data: &Utf16String) {
-        // SAFETY: This holds the store alive and the strings are lent for the call.
-        unsafe { web_data_transfer_store_add_text(self.0.as_ptr(), type_string.raw_identity(), data.raw_identity()) };
-    }
-
-    pub(super) fn add_file(&self, file: Ref<File>) {
-        // SAFETY: This holds the store alive and the file is live.
-        unsafe { web_data_transfer_store_add_file(self.0.as_ptr(), cell_into_abi(file)) };
-    }
-
-    pub(super) fn create_file(&self, index: usize) -> Ref<File> {
-        // SAFETY: This holds the store alive, and the index refers to a file item. LibWeb returns the new File cell.
-        unsafe { cell_from_abi(web_data_transfer_create_file(self.0.as_ptr(), index)) }
-    }
-
-    pub(super) fn create_file_entry(&self, index: usize, realm: Gc<Realm>) -> CppInterface {
-        // SAFETY: The store and realm are live, and the index refers to a file item.
-        let wrapper = unsafe { web_data_transfer_create_file_entry(self.0.as_ptr(), index, realm.as_ptr().cast()) };
-        let wrapper = NonNull::new(wrapper.cast()).expect("LibWeb wraps the file entry");
-        // SAFETY: LibWeb returns a live FileSystemEntry wrapper.
-        unsafe { CppInterface::from_wrapper(Gc::from_non_null(wrapper)) }
-    }
-
-    fn remove_item(&self, index: usize) {
-        // SAFETY: The transfer's item list and the store have matching indices.
-        unsafe { web_data_transfer_store_remove_item(self.0.as_ptr(), index) };
-    }
-}
-
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct DataTransfer {
     #[gc(untraced)]
-    store: RefCell<Option<DragDataStore>>,
+    store: RefCell<Option<Rc<DragDataStore>>>,
     #[gc(untraced)]
     drop_effect: RefCell<Utf16FlyString>,
     #[gc(untraced)]
@@ -122,12 +37,14 @@ pub(crate) struct DataTransfer {
     #[gc(untraced)]
     types: RefCell<Vec<Utf16String>>,
     types_arrays: WorldEntries<Object>,
+    #[gc(untraced)]
+    was_constructed: Cell<bool>,
 }
 
 impl Wrappable for DataTransfer {}
 
 impl DataTransfer {
-    fn create(vm: &Vm, store: DragDataStore) -> Ref<Self> {
+    pub(crate) fn create(vm: &Vm, store: Rc<DragDataStore>) -> Ref<Self> {
         let count = store.len();
         let transfer = allocate(vm, |_| Self {
             store: RefCell::new(Some(store)),
@@ -137,6 +54,7 @@ impl DataTransfer {
             item_list: GcRefCell::new(Vec::with_capacity(count)),
             types: RefCell::default(),
             types_arrays: WorldEntries::default(),
+            was_constructed: Cell::new(false),
         });
 
         for index in 0..count {
@@ -147,29 +65,30 @@ impl DataTransfer {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer
-    pub(crate) fn construct(cx: &mut CallContext) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<Self>> {
         // 1. Set the drag data store's item list to be an empty list.
         // 2. Set the drag data store's mode to read/write mode.
-        // SAFETY: LibWeb transfers one reference to a new, empty read/write store.
-        let store = unsafe { web_data_transfer_create_writable_store() };
-        let store = DragDataStore(NonNull::new(store).expect("LibWeb creates a drag data store"));
+        let store = DragDataStore::create();
+        store.set_mode(Mode::ReadWrite);
 
         // 3. Set the dropEffect and effectAllowed to "none".
         // NB: create() sets both to "none".
-        Ok(Self::create(cx.vm(), store))
+        let transfer = Self::create(cx.vm(), store);
+        transfer.was_constructed.set(true);
+        Ok(transfer)
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-dropeffect
-    pub(crate) fn drop_effect(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn drop_effect(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(Utf16String::from(&*self.drop_effect.borrow()))
     }
 
-    pub(crate) fn set_drop_effect(&self, _: &mut CallContext, effect: Utf16String) -> WebIdlResult<()> {
+    pub(crate) fn set_drop_effect(&self, _: &BrandedCallContext<'_>, effect: Utf16String) -> WebIdlResult<()> {
         self.set_drop_effect_value(Utf16FlyString::from_utf16_string(&effect));
         Ok(())
     }
 
-    fn set_drop_effect_value(&self, effect: Utf16FlyString) {
+    pub(super) fn set_drop_effect_value(&self, effect: Utf16FlyString) {
         // On setting, if the new value is one of "none", "copy", "link", or "move", then the attribute's current value
         // must be set to the new value. Other values must be ignored.
         let value = Utf16String::from(&effect);
@@ -179,11 +98,11 @@ impl DataTransfer {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-effectallowed
-    pub(crate) fn effect_allowed(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn effect_allowed(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(Utf16String::from(&*self.effect_allowed.borrow()))
     }
 
-    pub(crate) fn set_effect_allowed(&self, _: &mut CallContext, effect: Utf16String) -> WebIdlResult<()> {
+    pub(crate) fn set_effect_allowed(&self, _: &BrandedCallContext<'_>, effect: Utf16String) -> WebIdlResult<()> {
         // On setting, if the drag data store's mode is the read/write mode and the new value is one of "none", "copy",
         // "copyLink", "copyMove", "link", "linkMove", "move", "all", or "uninitialized", then the attribute's current
         // value must be set to the new value. Otherwise, it must be left unchanged.
@@ -191,14 +110,14 @@ impl DataTransfer {
             .store
             .borrow()
             .as_ref()
-            .is_some_and(|store| store.mode() == READ_WRITE)
+            .is_some_and(|store| store.mode() == Mode::ReadWrite)
         {
             self.set_effect_allowed_internal(Utf16FlyString::from_utf16_string(&effect));
         }
         Ok(())
     }
 
-    fn set_effect_allowed_internal(&self, effect: Utf16FlyString) {
+    pub(super) fn set_effect_allowed_internal(&self, effect: Utf16FlyString) {
         // AD-HOC: We need to be able to set the effectAllowed attribute internally regardless of the state of the drag
         //         data store.
         let value = Utf16String::from(&effect);
@@ -221,7 +140,7 @@ impl DataTransfer {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-items
-    pub(crate) fn items(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<Ref<DataTransferItemList>> {
+    pub(crate) fn items(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DataTransferItemList>> {
         // The items attribute must return a DataTransferItemList object associated with the DataTransfer object.
         Ok(this.items.get().unwrap_or_else(|| {
             let items = DataTransferItemList::create(cx.vm(), *this);
@@ -230,8 +149,55 @@ impl DataTransfer {
         }))
     }
 
+    // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-setdragimage
+    pub(crate) fn set_drag_image(
+        &self,
+        _: &BrandedCallContext<'_>,
+        image: CppInterface,
+        x: i32,
+        y: i32,
+    ) -> WebIdlResult<()> {
+        // 1. If the DataTransfer object is no longer associated with a drag data store, return. Nothing happens.
+        let store = self.store.borrow();
+        let Some(store) = store.as_ref() else {
+            return Ok(());
+        };
+
+        // 2. If the drag data store's mode is not the read/write mode, return. Nothing happens.
+        if store.mode() != Mode::ReadWrite {
+            return Ok(());
+        }
+
+        // OPTIMIZATION: Nothing reads the bitmap of a DataTransfer that a script constructed, which starts no drag.
+        if self.was_constructed.get() {
+            return Ok(());
+        }
+
+        // 3. If image is an img element, then set the drag data store bitmap to the element's image (at its natural
+        //    size); otherwise, set the drag data store bitmap to an image generated from the given element (the exact
+        //    mechanism for doing so is not currently specified).
+        store.set_bitmap(DragImage::generate_from(image));
+
+        // 4. Set the drag data store hot spot coordinate to the given x, y coordinate.
+        store.set_hot_spot_coordinate(IntPoint { x, y });
+        Ok(())
+    }
+
+    pub(super) fn drop_effect_value(&self) -> Utf16FlyString {
+        self.drop_effect.borrow().clone()
+    }
+
+    pub(super) fn effect_allowed_value(&self) -> Utf16FlyString {
+        self.effect_allowed.borrow().clone()
+    }
+
+    pub(super) fn disassociate_from_store(&self) {
+        self.store.borrow_mut().take();
+        self.update_types();
+    }
+
     pub(super) fn store(&self) -> Option<cell::Ref<'_, DragDataStore>> {
-        cell::Ref::filter_map(self.store.borrow(), Option::as_ref).ok()
+        cell::Ref::filter_map(self.store.borrow(), Option::as_deref).ok()
     }
 
     pub(super) fn item(&self, index: usize) -> Ref<DataTransferItem> {
@@ -239,7 +205,7 @@ impl DataTransfer {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-types
-    pub(crate) fn types(&self, cx: &mut CallContext) -> WebIdlResult<Value> {
+    pub(crate) fn types(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
         // The types attribute must return this DataTransfer object's types array.
         let array = self.types_arrays.get_or_create(cx, || {
             let types = self.types.borrow().clone();
@@ -250,7 +216,7 @@ impl DataTransfer {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-getdata
-    pub(crate) fn get_data(&self, _: &mut CallContext, format: Utf16String) -> WebIdlResult<Utf16String> {
+    pub(crate) fn get_data(&self, _: &BrandedCallContext<'_>, format: Utf16String) -> WebIdlResult<Utf16String> {
         // 1. If the DataTransfer object is no longer associated with a drag data store, then return the empty string.
         let store = self.store.borrow();
         let Some(store) = store.as_ref() else {
@@ -258,7 +224,7 @@ impl DataTransfer {
         };
 
         // 2. If the drag data store's mode is the protected mode, then return the empty string.
-        if store.mode() == PROTECTED {
+        if store.mode() == Mode::Protected {
             return Ok(Utf16String::default());
         }
 
@@ -292,7 +258,7 @@ impl DataTransfer {
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-setdata
     pub(crate) fn set_data(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         format: Utf16String,
         data: Utf16String,
     ) -> WebIdlResult<()> {
@@ -303,7 +269,7 @@ impl DataTransfer {
         };
 
         // 2. If the drag data store's mode is not the read/write mode, return. Nothing happens.
-        if store.mode() != READ_WRITE {
+        if store.mode() != Mode::ReadWrite {
             return Ok(());
         }
 
@@ -325,13 +291,13 @@ impl DataTransfer {
 
         // 6. Add an item to the drag data store item list whose kind is text, whose type string is equal to format, and
         //    whose data is the string given by the method's second argument.
-        store.add_text(&format, &data);
+        store.add_text(format, data);
         Self::did_add_item(this, cx.vm());
         Ok(())
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-cleardata
-    pub(crate) fn clear_data(&self, cx: &mut CallContext, format: Option<Utf16String>) -> WebIdlResult<()> {
+    pub(crate) fn clear_data(&self, cx: &BrandedCallContext<'_>, format: Option<Utf16String>) -> WebIdlResult<()> {
         // 1. If the DataTransfer object is no longer associated with a drag data store, return. Nothing happens.
         let store = self.store.borrow();
         let Some(store) = store.as_ref() else {
@@ -339,7 +305,7 @@ impl DataTransfer {
         };
 
         // 2. If the drag data store's mode is not the read/write mode, return. Nothing happens.
-        if store.mode() != READ_WRITE {
+        if store.mode() != Mode::ReadWrite {
             return Ok(());
         }
 
@@ -363,7 +329,7 @@ impl DataTransfer {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-files
-    pub(crate) fn files(&self, cx: &mut CallContext) -> WebIdlResult<Ref<FileList>> {
+    pub(crate) fn files(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<FileList>> {
         let vm = cx.vm();
 
         // 1. Start with an empty list L.
@@ -377,7 +343,7 @@ impl DataTransfer {
         };
 
         // 3. If the drag data store's mode is the protected mode, return the empty list L.
-        if store.mode() == PROTECTED {
+        if store.mode() == Mode::Protected {
             return Ok(files);
         }
 
@@ -386,7 +352,7 @@ impl DataTransfer {
         for index in 0..store.len() {
             let (is_file, _, _) = store.item(index);
             if is_file {
-                files.add_file(vm, store.create_file(index));
+                files.add_file(vm, store.create_file(vm, index));
             }
         }
 
@@ -470,57 +436,5 @@ fn normalize_format(format: &Utf16String) -> Utf16View<'_> {
         Utf16View::Ascii(b"text/uri-list")
     } else {
         format
-    }
-}
-
-/// # Safety
-///
-/// The caller transfers one ownership reference to a live drag data store.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_data_transfer_create(vm: &Vm, store: NonNull<c_void>) -> *mut c_void {
-    cell_into_abi(DataTransfer::create(vm, DragDataStore(store)))
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_data_transfer_disassociate(transfer: *mut c_void) {
-    // SAFETY: LibWeb passes a live DataTransfer.
-    let transfer = unsafe { cell_from_abi::<DataTransfer>(transfer) };
-    transfer.store.borrow_mut().take();
-    transfer.update_types();
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_data_transfer_drop_effect(transfer: *mut c_void) -> usize {
-    // SAFETY: LibWeb passes a live DataTransfer.
-    unsafe { cell_from_abi::<DataTransfer>(transfer) }
-        .drop_effect
-        .borrow()
-        .clone()
-        .into_raw()
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_data_transfer_effect_allowed(transfer: *mut c_void) -> usize {
-    // SAFETY: LibWeb passes a live DataTransfer.
-    unsafe { cell_from_abi::<DataTransfer>(transfer) }
-        .effect_allowed
-        .borrow()
-        .clone()
-        .into_raw()
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_data_transfer_set_drop_effect(transfer: *mut c_void, effect: usize) {
-    // SAFETY: LibWeb passes a live DataTransfer and lends a fly string.
-    unsafe {
-        cell_from_abi::<DataTransfer>(transfer).set_drop_effect_value(Utf16FlyString::from_raw_borrowed(effect));
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_data_transfer_set_effect_allowed_internal(transfer: *mut c_void, effect: usize) {
-    // SAFETY: LibWeb passes a live DataTransfer and lends a fly string.
-    unsafe {
-        cell_from_abi::<DataTransfer>(transfer).set_effect_allowed_internal(Utf16FlyString::from_raw_borrowed(effect));
     }
 }

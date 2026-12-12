@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
 #include <AK/Badge.h>
 #include <AK/BinarySearch.h>
 #include <AK/Checked.h>
@@ -37,6 +38,7 @@
 #include <LibGC/Heap.h>
 #include <LibGC/HeapAccess.h>
 #include <LibGC/HeapBlock.h>
+#include <LibGC/HeapGroup.h>
 #include <LibGC/NanBoxedValue.h>
 #include <LibGC/Root.h>
 #include <LibGC/Weak.h>
@@ -328,7 +330,7 @@ void print_compaction_summary(CompactionStats const& stats)
         stats.select_us + stats.copy_us + stats.fix_up_us + stats.release_us, stats.copy_us, stats.fix_up_us, stats.release_us);
 }
 
-void print_gc_report(i64 total_us, size_t live_block_count, bool scan_stack, size_t marked_cell_bytes, u64 allocated_bytes, CompactionStats const& stats)
+void print_gc_report(i64 total_us, size_t live_block_bytes, bool scan_stack, size_t marked_cell_bytes, u64 allocated_bytes, CompactionStats const& stats)
 {
     auto const& t = g_phase_timings;
     auto const& s = g_sweep_stats;
@@ -350,7 +352,7 @@ void print_gc_report(i64 total_us, size_t live_block_count, bool scan_stack, siz
     dbgln("       Live cells: {} ({})", s.live_cells, human_readable_size(s.live_cell_bytes));
     dbgln("    Live external: {}", human_readable_size(s.live_external_bytes));
     dbgln("  Collected cells: {} ({})", s.collected_cells, human_readable_size(s.collected_cell_bytes));
-    dbgln("      Live blocks: {} ({})", live_block_count, human_readable_size(live_block_count * HeapBlock::BLOCK_SIZE));
+    dbgln("      Live blocks: {} ({})", live_block_bytes / HeapBlock::BLOCK_SIZE, human_readable_size(live_block_bytes));
     dbgln("     Freed blocks: {} ({})", s.freed_block_count, human_readable_size(s.freed_block_count * HeapBlock::BLOCK_SIZE));
     dbgln("");
     dbgln("Phase breakdown (us, % of total):");
@@ -578,7 +580,7 @@ void Heap::add_stats(AK::JsonObject& values) const
     values.set("gc.allocated_bytes_total"sv, m_total_allocated_bytes);
     values.set("gc.allocated_bytes_since_gc"sv, m_allocated_bytes_since_last_gc);
     values.set("gc.heap_blocks"sv, block_count());
-    values.set("gc.heap_block_bytes"sv, block_count() * HeapBlock::BLOCK_SIZE);
+    values.set("gc.heap_block_bytes"sv, block_bytes());
     values.set("gc.cell_allocators"sv, m_all_cell_allocators.size_slow());
     values.set("gc.threshold_bytes"sv, m_gc_bytes_threshold);
     values.set("gc.live_cell_bytes"sv, m_stats->live_cell_bytes);
@@ -603,7 +605,7 @@ void Heap::finish_stats_collection()
         data.set("pause_duration_ns"sv, stats.pause_duration_ns);
         data.set("sweep_duration_ns"sv, stats.sweep_duration_ns);
         data.set("bytes_before"sv, stats.bytes_before);
-        data.set("bytes_after"sv, block_count() * HeapBlock::BLOCK_SIZE);
+        data.set("bytes_after"sv, block_bytes());
         data.set("live_cell_bytes"sv, stats.live_cell_bytes);
         data.set("live_external_bytes"sv, stats.live_external_bytes);
         log->event("gc"sv, move(data));
@@ -793,6 +795,25 @@ static void for_each_cell_among_possible_pointers(Heap const& heap, PossiblePoin
     visit(possible_pointers.pointers, false);
 }
 
+NO_SANITIZE_ADDRESS void Cell::Visitor::visit_conservatively(Heap const& heap, ReadonlySpan<FlatPtr> words)
+{
+    // Telling whether a word refers to a cell reads which cells of a block are allocated, see is_allocated().
+    VERIFY(heap.is_on_owner_thread());
+    ASSERT(heap.has_given_back_local_free_lists());
+
+    PossiblePointers possible_pointers;
+    auto bounds = PossiblePointerBounds::current();
+
+    // A visit reports no roots, so the origin goes unread.
+    for (auto word : words)
+        add_possible_value(possible_pointers, word, HeapRoot { .type = HeapRoot::Type::StackPointer }, bounds);
+
+    for_each_cell_among_possible_pointers(heap, possible_pointers, [&](Cell* cell, HashMap<FlatPtr, HeapRoot>&, FlatPtr) {
+        if (cell->state() == Cell::State::Live)
+            visit_cell(*cell);
+    });
+}
+
 class GraphConstructorVisitor final : public Cell::Visitor {
 public:
     explicit GraphConstructorVisitor(HashMap<Cell*, HeapRoot> const& roots)
@@ -887,16 +908,7 @@ AK::JsonObject Heap::build_graph(ReadonlySpan<FlatPtr> callee_saved_registers)
         .callee_saved_registers = callee_saved_registers,
     };
 
-    // An in-progress incremental sweep would leave parts of the heap as freelist
-    // entries while the conservative scan in gather_roots() can still pick up
-    // not-yet-swept (but unreachable) cells whose internal pointers lead to
-    // those freelist entries. Drain the sweep so we operate on a stable heap.
-    finish_pending_incremental_sweep();
-
-    // NB: While an allocator has a block's never-allocated cells out, the block counts them as cells, and the
-    //     conservative scan in gather_roots() would take a possible pointer into one for a live cell. Give them back,
-    //     as a collection does, so that they are the block's lazy region again.
-    give_back_local_free_lists();
+    stabilize_for_walk();
 
     HashMap<Cell*, HeapRoot> roots;
     Vector<StackFrameInfo> stack_frames;
@@ -1007,9 +1019,7 @@ Vector<Heap::RetainingPath> Heap::build_retaining_paths(ReadonlySpan<FlatPtr> ca
         .callee_saved_registers = callee_saved_registers,
     };
 
-    // NB: See build_graph(), which needs a stable heap for the same reasons.
-    finish_pending_incremental_sweep();
-    give_back_local_free_lists();
+    stabilize_for_walk();
 
     HashMap<Cell*, HeapRoot> roots;
     gather_roots(origin, roots);
@@ -1146,7 +1156,7 @@ void Heap::run_collection(ReadonlySpan<FlatPtr> callee_saved_registers, Collecti
         }
         if (m_stats) {
             ++m_stats->collections;
-            m_stats->bytes_before = block_count() * HeapBlock::BLOCK_SIZE;
+            m_stats->bytes_before = block_bytes();
             m_stats->sweep_duration_ns = 0;
         }
         m_compaction_stats->active = false;
@@ -1198,12 +1208,7 @@ void Heap::run_collection(ReadonlySpan<FlatPtr> callee_saved_registers, Collecti
         }
 
         if (report) {
-            size_t live_block_count = 0;
-            for_each_block([&](auto&) {
-                ++live_block_count;
-                return IterationDecision::Continue;
-            });
-            print_gc_report(collection_measurement_timer.elapsed_time().to_microseconds(), live_block_count, scan_stack, m_marked_cell_bytes, m_total_allocated_bytes - m_total_allocated_bytes_at_last_collection, *m_compaction_stats);
+            print_gc_report(collection_measurement_timer.elapsed_time().to_microseconds(), block_bytes(), scan_stack, m_marked_cell_bytes, m_total_allocated_bytes - m_total_allocated_bytes_at_last_collection, *m_compaction_stats);
             if (dump_allocators_too)
                 dump_allocators();
         }
@@ -1261,6 +1266,14 @@ bool Heap::should_move_cells(CollectionType collection_type, bool scan_stack) co
     if (collection_type != CollectionType::CollectGarbage || scan_stack)
         return false;
     return m_moves_everything || m_should_compact;
+}
+
+size_t Heap::block_bytes() const
+{
+    size_t bytes = 0;
+    for (auto& allocator : m_all_cell_allocators)
+        bytes += allocator.block_bytes();
+    return bytes;
 }
 
 size_t Heap::block_count() const
@@ -1323,7 +1336,7 @@ void Heap::schedule_compaction_if_worthwhile()
     }
     m_should_compact = true;
     if (libgc_log_level() >= 1)
-        dbgln("Scheduling a collection that compacts: {} of {} recoverable", human_readable_size(recoverable_blocks * HeapBlock::BLOCK_SIZE), human_readable_size(block_count() * HeapBlock::BLOCK_SIZE));
+        dbgln("Scheduling a collection that compacts: {} of {} recoverable", human_readable_size(recoverable_blocks * HeapBlock::BLOCK_SIZE), human_readable_size(block_bytes()));
     schedule_collection_that_moves_cells();
 }
 
@@ -1346,8 +1359,9 @@ void Heap::begin_evacuation()
     if (m_moves_everything) {
         for (auto& allocator : m_all_cell_allocators) {
             // NB: Cells defined in C++ never move. Blocks of cells defined elsewhere are evacuated whether or not
-            //     their allocator is movable, which tells what keeps cells from moving.
-            if (!allocator.foreign_type())
+            //     their allocator is movable, which tells what keeps cells from moving, but for large cells, which
+            //     have blocks of their own and nowhere to move to.
+            if (!allocator.foreign_type() || allocator.is_large())
                 continue;
             allocator.for_each_block([&](HeapBlock& block) {
                 blocks.append(&block);
@@ -1597,8 +1611,50 @@ void Heap::give_back_local_free_lists()
         allocator.give_back_local_free_list({});
 }
 
+void Heap::stabilize_for_walk()
+{
+    // A walk follows CrossHeapMembers into the other heaps of the group, and visits the cells it finds there.
+    auto* self = this;
+    auto heaps = m_group ? m_group->heaps({}) : ReadonlySpan<Heap*> { &self, 1 };
+
+    // finish_pending_incremental_sweep() leaves the sweep of a heap under a deferral pending, so waiting for it would
+    // never end.
+    auto has_sweep_to_finish = [](Heap const* heap) {
+        return heap->is_incremental_sweep_active() && !heap->is_gc_deferred();
+    };
+
+    // An in-progress incremental sweep would leave parts of the heap as freelist
+    // entries while the conservative scan in gather_roots() can still pick up
+    // not-yet-swept (but unreachable) cells whose internal pointers lead to
+    // those freelist entries. Drain the sweep so we operate on a stable heap.
+    while (any_of(heaps, has_sweep_to_finish)) {
+        // Finishing a sweep destroys cells, and a destructor that allocates in another heap of the group can start a
+        // collection there, which leaves that heap with a sweep to finish.
+        for (auto* heap : heaps)
+            heap->finish_pending_incremental_sweep();
+    }
+
+    // NB: While an allocator has a block's never-allocated cells out, the block counts them as cells, and the
+    //     conservative scan in gather_roots() would take a possible pointer into one for a live cell. Give them back,
+    //     as a collection does, so that they are the block's lazy region again.
+    for (auto* heap : heaps)
+        heap->give_back_local_free_lists();
+}
+
+bool Heap::has_given_back_local_free_lists() const
+{
+    for (auto const& allocator : m_all_cell_allocators) {
+        if (allocator.has_local_block())
+            return false;
+    }
+    return true;
+}
+
 void Heap::run_post_gc_tasks()
 {
+    auto post_move_tasks = move(m_post_move_tasks);
+    for (auto& task : post_move_tasks)
+        task();
     auto tasks = move(m_post_gc_tasks);
     for (auto& task : tasks)
         task();
@@ -1623,7 +1679,6 @@ void Heap::dump_allocators()
 
         size_t total_live_cells = 0;
         size_t total_dead_cells = 0;
-        size_t cell_count = (HeapBlock::BLOCK_SIZE - sizeof(HeapBlock)) / allocator.cell_size();
 
         allocator.for_each_block([&](HeapBlock& heap_block) {
             BlockStats block { heap_block };
@@ -1643,7 +1698,9 @@ void Heap::dump_allocators()
         if (blocks.is_empty())
             continue;
 
-        total_in_committed_blocks += blocks.size() * HeapBlock::BLOCK_SIZE;
+        // NB: A large cell takes a run of blocks, which only its first block stands for.
+        size_t block_bytes = allocator.block_bytes();
+        total_in_committed_blocks += block_bytes;
 
         StringBuilder builder;
         if (allocator.class_name().has_value())
@@ -1653,11 +1710,11 @@ void Heap::dump_allocators()
 
         builder.appendff(" x {}", total_live_cells);
 
-        size_t cost = blocks.size() * HeapBlock::BLOCK_SIZE / KiB;
+        size_t cost = block_bytes / KiB;
         size_t reserved = allocator.block_allocator().block_count() * HeapBlock::BLOCK_SIZE / KiB;
         builder.appendff(", cost: {} KiB, reserved: {} KiB", cost, reserved);
 
-        size_t total_dead_bytes = ((blocks.size() * cell_count) - total_live_cells) * allocator.cell_size();
+        size_t total_dead_bytes = total_dead_cells * allocator.cell_size();
         if (total_dead_bytes) {
             builder.appendff(", waste: {} KiB", total_dead_bytes / KiB);
             total_waste += total_dead_bytes;
@@ -1707,6 +1764,7 @@ AK::JsonObject Heap::census()
         size_t blocks = 0;
         size_t cell_slots = 0;
         size_t live_cells = 0;
+        size_t live_bytes = 0;
         size_t external_bytes = 0;
         CensusVisitor visitor;
         struct ClassCounts {
@@ -1719,6 +1777,9 @@ AK::JsonObject Heap::census()
             cell_slots += block.cell_count();
             for_each_allocated_cell(block, [&](Cell* cell) {
                 ++live_cells;
+                // NB: The cell size of an allocator of large cells is the smallest size of its cells, and each one
+                //     knows its own.
+                live_bytes += allocator.is_large() ? block_descriptor_for(cell).cell_size : allocator.cell_size();
                 auto edges_before = visitor.cell_edges;
                 type_info.visit_edges(cell, &visitor);
                 if (type_info.external_memory_size)
@@ -1738,8 +1799,8 @@ AK::JsonObject Heap::census()
         if (blocks == 0)
             continue;
 
-        auto block_bytes = blocks * HeapBlock::BLOCK_SIZE;
-        auto live_bytes = live_cells * allocator.cell_size();
+        // NB: A large cell takes a run of blocks, which only its first block stands for.
+        auto block_bytes = allocator.block_bytes();
         total_block_bytes += block_bytes;
         total_live_bytes += live_bytes;
 
@@ -1780,6 +1841,11 @@ void Heap::enqueue_post_gc_task(AK::Function<void()> task)
     m_post_gc_tasks.append(move(task));
 }
 
+void Heap::enqueue_post_move_task(AK::Function<void()> task)
+{
+    m_post_move_tasks.append(move(task));
+}
+
 void Heap::register_sweep_callback(AK::Function<void()> callback)
 {
     m_sweep_callbacks.append(move(callback));
@@ -1787,8 +1853,7 @@ void Heap::register_sweep_callback(AK::Function<void()> callback)
 
 void Heap::gather_roots(ConservativeScanOrigin const& origin, HashMap<Cell*, HeapRoot>& roots, Vector<StackFrameInfo>* out_stack_frames, IncludeIncomingCrossHeapMembers include_incoming_cross_heap_members)
 {
-    for (auto& allocator : m_all_cell_allocators)
-        VERIFY(!FFI::rust_gc_allocator_local_block(allocator.rust_allocator({})));
+    VERIFY(has_given_back_local_free_lists());
 
     // Cross-heap members targeting this heap act as roots for local collections (as the foreign holder is invisible to a local mark).
     if (include_incoming_cross_heap_members == IncludeIncomingCrossHeapMembers::Yes) {
@@ -1910,23 +1975,34 @@ NO_SANITIZE_ADDRESS void Heap::gather_conservative_roots(ConservativeScanOrigin 
         Vector<FlatPtr> frame_starts;
         std::vector<cpptrace::frame_ptr> return_addresses;
 
-        FlatPtr current_fp = bit_cast<FlatPtr>(__builtin_frame_address(0));
-        AK::unwind_stack_from_frame_pointer(
-            current_fp,
-            [&](FlatPtr address) -> Optional<FlatPtr> {
-                if (address < stack_reference || address >= stack_top)
-                    return {};
-                return *reinterpret_cast<FlatPtr*>(address);
-            },
-            [&](AK::StackFrame frame) -> IterationDecision {
-                // Ensure the previous FP is above the current one (stack grows downward).
-                if (frame.previous_frame_pointer != 0 && frame.previous_frame_pointer <= current_fp)
-                    return IterationDecision::Break;
-                frame_starts.append(current_fp);
-                return_addresses.push_back(static_cast<cpptrace::frame_ptr>(frame.return_address) - 1);
-                current_fp = frame.previous_frame_pointer;
-                return IterationDecision::Continue;
-            });
+        struct ScannedStack {
+            FlatPtr start;
+            FlatPtr end;
+        };
+        ScannedStack scanned_stack { stack_reference, stack_top };
+        auto read_words = [](void* context, FlatPtr address, FlatPtr* words) {
+            auto const& stack = *static_cast<ScannedStack const*>(context);
+            if (address < stack.start || address > stack.end || stack.end - address < 2 * sizeof(FlatPtr))
+                return false;
+            auto const* words_on_stack = reinterpret_cast<FlatPtr const*>(address);
+            words[0] = words_on_stack[0];
+            words[1] = words_on_stack[1];
+            return true;
+        };
+
+        // The walk starts at the entry point's frame, which is the lowest one that the scan below covers. Its code is
+        // the collector's, which needs no program counter to find its caller.
+        AK::StackFrameWalk walk { 0, stack_reference, read_words, &scanned_stack };
+        // A walk follows the frame record of a call to another stack wherever it leads, so overwritten records can take
+        // it round in circles. Without them, it takes no more steps than the scanned stack has words.
+        auto maximum_steps = (stack_top - stack_reference) / sizeof(FlatPtr);
+        for (size_t step = 0; step < maximum_steps; ++step) {
+            auto frame_start = walk.frame_pointer();
+            if (!walk.move_to_caller())
+                break;
+            frame_starts.append(frame_start);
+            return_addresses.push_back(static_cast<cpptrace::frame_ptr>(walk.program_counter()));
+        }
 
         if (!frame_starts.is_empty()) {
             auto resolved = cpptrace::raw_trace { move(return_addresses) }.resolve();
@@ -2076,7 +2152,7 @@ void Heap::mark_live_cells_across(ReadonlySpan<Heap* const> heaps, HashMap<Cell*
         for (auto* root : roots.keys())
             root_cells.unchecked_append(root);
         for (auto* heap : heaps)
-            heap_bytes += heap->block_count() * HeapBlock::BLOCK_SIZE;
+            heap_bytes += heap->block_bytes();
     }
 
     Vector<size_t, 1> marked_cell_bytes;
@@ -2093,6 +2169,7 @@ void Heap::mark_live_cells_across(ReadonlySpan<Heap* const> heaps, HashMap<Cell*
             .cell_state_live = to_underlying(Cell::State::Live),
             .type_info_visit_edges_offset = static_cast<u32>(offsetof(CellTypeInfo, visit_edges)),
             .type_info_external_memory_size_offset = static_cast<u32>(offsetof(CellTypeInfo, external_memory_size)),
+            .type_info_traced_on_owner_thread_offset = static_cast<u32>(offsetof(CellTypeInfo, traced_on_owner_thread)),
             .value_is_cell_pattern = SHIFTED_IS_CELL_PATTERN,
             .value_offset_mask = HEAP_REGION_OFFSET_MASK,
         },
@@ -2135,17 +2212,27 @@ void Heap::mark_cell_allocated_during_incremental_sweep(Cell& cell)
 
 void Heap::finalize_unmarked_cells()
 {
-    for_each_block([&](auto& block) {
-        auto* finalize = block.type_info().finalize;
+    auto const cells_offset = HeapBlock::cells_offset();
+    for (auto& allocator : m_all_cell_allocators) {
+        auto* finalize = allocator.type_info().finalize;
         if (!finalize)
+            continue;
+        allocator.for_each_block([&](auto& block) {
+            auto const& descriptor = block_descriptor_for(&block);
+            auto const first_cell = bit_cast<FlatPtr>(&block) + cells_offset;
+            auto const cell_size = static_cast<size_t>(descriptor.cell_size);
+            auto const first_index = static_cast<size_t>(descriptor.first_cell_index);
+            for (size_t word = 0; word < FFI::CELL_BITMAP_WORDS; ++word) {
+                u64 unmarked = descriptor.allocated[word] & ~__atomic_load_n(&descriptor.marked[word], __ATOMIC_RELAXED);
+                while (unmarked != 0) {
+                    size_t index = word * 64 + count_trailing_zeroes(unmarked);
+                    unmarked &= unmarked - 1;
+                    finalize(bit_cast<Cell*>(first_cell + (index - first_index) * cell_size));
+                }
+            }
             return IterationDecision::Continue;
-        auto& descriptor = block_descriptor_for(&block);
-        for_each_allocated_cell(block, [&](Cell* cell) {
-            if (!is_marked(descriptor, cell))
-                finalize(cell);
         });
-        return IterationDecision::Continue;
-    });
+    }
 }
 
 void Heap::sweep_weak_blocks()
@@ -2184,8 +2271,8 @@ void Heap::sweep_dead_cells(bool print_report, Core::ElapsedTimer const& measure
             while (FFI::rust_gc_allocator_sweep_next_block(rust_allocator, false, &stats)) { }
             collected_cells += stats.collected_cells;
             live_cells += stats.live_cells;
-            collected_cell_bytes += stats.collected_cells * allocator.cell_size();
-            live_cell_bytes += stats.live_cells * allocator.cell_size();
+            collected_cell_bytes += stats.collected_bytes;
+            live_cell_bytes += stats.live_bytes;
             freed_blocks += stats.freed_blocks;
         }
     }
@@ -2245,15 +2332,12 @@ bool Heap::sweep_next_block()
 
     // Find the next allocator that has blocks pending sweep.
     while (auto* allocator = m_allocators_to_sweep.first()) {
-        auto start_ns = MonotonicTime::now().nanoseconds();
         FFI::SweepStats stats {};
         if (FFI::rust_gc_allocator_sweep_next_block(allocator->rust_allocator({}), true, &stats)) {
-            did_sweep(stats.swept_blocks, MonotonicTime::now().nanoseconds() - start_ns);
-            if (!allocator->has_blocks_pending_sweep())
-                allocator->m_sweep_list_node.remove();
+            m_blocks_swept += stats.swept_blocks;
             return false;
         }
-        // Allocator was drained by allocation-directed sweeping.
+        // Allocator has no more blocks pending sweep (either finished here or drained by allocation-directed sweeping).
         allocator->m_sweep_list_node.remove();
     }
 
@@ -2332,6 +2416,7 @@ void Heap::finish_pending_incremental_sweep()
     while (m_incremental_sweep_active) {
         if (sweep_next_block()) {
             auto elapsed = MonotonicTime::now() - start_time;
+            did_sweep(0, elapsed.to_nanoseconds());
             record_incremental_sweep_batch(blocks_swept, elapsed.to_microseconds(), true);
             finish_incremental_sweep();
             break;
@@ -2362,13 +2447,17 @@ void Heap::sweep_in_step_with_allocation()
     auto start_time = MonotonicTime::now();
     while (!is_ahead()) {
         if (sweep_next_block()) {
-            record_incremental_sweep_batch(blocks_swept, (MonotonicTime::now() - start_time).to_microseconds(), false);
+            auto elapsed = MonotonicTime::now() - start_time;
+            did_sweep(0, elapsed.to_nanoseconds());
+            record_incremental_sweep_batch(blocks_swept, elapsed.to_microseconds(), false);
             finish_incremental_sweep();
             return;
         }
         ++blocks_swept;
     }
-    record_incremental_sweep_batch(blocks_swept, (MonotonicTime::now() - start_time).to_microseconds(), false);
+    auto elapsed = MonotonicTime::now() - start_time;
+    did_sweep(0, elapsed.to_nanoseconds());
+    record_incremental_sweep_batch(blocks_swept, elapsed.to_microseconds(), false);
 }
 
 void Heap::start_incremental_sweep_timer()
@@ -2399,9 +2488,10 @@ void Heap::sweep_on_timer()
     bool finished_sweep = false;
     auto start_time = MonotonicTime::now();
     auto deadline = start_time + AK::Duration::from_milliseconds(GC_INCREMENTAL_SWEEP_SLICE_MS);
-    while (MonotonicTime::now() < deadline) {
+    while ((blocks_swept & 15) != 0 || MonotonicTime::now() < deadline) {
         if (sweep_next_block()) {
             auto elapsed = MonotonicTime::now() - start_time;
+            did_sweep(0, elapsed.to_nanoseconds());
             record_incremental_sweep_batch(blocks_swept, elapsed.to_microseconds(), false);
             finish_incremental_sweep();
             finished_sweep = true;
@@ -2412,6 +2502,7 @@ void Heap::sweep_on_timer()
 
     if (blocks_swept > 0 && !finished_sweep) {
         auto elapsed = MonotonicTime::now() - start_time;
+        did_sweep(0, elapsed.to_nanoseconds());
         record_incremental_sweep_batch(blocks_swept, elapsed.to_microseconds(), false);
         dbgln_if(INCREMENTAL_SWEEP_DEBUG, "[sweep] Timer slice: {} blocks in {}ms",
             blocks_swept, elapsed.to_milliseconds());
@@ -2456,7 +2547,11 @@ void Heap::idle_gc_on_timer()
         }
         return;
     case IdleCollectionPolicy::Decision::Park:
-        // Nothing left to collect; the next allocation will re-arm the timer.
+        // NB: Nothing left to collect; the next allocation will re-arm the timer. Still release any freed allocator
+        //     pages so small processes that never hit a GC threshold (such as idle iframes) trim their footprint.
+        //     Leave a pending release alone, so repeated parks can't keep pushing it back.
+        if (!m_allocator_memory_release_timer || !m_allocator_memory_release_timer->is_active())
+            schedule_release_of_allocator_memory();
         m_idle_gc_timer->stop();
         return;
     case IdleCollectionPolicy::Decision::Collect:

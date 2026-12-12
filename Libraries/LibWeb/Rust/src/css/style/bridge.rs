@@ -150,7 +150,7 @@ pub struct FfiEngineComputedRecord {
     pub style_record: u64,
     /// The record the host holds for `style_record`, which the engine holds until the element's
     /// styles are next read or settled, or null where the demand answered none.
-    pub host_record: *const c_void,
+    pub host_record: *const super::pipeline::Record,
 }
 
 impl Default for FfiEngineComputedRecord {
@@ -266,6 +266,9 @@ pub struct FfiDocumentStyleComputationInputs {
     /// keeps the inputs.
     pub custom_functions: FfiHostHandle,
     pub custom_function_count: usize,
+    /// Whether a style scope of the document holds a `@starting-style` rule, without which every element's starting
+    /// style is its after-change style.
+    pub has_starting_style_rules: bool,
 }
 
 /// One `@function` rule of a scope (a `StyleScope`'s identity), or, with no function, a scope that
@@ -348,6 +351,7 @@ impl Default for FfiDocumentStyleComputationInputs {
             media_length_resolution_context: FfiHostHandle { address: 0 },
             custom_functions: FfiHostHandle { address: 0 },
             custom_function_count: 0,
+            has_starting_style_rules: false,
         }
     }
 }
@@ -369,6 +373,7 @@ pub enum FontResolutionFeatureInput {
     FontVariantAlternates,
     FontKerning,
     TextRendering,
+    FontPalette,
 }
 
 /// What a resolution request's `font-size-adjust` asks of the resolver.
@@ -388,14 +393,15 @@ pub enum FontSizeAdjustKind {
 }
 
 /// How many values a resolution request names, one per `FontResolutionFeatureInput`.
-pub const FONT_RESOLUTION_FEATURE_INPUT_COUNT: usize = 11;
-const _: () = assert!(FontResolutionFeatureInput::TextRendering as usize + 1 == FONT_RESOLUTION_FEATURE_INPUT_COUNT);
+pub const FONT_RESOLUTION_FEATURE_INPUT_COUNT: usize = 12;
+const _: () = assert!(FontResolutionFeatureInput::FontPalette as usize + 1 == FONT_RESOLUTION_FEATURE_INPUT_COUNT);
 
 /// The bits of `FfiFontResolutionRequest::font_synthesis`.
 pub const FONT_SYNTHESIS_NO_WEIGHT: u8 = 1;
 pub const FONT_SYNTHESIS_STYLE_SHIFT: u8 = 1;
 pub const FONT_SYNTHESIS_STYLE_NONE: u8 = 1;
 pub const FONT_SYNTHESIS_STYLE_OBLIQUE_ONLY: u8 = 2;
+pub const FONT_SYNTHESIS_NO_SMALL_CAPS: u8 = 1 << 3;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -412,8 +418,9 @@ pub struct FfiFontResolutionRequest {
     pub font_optical_sizing: u8,
     /// The angle of the oblique style `font-style` asks for, in degrees: 14 for italic and for a bare `oblique`.
     pub font_oblique_angle: f64,
-    /// Which synthesis the `font-synthesis` longhands forbid: `FONT_SYNTHESIS_NO_WEIGHT`, and the
-    /// `font-synthesis-style` value shifted by `FONT_SYNTHESIS_STYLE_SHIFT` (0 auto, 1 none, 2 oblique-only).
+    /// Which synthesis the `font-synthesis` longhands forbid: `FONT_SYNTHESIS_NO_WEIGHT`, the
+    /// `font-synthesis-style` value shifted by `FONT_SYNTHESIS_STYLE_SHIFT` (0 auto, 1 none, 2 oblique-only), and
+    /// `FONT_SYNTHESIS_NO_SMALL_CAPS`.
     pub font_synthesis: u8,
     /// The computed `font-size-adjust`: its kind, the metric it normalizes (a
     /// `font_size_adjust_metric` value), and the number for `FontSizeAdjustKind::Number`. The
@@ -483,10 +490,10 @@ pub struct FfiStyleRecordDelta {
 pub struct FfiStyleRecordView {
     /// The record's groups, a `StyleGroups`, composed with its animation overlay where it carries
     /// one, which the host reads through `CSS::style_record_group`.
-    pub groups: *const c_void,
+    pub groups: *const crate::css::computed_value_views::StyleRecordGroups,
     /// The style record that makes a table for each reader asking for one, which holds the
     /// payloads beneath the animation overlay where the view carries one.
-    pub longhand_table_record: *const c_void,
+    pub longhand_table_record: *const super::pipeline::Record,
     /// The record's animation overlay, which only the record of an element animating carries.
     pub animated_overlay: *const c_void,
     pub dependency_flags: u8,
@@ -502,15 +509,15 @@ impl FfiStyleRecordView {
     pub(super) fn of_record(record: &super::pipeline::Record) -> Self {
         match record.sample_of_animations() {
             Some(sample) => Self {
-                groups: std::ptr::from_ref(&record.payloads).cast(),
-                longhand_table_record: std::sync::Arc::as_ptr(&sample.base).cast(),
+                groups: crate::css::computed_value_views::StyleRecordGroups::of(&record.payloads),
+                longhand_table_record: std::sync::Arc::as_ptr(&sample.base),
                 animated_overlay: std::sync::Arc::as_ptr(&sample.animated_overlay).cast(),
                 dependency_flags: sample.dependency_flags,
                 present: true,
             },
             None => Self {
-                groups: std::ptr::from_ref(&record.payloads).cast(),
-                longhand_table_record: std::ptr::from_ref(record).cast(),
+                groups: crate::css::computed_value_views::StyleRecordGroups::of(&record.payloads),
+                longhand_table_record: std::ptr::from_ref(record),
                 animated_overlay: std::ptr::null(),
                 dependency_flags: record.view_dependency_flags(),
                 present: true,
@@ -526,8 +533,7 @@ impl FfiStyleRecordView {
     /// The view must name a record that stays live for as long as the borrow.
     pub(crate) unsafe fn longhands(&self) -> Option<super::ViewLonghands<'_>> {
         // SAFETY: Guaranteed by the caller.
-        unsafe { self.longhand_table_record.cast::<super::pipeline::Record>().as_ref() }
-            .map(super::ViewLonghands::of_record)
+        unsafe { self.longhand_table_record.as_ref() }.map(super::ViewLonghands::of_record)
     }
 
     /// The record's animation overlay, if it carries one.
@@ -548,7 +554,7 @@ impl FfiStyleRecordView {
     /// As for [`Self::longhands`].
     pub(crate) unsafe fn base_groups(&self) -> Option<&crate::css::computed_values::StyleGroups> {
         // SAFETY: Guaranteed by the caller.
-        match unsafe { self.longhand_table_record.cast::<super::pipeline::Record>().as_ref() } {
+        match unsafe { self.longhand_table_record.as_ref() } {
             Some(record) => Some(&record.payloads),
             // SAFETY: Guaranteed by the caller.
             None => unsafe { self.groups().as_ref() },
@@ -597,40 +603,29 @@ pub struct FfiTreeDelta {
     pub new_relations: FfiTreeRelations,
 }
 
-/// Selector-visible facts which exist when one style node first joins the tree, all of which its
-/// projection row takes in one write. The variable-width lists occupy one shared atom column, from
-/// this row's offset on: its custom states, then its classes, then its attributes as name and value
-/// atom pairs.
+/// The selector-visible facts an element arrives with that the host gathers, all of which its projection row takes in
+/// one write with those read from the element itself (see `dom_inputs`). Its custom states occupy a shared atom column,
+/// from this row's offset on.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct FfiElementArrival {
     /// The element's states, a bit per `FfiStateFact`.
     pub states: u64,
     pub node: u32,
-    pub tag_atom: u32,
-    /// The ASCII-lowercase folding of the tag, or the tag itself where folding leaves it as it is.
-    pub folded_tag_atom: u32,
-    /// The element's ID, or zero for none.
-    pub id_atom: u32,
-    pub namespace_atom: u32,
     pub language_atom: u32,
     pub directionality_atom: u32,
     pub custom_state_count: u32,
-    pub class_count: u32,
-    pub attribute_count: u32,
     pub heading_level: u8,
     pub is_slot: bool,
-    /// Whether a text child keeps the element from being `:empty`.
-    pub has_text_content: bool,
     /// One plus the element-backed pseudo-element kind the element stands for in its host's
     /// shadow tree, or zero.
     pub associated_pseudo_kind_plus_one: u8,
     /// The principal box the element asks for.
     pub box_kind: ElementBoxKind,
-    /// The element's `ElementStyleAdjustmentFact` bits: what the box-type transformation and the
-    /// element style adjustments read of the DOM. Mirrors the C++ enum.
+    /// The element's `element_adjustment_fact` bits: what the box-type transformation and the
+    /// element style adjustments read of the DOM.
     pub adjustment_facts: u32,
-    /// The element's `ElementConstructionFact` bits: what a layout row built for it records.
+    /// The element's `element_construction_fact` bits: what a layout row built for it records.
     pub construction_facts: u32,
 }
 
@@ -638,7 +633,8 @@ pub const FIRST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND: u8 = 11;
 pub const LAST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND: u8 = 19;
 
 /// The element facts the style computation's box-type transformation and element style
-/// adjustments read. Mirrors C++ `ElementStyleAdjustmentFact`.
+/// adjustments read. C++ `ElementStyleAdjustmentFact` mirrors those it publishes, and
+/// `dom::element_kind_facts` holds those an element's class decides.
 pub mod element_adjustment_fact {
     pub const IS_BR: u32 = 1 << 0;
     pub const IS_WBR: u32 = 1 << 1;
@@ -702,7 +698,7 @@ impl MainEffects {
     /// display:none while what they inherit moves. The render side decided it, and notes the descendants cleared as
     /// the host takes the installation.
     pub(crate) const CLEAR_HIDDEN_DESCENDANTS: Self = Self(1 << 2);
-    /// The element's visibility changes.
+    /// The element's visibility changes, or its opacity becomes or stops being zero.
     pub(crate) const VISIBILITY_FLIP: Self = Self(1 << 3);
     /// The element's custom-property environment moves.
     pub(crate) const CUSTOM_PROPERTIES: Self = Self(1 << 4);
@@ -783,8 +779,9 @@ impl std::ops::BitOrAssign for MainEffects {
 }
 
 /// What a layout row records about the element it is built for at the moment it is allocated, so
-/// that the tree build can read it out of the mirror rather than off the DOM node. Mirrors the C++
-/// `ElementConstructionFact`.
+/// that the tree build can read it out of the mirror rather than off the DOM node. C++
+/// `ElementConstructionFact` mirrors those it publishes, and `dom::element_kind_facts` holds those
+/// an element's class decides.
 pub mod element_construction_fact {
     pub const IS_HTML_INPUT_ELEMENT: u32 = 1 << 0;
     /// This and `IS_DOCUMENT_ELEMENT` are also `element_adjustment_fact`s. A row is built out of
@@ -803,6 +800,14 @@ pub mod element_construction_fact {
     /// collapses into the cell's or the body's own start or end.
     pub const HAS_QUIRKY_BLOCK_START_MARGIN: u32 = 1 << 11;
     pub const HAS_QUIRKY_BLOCK_END_MARGIN: u32 = 1 << 12;
+    /// The element holds the editable text of a text input, inside the input's internal shadow tree. Its box has the
+    /// baselines of one empty line while it has no content, as the text has none before the input has a value.
+    pub const IS_TEXT_INPUT_INNER_EDITOR: u32 = 1 << 13;
+    /// The element is a shape, a text or a use element, the elements that can draw a clipPath's clipping path.
+    /// https://drafts.fxtf.org/css-masking/#ClipPathElement
+    pub const IS_SVG_CLIP_PATH_CONTENT_ELEMENT: u32 = 1 << 14;
+    /// An input whose type makes it a text field, whatever its appearance.
+    pub const IS_TEXT_FIELD: u32 = 1 << 15;
     /// The layout algorithm a MathML element's tag name selects, as a `MathLayoutKind` in these bits.
     pub const MATHML_LAYOUT_KIND_SHIFT: u32 = 16;
     pub const MATHML_LAYOUT_KIND_MASK: u32 = 0x1f << MATHML_LAYOUT_KIND_SHIFT;
@@ -814,7 +819,7 @@ pub mod element_construction_fact {
 /// order and crosses the boundary as its underlying byte.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[repr(u8)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
+#[cfg_attr(not(test), expect(dead_code, reason = "C++ constructs the variants Rust does not"))]
 pub enum ElementBoxKind {
     /// The computed display decides the box on its own.
     #[default]
@@ -1066,22 +1071,35 @@ impl super::projection_writes::ProjectionWrites<'_> {
         self.record_tree_delta(node, old, new);
     }
 
-    /// Write the arrival the host published as `arrival`, whose custom states, classes and attribute pairs come next
+    /// Write the arrival a test publishes as `test_arrival`, whose custom states, classes and attribute pairs come next
     /// in `atoms`, the shared atom column.
     #[cfg(test)]
-    pub(crate) fn record_ffi_element_arrival(&mut self, arrival: &FfiElementArrival, atoms: &mut &[u32]) {
+    pub(crate) fn record_test_element_arrival(&mut self, test_arrival: &TestElementArrival, atoms: &mut &[u32]) {
+        let arrival = &test_arrival.arrival;
         let Some(node) = StyleNodeID::from_raw(arrival.node) else {
             debug_assert!(false, "an element arrival named an invalid style node");
             return;
         };
-        let count =
-            arrival.custom_state_count as usize + arrival.class_count as usize + 2 * arrival.attribute_count as usize;
+        let count = arrival.custom_state_count as usize
+            + test_arrival.class_count as usize
+            + 2 * test_arrival.attribute_count as usize;
         let Some((arrival_atoms, rest)) = atoms.split_at_checked(count) else {
             debug_assert!(false, "an element arrival named atoms outside the shared atom column");
             return;
         };
         *atoms = rest;
-        self.record_element_arrival(node, arrival, arrival_atoms, None);
+        let (custom_states, rest) = arrival_atoms.split_at(arrival.custom_state_count as usize);
+        let (classes, attributes) = rest.split_at(test_arrival.class_count as usize);
+        let element = super::projection_writes::ElementArrivalFacts {
+            tag: StyleAtomID(test_arrival.tag_atom),
+            folded_tag: StyleAtomID(test_arrival.folded_tag_atom),
+            namespace: StyleAtomID(test_arrival.namespace_atom),
+            id: StyleAtomID(test_arrival.id_atom),
+            has_text_content: test_arrival.has_text_content,
+            classes: StyleAtomID::slice_of_raw(classes),
+            attributes: super::index::AttributeFact::slice_of_raw(attributes.as_chunks::<2>().0),
+        };
+        self.record_element_arrival(node, arrival, &element, custom_states, None);
     }
 
     /// Write the local fact the host published as `delta`.
@@ -1116,6 +1134,21 @@ fn decode_element_declaration_kind(kind: FfiElementDeclarationKind) -> ElementDe
     }
 }
 
+/// An element's arrival as a test publishes it: what the host gathers, and the facts read from the element itself, whose
+/// classes and attribute pairs follow its custom states in the shared atom column.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub struct TestElementArrival {
+    pub arrival: FfiElementArrival,
+    pub tag_atom: u32,
+    pub folded_tag_atom: u32,
+    pub id_atom: u32,
+    pub namespace_atom: u32,
+    pub class_count: u32,
+    pub attribute_count: u32,
+    pub has_text_content: bool,
+}
+
 impl StyleEngine {
     /// Apply one flat transaction as a test's host would publish it at one barrier: its tree deltas in order, then its
     /// arrivals, local facts and states, then its declarations and style inputs.
@@ -1124,7 +1157,7 @@ impl StyleEngine {
     pub fn apply_transaction_batch(
         &mut self,
         tree_deltas: &[FfiTreeDelta],
-        arrival_columns: (&[FfiElementArrival], &[u32]),
+        arrival_columns: (&[TestElementArrival], &[u32]),
         local_feature_deltas: &[FfiLocalFeatureDelta],
         state_deltas: &[FfiStateDelta],
         element_declaration_deltas: &[FfiElementDeclarationDelta],
@@ -1136,7 +1169,7 @@ impl StyleEngine {
                 writes.record_ffi_tree_delta(delta);
             }
             for arrival in element_arrivals {
-                writes.record_ffi_element_arrival(arrival, &mut arrival_atoms);
+                writes.record_test_element_arrival(arrival, &mut arrival_atoms);
             }
             for delta in local_feature_deltas {
                 writes.record_ffi_local_feature(delta);
@@ -1145,7 +1178,7 @@ impl StyleEngine {
                 writes.record_ffi_state(delta);
             }
         });
-        for arrival in element_arrivals {
+        for TestElementArrival { arrival, .. } in element_arrivals {
             if let Some(node) = StyleNodeID::from_raw(arrival.node)
                 && arrival.associated_pseudo_kind_plus_one != 0
             {
@@ -1194,83 +1227,6 @@ impl StyleEngine {
             }
         }
     }
-}
-
-/// Replaces the `@keyframes` row of one style scope: each name the scope defines, packed into one
-/// buffer of code units with a length each, with the keyframe set for it, by the address of a set
-/// the host holds a reference to. The row takes references of its own. An empty row gives the
-/// scope's row up; a shadow root's scope is named by the root's pointer identity as well.
-///
-/// The host publishes a scope whenever its rule cache is built. The row is written as the host's
-/// other writes are, ahead of the next job, which is the first that resolves keyframes from it.
-///
-/// # Safety
-/// Every set must be a keyframe set the host holds a reference to.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_set_tree_scope_animation_keyframes(
-    host: &DocumentHost,
-    tree_scope: u32,
-    name_lengths: ak::Span<'_, u32>,
-    name_units: ak::Span<'_, u16>,
-    keyframe_sets: ak::Span<'_, usize>,
-) {
-    assert_eq!(
-        name_lengths.as_slice().len(),
-        keyframe_sets.as_slice().len(),
-        "each keyframes name has a set"
-    );
-    let keyframe_sets: Vec<_> = keyframe_sets
-        .as_slice()
-        .iter()
-        .map(|&set| {
-            let set = set as *const crate::animations::keyframes::KeyframeSet;
-            // SAFETY: Guaranteed by the caller; the row takes a reference of its own.
-            unsafe {
-                std::sync::Arc::increment_strong_count(set);
-                std::sync::Arc::from_raw(set)
-            }
-        })
-        .collect();
-    let row = super::animations::AnimationKeyframes::row(name_lengths.as_slice(), name_units.as_slice(), keyframe_sets);
-    let write = super::engine_calls::EngineWrite::AnimationKeyframes {
-        tree_scope: TreeScopeID(tree_scope),
-        row,
-    };
-    super::engine_calls::queue(host, write);
-}
-
-/// Replaces the `@position-try` row of one style scope: each name the scope defines, packed into one buffer of code
-/// units with a length each, with the declarations of the rule that name resolves to. An empty row gives the scope's
-/// row up.
-///
-/// # Safety
-/// Each declaration pointer must be a live `SharedDeclarationBlock` the call borrows.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_set_tree_scope_position_try_rules(
-    host: &DocumentHost,
-    tree_scope: u32,
-    name_lengths: ak::Span<'_, u32>,
-    name_units: ak::Span<'_, u16>,
-    declarations: ak::Span<'_, *const c_void>,
-) {
-    assert_eq!(
-        name_lengths.as_slice().len(),
-        declarations.as_slice().len(),
-        "each @position-try name has declarations"
-    );
-    // SAFETY: Guaranteed by the caller.
-    let row = unsafe {
-        super::position_try::PositionTryRules::row(
-            name_lengths.as_slice(),
-            name_units.as_slice(),
-            declarations.as_slice(),
-        )
-    };
-    let write = super::engine_calls::EngineWrite::PositionTryRules {
-        tree_scope: TreeScopeID(tree_scope),
-        row,
-    };
-    super::engine_calls::queue(host, write);
 }
 
 /// Keeps the store behind an environment an element holds, and what a child inherits of it,
@@ -1449,16 +1405,29 @@ pub extern "C" fn style_engine_set_element_inline_style_properties(
     let Some(node) = StyleNodeID::from_raw(node) else {
         return false;
     };
+    let has_transitions = block.is_some_and(DeclarationBlock::declares_transitions);
+    let reads_attributes = block.is_some_and(DeclarationBlock::reads_attributes);
+    let declares_custom = block.is_some_and(DeclarationBlock::has_custom_properties);
+    let memo = host.engine_memo();
+    let previous_had_custom = memo.projection.borrow().inline_declarations_has_custom_properties(node);
+
+    // OPTIMIZATION: Defer freezing a mutable inline declaration block into a packed
+    // SharedDeclarationBlock until the next publication barrier when neither attr() nor
+    // custom properties require immediate inspection.
+    if !reads_attributes && !declares_custom && !previous_had_custom {
+        let staged = block.filter(|block| !block.is_empty()).cloned();
+        memo.unpublished.borrow_mut().inline_declarations.insert(node, staged);
+        return has_transitions;
+    }
+
+    memo.unpublished.borrow_mut().inline_declarations.remove(&node);
     let data = block.map(DeclarationBlock::data).filter(|data| !data.is_empty());
-    let has_transitions = data.as_ref().is_some_and(|data| data.declares_transitions());
     if let Some(data) = &data
         && data.reads_attributes()
     {
         super::host_atoms::note_attr_names_read_by_block(host, data);
     }
-    let declares_custom = data.as_ref().is_some_and(|data| !data.custom_properties().is_empty());
-    let previous = host
-        .engine_memo()
+    let previous = memo
         .projection
         .borrow_mut()
         .write_inline_declarations(node, data.clone());
@@ -1581,9 +1550,9 @@ pub(crate) fn document_style_record(
     flags: crate::css::computed_longhand_table::LonghandTableFlags,
     dependency_flags: u8,
     defaults: &crate::css::computed_values::DefaultGroups,
-) -> *const c_void {
+) -> *const super::pipeline::Record {
     let record = super::pipeline::Record::from_values(values, flags, dependency_flags, defaults);
-    std::sync::Arc::into_raw(std::sync::Arc::new(record)).cast()
+    std::sync::Arc::into_raw(std::sync::Arc::new(record))
 }
 
 /// Builds every style group of the document's own style from the longhands of `record`, which
@@ -1894,7 +1863,7 @@ mod tests {
 
     #[test]
     fn element_arrival_rows_install_intrinsic_facts() {
-        assert_eq!(size_of::<FfiElementArrival>(), 64);
+        assert_eq!(size_of::<FfiElementArrival>(), 40);
         let mut engine = StyleEngine::new();
         let mut nodes = [0_u32; 2];
         engine.allocate_style_nodes(&mut nodes);
@@ -1918,29 +1887,35 @@ mod tests {
             },
         ];
         let arrivals = [
-            FfiElementArrival {
-                node: nodes[0],
+            TestElementArrival {
+                arrival: FfiElementArrival {
+                    node: nodes[0],
+                    language_atom: 12,
+                    directionality_atom: 13,
+                    custom_state_count: 2,
+                    heading_level: 4,
+                    is_slot: true,
+                    states: 1 << StateFact::Checked as u32,
+                    ..arrival_for(0, 0).arrival
+                },
                 tag_atom: 41,
                 folded_tag_atom: 42,
                 namespace_atom: 11,
-                language_atom: 12,
-                directionality_atom: 13,
-                custom_state_count: 2,
                 class_count: 2,
                 attribute_count: 1,
-                heading_level: 4,
-                is_slot: true,
-                states: 1 << StateFact::Checked as u32,
                 ..arrival_for(0, 0)
             },
-            FfiElementArrival {
-                node: nodes[1],
+            TestElementArrival {
+                arrival: FfiElementArrival {
+                    node: nodes[1],
+                    language_atom: 22,
+                    directionality_atom: 23,
+                    custom_state_count: 1,
+                    ..arrival_for(0, 0).arrival
+                },
                 tag_atom: 51,
                 folded_tag_atom: 51,
                 namespace_atom: 21,
-                language_atom: 22,
-                directionality_atom: 23,
-                custom_state_count: 1,
                 has_text_content: true,
                 ..arrival_for(0, 0)
             },
@@ -1978,26 +1953,28 @@ mod tests {
         engine.release_transaction(transaction);
     }
 
-    fn arrival_for(node: u32, custom_state_count: u32) -> FfiElementArrival {
-        FfiElementArrival {
-            states: 0,
-            node,
+    fn arrival_for(node: u32, custom_state_count: u32) -> TestElementArrival {
+        TestElementArrival {
+            arrival: FfiElementArrival {
+                states: 0,
+                node,
+                language_atom: 2,
+                directionality_atom: 3,
+                custom_state_count,
+                adjustment_facts: 0,
+                construction_facts: 0,
+                heading_level: 0,
+                is_slot: false,
+                associated_pseudo_kind_plus_one: 0,
+                box_kind: ElementBoxKind::FromDisplay,
+            },
             tag_atom: 4,
             folded_tag_atom: 4,
             id_atom: 0,
             namespace_atom: 1,
-            language_atom: 2,
-            directionality_atom: 3,
-            custom_state_count,
             class_count: 0,
             attribute_count: 0,
-            adjustment_facts: 0,
-            construction_facts: 0,
-            heading_level: 0,
-            is_slot: false,
             has_text_content: false,
-            associated_pseudo_kind_plus_one: 0,
-            box_kind: ElementBoxKind::FromDisplay,
         }
     }
 
@@ -2014,7 +1991,7 @@ mod tests {
         let mut engine = StyleEngine::new();
         let mut nodes = [0];
         engine.allocate_style_nodes(&mut nodes);
-        let arrival = FfiElementArrival {
+        let arrival = TestElementArrival {
             attribute_count: 1,
             ..arrival_for(nodes[0], 0)
         };

@@ -24,14 +24,20 @@ STORAGE_IDENTIFIERS = (
     "DOMRectReadOnly",
     "File",
     "FileList",
+    "FileSystemDirectoryHandle",
+    "FileSystemFileHandle",
+    "FileSystemHandle",
     "ImageBitmap",
     "ImageData",
     "Module",
     "QuotaExceededError",
 )
 
+# The serializable interfaces whose objects no storage record holds, so they have no storage identifier.
+IPC_ONLY_INTERFACES = ("Memory", "RTCEncodedAudioFrame")
+
 # The serializable interfaces implemented in C++ whose steps run in Rust.
-CPP_INTERFACES_WITH_RUST_STEPS = ("DOMException", "QuotaExceededError", "RTCEncodedAudioFrame")
+CPP_INTERFACES_WITH_RUST_STEPS = ("DOMException", "QuotaExceededError")
 
 
 def write_rust_serializable_dispatch(out: TextIO, interfaces: List[Interface], values: Dict[str, int]) -> None:
@@ -44,9 +50,10 @@ def write_rust_serializable_dispatch(out: TextIO, interfaces: List[Interface], v
         """
 pub(crate) mod serializable_objects {
     use libjs_rust::api::{Gc, Object, Value};
-    use crate::bindings::{CallContext, WebIdlResult};
+    use crate::bindings::WebIdlResult;
     use crate::bindings::interface::is_exact_wrapper;
     use crate::bindings::structured_data::{self, SerializationReader, SerializationWriter};
+    use crate::bindings::world::BrandedCallContext;
     use crate::html::structured_serialize::serializable::{SerializableRegistryEntry, SerializableSteps};
 
     const CPP_INTERFACES: &[u16] = &["""
@@ -73,7 +80,7 @@ pub(crate) mod serializable_objects {
 
     pub(crate) fn serialization_steps(
         interface_name: u16,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         object: Gc<Object>,
         serialized: &mut SerializationWriter,
         for_storage: bool,
@@ -92,7 +99,7 @@ pub(crate) mod serializable_objects {
 
     pub(crate) fn deserialization_steps(
         interface_name: u16,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         serialized: &mut SerializationReader,
     ) -> WebIdlResult<Value> {
         match interface_name {
@@ -124,7 +131,8 @@ pub(crate) mod serializable_objects {
     }}
 
     pub(crate) fn is_ipc_interface(interface_name: u16) -> bool {{
-        interface_name == {values["RTCEncodedAudioFrame"]} || serializable_interface_storage_identifier(interface_name).is_some()
+        matches!(interface_name, {" | ".join(str(values[name]) for name in IPC_ONLY_INTERFACES)})
+            || serializable_interface_storage_identifier(interface_name).is_some()
     }}
 
     pub(crate) fn serializable_steps(interface_name: u16) -> SerializableSteps {{

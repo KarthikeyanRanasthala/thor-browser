@@ -21,7 +21,8 @@ ErrorOr<NonnullOwnPtr<ProcessReaper>> ProcessReaper::start(ByteString const& exe
 {
     // Both ends are close-on-exec, so that no helper inherits the write end: the reaper acts when the last copy of the
     // write end is closed, which must happen when this process is gone.
-    auto pipe_fds = TRY(Core::System::pipe2(O_CLOEXEC));
+    auto pipe_fds_ends = TRY(Core::System::pipe2(O_CLOEXEC));
+    Array<int, 2> pipe_fds { pipe_fds_ends[0].release(), pipe_fds_ends[1].release() };
     ScopeGuard close_read_end = [&] { (void)Core::System::close(pipe_fds[0]); };
     ArmedScopeGuard close_write_end = [&] { (void)Core::System::close(pipe_fds[1]); };
 
@@ -39,7 +40,7 @@ ErrorOr<NonnullOwnPtr<ProcessReaper>> ProcessReaper::start(ByteString const& exe
 
     Vector<ByteString> arguments;
     auto process = TRY(Core::Process::spawn({
-        .name = "ProcessReaper"sv,
+        .name = "ladybird-reaper"sv,
         .executable = executable_path,
         // The reaper has to outlive the Browser, so a Ctrl+C meant for the Browser must not end it first.
         .new_process_group = true,

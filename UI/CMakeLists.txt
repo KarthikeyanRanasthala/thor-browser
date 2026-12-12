@@ -23,6 +23,11 @@ if (APPLE)
     endif()
 
     set(LADYBIRD_SPARKLE_PLIST_ENTRIES "")
+
+    # NB: The application bundle is put together here rather than by CMake, which would name the bundle after the
+    #     executable. The executable shares its lowercase name with the other platforms, so that pgrep finds it along
+    #     with the helpers, which live next to it.
+    set(LADYBIRD_BUNDLE_DIR "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/Ladybird.app")
 endif()
 
 if (APPLE AND LADYBIRD_ENABLE_SPARKLE)
@@ -50,18 +55,24 @@ endif()
 
 function(create_ladybird_bundle target_name)
     set_target_properties(${target_name} PROPERTIES
-        OUTPUT_NAME "Ladybird"
-        MACOSX_BUNDLE_GUI_IDENTIFIER "${LADYBIRD_BUNDLE_ID}"
-        MACOSX_BUNDLE_BUNDLE_VERSION ${LADYBIRD_BROWSER_VERSION}
-        MACOSX_BUNDLE_SHORT_VERSION_STRING ${LADYBIRD_BROWSER_VERSION}
-        MACOSX_BUNDLE_INFO_PLIST "${LADYBIRD_SOURCE_DIR}/UI/Info.plist"
-        MACOSX_BUNDLE TRUE
+        OUTPUT_NAME "ladybird"
         WIN32_EXECUTABLE TRUE
-        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${LADYBIRD_BUNDLE_ID}"
     )
 
     if (APPLE)
-        set(bundle_dir "$<TARGET_BUNDLE_DIR:${target_name}>")
+        set(bundle_dir "${LADYBIRD_BUNDLE_DIR}")
+        set_target_properties(${target_name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${bundle_dir}/Contents/MacOS")
+
+        set(MACOSX_BUNDLE_GUI_IDENTIFIER ${LADYBIRD_BUNDLE_IDENTIFIER})
+        set(MACOSX_BUNDLE_BUNDLE_VERSION ${LADYBIRD_BROWSER_VERSION})
+        set(MACOSX_BUNDLE_SHORT_VERSION_STRING ${LADYBIRD_BROWSER_VERSION})
+        set(info_plist "${CMAKE_CURRENT_BINARY_DIR}/${target_name}-Info.plist")
+        configure_file("${LADYBIRD_SOURCE_DIR}/UI/Info.plist" "${info_plist}")
+        set_property(TARGET ${target_name} APPEND PROPERTY LINK_DEPENDS "${info_plist}")
+        add_custom_command(TARGET ${target_name} POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${info_plist}" "${bundle_dir}/Contents/Info.plist"
+            VERBATIM
+        )
 
         # The bundle's icon is made after linking, so a changed icon relinks the target.
         set(app_icon_images)
@@ -143,8 +154,7 @@ function(create_ladybird_bundle target_name)
             )
         endif()
 
-        # Note: This symlink is removed in the install commands
-        # This makes the bundle in the build directory *NOT* relocatable
+        # NB: The install does not copy this symlink, but it makes the bundle in the build directory *NOT* relocatable.
         add_custom_command(TARGET ${target_name} POST_BUILD
             COMMAND "${CMAKE_COMMAND}" -E create_symlink "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}" "${bundle_dir}/Contents/lib"
         )
@@ -153,8 +163,40 @@ function(create_ladybird_bundle target_name)
         add_custom_command(TARGET ${target_name} POST_BUILD COMMAND ${codesign_command} VERBATIM)
     endif()
 
+    if (WIN32)
+        set(icon_generator "${LADYBIRD_SOURCE_DIR}/Meta/Generators/generate_windows_icon.py")
+        set(icon_images)
+        foreach (image IN ITEMS icon_16x16 icon_32x32 icon_32x32@2x icon_128x128 icon_256x256)
+            list(APPEND icon_images "${LADYBIRD_SOURCE_DIR}/UI/Icons/macos/app_icon.iconset/${image}.png")
+        endforeach()
+
+        set(LADYBIRD_WINDOWS_ICON "${CMAKE_CURRENT_BINARY_DIR}/${target_name}.ico")
+        set_property(GLOBAL PROPERTY LADYBIRD_WINDOWS_ICON "${LADYBIRD_WINDOWS_ICON}")
+        add_custom_command(
+            OUTPUT "${LADYBIRD_WINDOWS_ICON}"
+            COMMAND "${Python3_EXECUTABLE}" "${icon_generator}" -o "${LADYBIRD_WINDOWS_ICON}" ${icon_images}
+            DEPENDS "${icon_generator}" ${icon_images}
+            COMMENT "Packing the icon of ${target_name}"
+            VERBATIM
+        )
+
+        string(REGEX MATCHALL "[0-9]+" file_version_parts "${LADYBIRD_BROWSER_VERSION}")
+        list(APPEND file_version_parts 0 0 0 0)
+        list(SUBLIST file_version_parts 0 4 file_version_parts)
+        list(JOIN file_version_parts "," LADYBIRD_WINDOWS_FILE_VERSION)
+
+        set(resource_script "${CMAKE_CURRENT_BINARY_DIR}/${target_name}.rc")
+        configure_file("${LADYBIRD_SOURCE_DIR}/UI/ladybird.rc.in" "${resource_script}" @ONLY)
+        set_source_files_properties("${resource_script}" PROPERTIES OBJECT_DEPENDS "${LADYBIRD_WINDOWS_ICON}")
+        target_sources(${target_name} PRIVATE "${resource_script}")
+
+        set(mutex_held_while_running "org.ladybird.Ladybird.Running")
+        set_property(GLOBAL PROPERTY LADYBIRD_MUTEX_HELD_WHILE_RUNNING "${mutex_held_while_running}")
+        target_compile_definitions(${target_name} PRIVATE LADYBIRD_MUTEX_HELD_WHILE_RUNNING="${mutex_held_while_running}")
+    endif()
+
     if (APPLE)
-        set(resource_base_dir "$<TARGET_BUNDLE_DIR:${target_name}>/Contents/Resources")
+        set(resource_base_dir "${LADYBIRD_BUNDLE_DIR}/Contents/Resources")
     else()
         set(resource_base_dir "${CMAKE_BINARY_DIR}/${IN_BUILD_PREFIX}${CMAKE_INSTALL_DATADIR}/Lagom")
     endif()
@@ -184,6 +226,20 @@ endif()
 target_link_libraries(${LADYBIRD_TARGET} ${LADYBIRD_LIBS})
 target_link_libraries(${LADYBIRD_TARGET} OpenSSL::Crypto OpenSSL::SSL)
 
+if (WIN32)
+    set(windows_application_name "Ladybird")
+    set(windows_application_description "A truly independent web browser")
+    set(windows_prog_id "LadybirdHTML")
+    set_property(GLOBAL PROPERTY LADYBIRD_WINDOWS_APPLICATION_NAME "${windows_application_name}")
+    set_property(GLOBAL PROPERTY LADYBIRD_WINDOWS_APPLICATION_DESCRIPTION "${windows_application_description}")
+    set_property(GLOBAL PROPERTY LADYBIRD_WINDOWS_PROG_ID "${windows_prog_id}")
+    target_compile_definitions(${LADYBIRD_TARGET}
+        LADYBIRD_WINDOWS_APPLICATION_NAME="${windows_application_name}"
+        LADYBIRD_WINDOWS_APPLICATION_DESCRIPTION="${windows_application_description}"
+        LADYBIRD_WINDOWS_PROG_ID="${windows_prog_id}"
+    )
+endif()
+
 target_include_directories(${LADYBIRD_TARGET} ${CMAKE_CURRENT_BINARY_DIR})
 target_include_directories(${LADYBIRD_TARGET} ${LADYBIRD_SOURCE_DIR})
 target_include_directories(${LADYBIRD_TARGET} ${LADYBIRD_SOURCE_DIR}/Services/)
@@ -202,15 +258,20 @@ function(set_helper_process_properties)
     endif()
 endfunction()
 
+set(run_environment "LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR}")
+if (WIN32)
+    list(APPEND run_environment "LADYBIRD_ATTACH_CONSOLE=1")
+endif()
+
 add_custom_target(run
-    COMMAND "${CMAKE_COMMAND}" -E env "LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR}" "$<TARGET_FILE:ladybird>" $ENV{LAGOM_ARGS}
+    COMMAND "${CMAKE_COMMAND}" -E env ${run_environment} "$<TARGET_FILE:ladybird>" $ENV{LAGOM_ARGS}
     USES_TERMINAL
     VERBATIM
 )
 
 if (APPLE)
     add_custom_target(debug-ladybird
-        COMMAND "${CMAKE_COMMAND}" -E env "LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR}" lldb "$<TARGET_BUNDLE_DIR:ladybird>"
+        COMMAND "${CMAKE_COMMAND}" -E env "LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR}" lldb "${LADYBIRD_BUNDLE_DIR}"
         USES_TERMINAL
     )
 else()
@@ -233,13 +294,14 @@ if (APPLE)
     # WebDriver and the helpers can link into the bundle after ladybird has signed it — and that leaves the seal stale
     # until something later relinks ladybird. Sign once more with everything in place.
     set(bundle_signed_stamp "${CMAKE_CURRENT_BINARY_DIR}/ladybird_bundle_signed.stamp")
-    ladybird_codesign_command(codesign_command ladybird-bundle --entitlements "${LADYBIRD_ENTITLEMENTS_FILE}" -v "$<TARGET_BUNDLE_DIR:ladybird>")
+    get_property(resource_outputs GLOBAL PROPERTY LADYBIRD_RESOURCE_OUTPUTS)
+    ladybird_codesign_command(codesign_command ladybird-bundle --entitlements "${LADYBIRD_ENTITLEMENTS_FILE}" -v "${LADYBIRD_BUNDLE_DIR}")
 
     add_custom_command(
         OUTPUT "${bundle_signed_stamp}"
         COMMAND ${codesign_command}
         COMMAND "${CMAKE_COMMAND}" -E touch "${bundle_signed_stamp}"
-        DEPENDS ladybird WebDriver ${ladybird_helper_processes} "${LADYBIRD_ENTITLEMENTS_FILE}"
+        DEPENDS ladybird WebDriver ${ladybird_helper_processes} "${LADYBIRD_ENTITLEMENTS_FILE}" ${resource_outputs}
         VERBATIM
     )
     add_custom_target(sign_ladybird_bundle ALL DEPENDS "${bundle_signed_stamp}")

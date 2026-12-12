@@ -6,7 +6,7 @@
 
 //! The virtual memory operations the collector needs: reserving zero-filled address space that is only backed by
 //! memory where it is touched, committing the chunks of the heap region that C++ reserved, and handing the pages of
-//! unused blocks back to the system while keeping them committed.
+//! unused blocks back to the system while keeping their addresses reserved.
 
 use core::ptr::NonNull;
 
@@ -86,16 +86,26 @@ mod platform {
         let _ = (address, size);
     }
 
-    /// Whether the range is made of whole pages. Advice applies to whole pages, and where a page is larger than a
-    /// block, as on systems with 64 KiB pages, it also holds other blocks, which may be in use.
-    fn is_whole_pages(address: NonNull<u8>, size: usize) -> bool {
+    /// The whole pages within the range, if any. Advice applies to whole pages, and where a page is larger than a
+    /// block, as on systems with 64 KiB pages, a page that the range covers only in part also holds other blocks,
+    /// which may be in use.
+    fn whole_pages_within(address: NonNull<u8>, size: usize) -> Option<(NonNull<u8>, usize)> {
         static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let page_size = *PAGE_SIZE.get_or_init(|| {
             // SAFETY: Reading a system configuration value has no preconditions.
             let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
             usize::try_from(page_size).expect("the page size is known")
         });
-        address.as_ptr().addr().is_multiple_of(page_size) && size.is_multiple_of(page_size)
+        let start = address.as_ptr().addr();
+        let first = start.next_multiple_of(page_size);
+        let end = (start + size) / page_size * page_size;
+        if first >= end {
+            return None;
+        }
+        Some((
+            address.map_addr(|_| core::num::NonZeroUsize::new(first).expect("a page address is not null")),
+            end - first,
+        ))
     }
 
     fn madvise(address: NonNull<u8>, size: usize, advice: i32, what: &str) {
@@ -108,10 +118,10 @@ mod platform {
     ///
     /// The range must be committed memory whose contents nothing needs any more.
     pub unsafe fn discard(address: NonNull<u8>, size: usize) {
-        // NB: Where pages hold more than one block, the pages of a free block stay as they are.
-        if !is_whole_pages(address, size) {
+        // NB: Where pages hold more than one block, the pages that the range covers only in part stay as they are.
+        let Some((address, size)) = whole_pages_within(address, size) else {
             return;
-        }
+        };
         // NB: macOS has a paired protocol for this, which its accounting of resident memory understands.
         #[cfg(target_os = "macos")]
         madvise(address, size, libc::MADV_FREE_REUSABLE, "madvise(MADV_FREE_REUSABLE)");
@@ -133,9 +143,9 @@ mod platform {
     /// The range must be committed memory whose contents nothing needs any more.
     pub unsafe fn return_to_system(address: NonNull<u8>, size: usize) {
         // NB: As in discard().
-        if !is_whole_pages(address, size) {
+        let Some((address, size)) = whole_pages_within(address, size) else {
             return;
-        }
+        };
         #[cfg(any(target_os = "linux", target_os = "android"))]
         madvise(address, size, libc::MADV_DONTNEED, "madvise(MADV_DONTNEED)");
         // SAFETY: Forwarded from the caller.
@@ -147,21 +157,10 @@ mod platform {
 
     /// # Safety
     ///
-    /// The range must be committed memory that was discarded, or that mark_reusable() was called on.
+    /// The range must be committed memory that was discarded.
     pub unsafe fn reuse(address: NonNull<u8>, size: usize) {
         #[cfg(target_os = "macos")]
         madvise(address, size, libc::MADV_FREE_REUSE, "madvise(MADV_FREE_REUSE)");
-        #[cfg(not(target_os = "macos"))]
-        let _ = (address, size);
-    }
-
-    /// # Safety
-    ///
-    /// The range must be committed memory that holds nothing yet.
-    pub unsafe fn mark_reusable(address: NonNull<u8>, size: usize) {
-        // NB: So that reuse() pairs with this when the blocks of a new chunk are handed out.
-        #[cfg(target_os = "macos")]
-        madvise(address, size, libc::MADV_FREE_REUSABLE, "madvise(MADV_FREE_REUSABLE)");
         #[cfg(not(target_os = "macos"))]
         let _ = (address, size);
     }
@@ -171,8 +170,7 @@ mod platform {
 mod platform {
     use core::ptr::NonNull;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEM_RESET, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-        VirtualUnlock,
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
 
     pub fn reserve_zeroed(size: usize) -> Option<NonNull<u8>> {
@@ -208,7 +206,7 @@ mod platform {
     pub unsafe fn commit(address: NonNull<u8>, size: usize) {
         // SAFETY: The caller guarantees the range is reserved.
         let committed = unsafe { VirtualAlloc(address.as_ptr().cast(), size, MEM_COMMIT, PAGE_READWRITE) };
-        assert!(!committed.is_null(), "commit a chunk of the heap region");
+        assert!(!committed.is_null(), "commit pages of the heap region");
     }
 
     /// # Safety
@@ -218,22 +216,18 @@ mod platform {
 
     /// # Safety
     ///
-    /// The range must be committed memory whose contents nothing needs any more.
+    /// The range must consist of whole, committed blocks whose contents nothing needs any more.
     pub unsafe fn discard(address: NonNull<u8>, size: usize) {
-        // NB: DiscardVirtualMemory() validates its range with VirtualQuery(), which makes the kernel check every page in
-        //     the run of identical pages that starts at the block. All chunks are committed back to back in one
-        //     reservation, so that run is the whole committed heap. MEM_RESET drops the contents without that walk, and
-        //     VirtualUnlock() on pages that are not locked takes them out of the working set right away.
-        // SAFETY: The caller guarantees the contents are unused.
-        let reset = unsafe { VirtualAlloc(address.as_ptr().cast(), size, MEM_RESET, PAGE_READWRITE) };
-        assert!(!reset.is_null(), "VirtualAlloc(MEM_RESET) failed");
-        // SAFETY: As above.
-        unsafe { VirtualUnlock(address.as_ptr().cast(), size) };
+        // MEM_RESET leaves the process charged for every block it has ever used. Decommitting the pages keeps
+        // the block's address reserved for its pool, and reuse() commits them again before the next allocation.
+        // SAFETY: The range consists of whole, unused blocks aligned to page boundaries.
+        let decommitted = unsafe { VirtualFree(address.as_ptr().cast(), size, MEM_DECOMMIT) };
+        assert!(decommitted != 0, "VirtualFree(MEM_DECOMMIT) failed");
     }
 
     /// # Safety
     ///
-    /// The range must be committed memory whose contents nothing needs any more.
+    /// The range must consist of whole, committed blocks whose contents nothing needs any more.
     pub unsafe fn return_to_system(address: NonNull<u8>, size: usize) {
         // SAFETY: Forwarded from the caller.
         unsafe { discard(address, size) }
@@ -241,13 +235,11 @@ mod platform {
 
     /// # Safety
     ///
-    /// The range must be committed memory.
-    pub unsafe fn reuse(_address: NonNull<u8>, _size: usize) {}
-
-    /// # Safety
-    ///
-    /// The range must be committed memory.
-    pub unsafe fn mark_reusable(_address: NonNull<u8>, _size: usize) {}
+    /// The range must consist of blocks that discard() decommitted.
+    pub unsafe fn reuse(address: NonNull<u8>, size: usize) {
+        // SAFETY: The blocks are still reserved and nothing uses them yet.
+        unsafe { commit(address, size) }
+    }
 }
 
 pub fn reserve_zeroed(size: usize) -> Option<NonNull<u8>> {
@@ -295,12 +287,11 @@ pub unsafe fn populate(address: NonNull<u8>, size: usize) {
     unsafe { platform::populate(address, size) }
 }
 
-/// Lets the system take back the pages of a committed range when it runs short of memory. Until then, they keep their
-/// contents and cost no fault when they are written again.
+/// Gives up the pages of unused blocks. Where possible, the system keeps them until it runs short of memory.
 ///
 /// # Safety
 ///
-/// The range must be committed memory whose contents nothing needs any more.
+/// The range must consist of whole, committed blocks whose contents nothing needs any more.
 pub unsafe fn discard(address: NonNull<u8>, size: usize) {
     // SAFETY: Forwarded from the caller.
     unsafe { platform::discard(address, size) }
@@ -311,28 +302,18 @@ pub unsafe fn discard(address: NonNull<u8>, size: usize) {
 ///
 /// # Safety
 ///
-/// The range must be committed memory whose contents nothing needs any more.
+/// The range must consist of whole, committed blocks whose contents nothing needs any more.
 pub unsafe fn return_to_system(address: NonNull<u8>, size: usize) {
     // SAFETY: Forwarded from the caller.
     unsafe { platform::return_to_system(address, size) }
 }
 
-/// Tells the system that a range that discard() or mark_reusable() was called on is in use again.
+/// Makes discarded blocks usable again, recommitting their pages on Windows.
 ///
 /// # Safety
 ///
-/// The range must be committed memory.
+/// The range must consist of blocks previously given to discard() or return_to_system().
 pub unsafe fn reuse(address: NonNull<u8>, size: usize) {
     // SAFETY: Forwarded from the caller.
     unsafe { platform::reuse(address, size) }
-}
-
-/// Marks a freshly committed range as unused, so that reuse() pairs with it as it does with discard().
-///
-/// # Safety
-///
-/// The range must be committed memory that holds nothing yet.
-pub unsafe fn mark_reusable(address: NonNull<u8>, size: usize) {
-    // SAFETY: Forwarded from the caller.
-    unsafe { platform::mark_reusable(address, size) }
 }

@@ -6,7 +6,7 @@
 
 use core::cell::Cell;
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -50,7 +50,7 @@ impl<T> Must<T> for ThrowCompletionOr<T> {
 
 pub use libjs_abi::CompletionType;
 
-/// The [[Type]] of a completion as the bytecode encodes it, in the operands of IteratorClose and SetCompletionType.
+/// The [[Type]] of a completion as the bytecode encodes it, in the operands of IteratorClose.
 pub fn completion_type_from_bytecode(encoded: u8) -> CompletionType {
     match encoded {
         0 => CompletionType::Empty,
@@ -70,6 +70,13 @@ pub fn completion_type_from_bytecode(encoded: u8) -> CompletionType {
 pub struct Completion {
     completion_type: CompletionType, // [[Type]]
     value: Value,                    // [[Value]]
+}
+
+// SAFETY: The value is the only cell a completion reaches.
+unsafe impl crate::gc::visitor::Trace for Completion {
+    fn trace<'c>(&'c self, visitor: &mut crate::gc::visitor::Visitor<'c>) {
+        self.value.trace(visitor);
+    }
 }
 
 impl Completion {

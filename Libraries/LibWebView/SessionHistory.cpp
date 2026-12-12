@@ -298,7 +298,7 @@ static void for_each_document_state(Vector<NonnullRefPtr<CanonicalSessionHistory
     }
 }
 
-ErrorOr<void> TraversableSessionHistory::restore_from_ui_snapshot(Vector<Web::HTML::SessionHistoryEntryDescriptor> entries, Vector<i32> used_steps, size_t current_used_step_index, Function<Web::HTML::CrossProcessId()> allocate_cross_process_id, Vector<DocumentStateLocalFileRoot> const& local_file_roots_of_document_states)
+ErrorOr<void> TraversableSessionHistory::restore_from_ui_snapshot(Vector<Web::HTML::SessionHistoryEntryDescriptor> entries, Vector<i32> used_steps, size_t current_used_step_index, Function<Web::HTML::CrossProcessId()> allocate_cross_process_id, Vector<Web::HTML::CrossProcessId> const& document_states_holding_local_file_content)
 {
     TRY(validate_snapshot_is_restorable(entries, used_steps, current_used_step_index));
 
@@ -307,51 +307,18 @@ ErrorOr<void> TraversableSessionHistory::restore_from_ui_snapshot(Vector<Web::HT
     m_entries = TRY(entries_from_descriptors(entries));
     m_current_session_history_step = used_steps[current_used_step_index];
 
-    HashMap<Web::HTML::CrossProcessId, LocalFileRoot> restored_local_file_roots;
-    for (auto const& [id, root] : local_file_roots_of_document_states) {
+    HashTable<Web::HTML::CrossProcessId> restored_ids_holding_local_file_content;
+    for (auto id : document_states_holding_local_file_content) {
         if (auto restored_id = assigned_ids.get(id); restored_id.has_value())
-            restored_local_file_roots.set(*restored_id, root);
+            restored_ids_holding_local_file_content.set(*restored_id);
     }
-    if (!restored_local_file_roots.is_empty()) {
+    if (!restored_ids_holding_local_file_content.is_empty()) {
         for_each_document_state(m_entries, [&](CanonicalDocumentState& document_state) {
-            if (auto root = restored_local_file_roots.get(document_state.id); root.has_value())
-                document_state.local_file_root = *root;
+            if (restored_ids_holding_local_file_content.contains(document_state.id))
+                document_state.held_local_file_content = true;
         });
     }
     return {};
-}
-
-Optional<i32> TraversableSessionHistory::append_nested_history(CanonicalNavigable const& parent_navigable, CanonicalDocumentState& parent_document_state, Web::HTML::CrossProcessId child_navigable_id, NonnullRefPtr<CanonicalSessionHistoryEntry> history_entry)
-{
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#create-a-new-child-navigable
-    // Steps 2 to 6 of the session history traversal steps appended by "create a new child navigable".
-
-    // 2. Let parentNavigableEntries be the result of getting session history entries for parentNavigable.
-    auto parent_entries = get_session_history_entries(parent_navigable);
-    if (!parent_entries.has_value())
-        return {};
-
-    // 3. Let targetStepSHE be the first session history entry in parentNavigableEntries whose document state equals
-    //    parentDocState.
-    auto target_step_entry = parent_entries->find_if([&](auto const& entry) {
-        return entry->document_state.ptr() == &parent_document_state;
-    });
-    if (target_step_entry == parent_entries->end())
-        return {};
-
-    // 4. Set historyEntry's step to targetStepSHE's step.
-    // 5. Let nestedHistory be a new nested history whose id is navigable's id and entries list is « historyEntry ».
-    // 6. Append nestedHistory to parentDocState's nested histories.
-    auto target_step = (*target_step_entry)->step;
-    auto existing_nested_history = parent_document_state.nested_histories.find_if([&](auto const& existing_nested_history) {
-        return existing_nested_history.id == child_navigable_id;
-    });
-    if (existing_nested_history == parent_document_state.nested_histories.end()) {
-        history_entry->step = target_step;
-        parent_document_state.nested_histories.append({ .id = child_navigable_id, .entries = { move(history_entry) } });
-    }
-
-    return target_step;
 }
 
 bool TraversableSessionHistory::remove_nested_history(CanonicalNavigable const& parent_navigable, Web::HTML::CrossProcessId parent_document_state_id, Web::HTML::CrossProcessId child_navigable_id)
@@ -460,15 +427,15 @@ size_t TraversableSessionHistory::current_used_step_index() const
     return used_steps().find_first_index(get_the_used_step(m_current_session_history_step)).value();
 }
 
-Vector<DocumentStateLocalFileRoot> TraversableSessionHistory::local_file_roots_of_document_states() const
+Vector<Web::HTML::CrossProcessId> TraversableSessionHistory::document_states_holding_local_file_content() const
 {
-    Vector<DocumentStateLocalFileRoot> roots;
+    Vector<Web::HTML::CrossProcessId> ids;
     HashTable<Web::HTML::CrossProcessId> seen_ids;
     for_each_document_state(m_entries, [&](CanonicalDocumentState& document_state) {
-        if (document_state.local_file_root.has_value() && seen_ids.set(document_state.id) == HashSetResult::InsertedNewEntry)
-            roots.append({ document_state.id, *document_state.local_file_root });
+        if (document_state.held_local_file_content && seen_ids.set(document_state.id) == HashSetResult::InsertedNewEntry)
+            ids.append(document_state.id);
     });
-    return roots;
+    return ids;
 }
 
 Vector<Web::HTML::SessionHistoryEntryDescriptor> TraversableSessionHistory::entries() const
@@ -747,8 +714,8 @@ Vector<CanonicalNavigable&> TraversableSessionHistory::get_all_navigables_whose_
         if (!navigable->current_session_history_entry_is(*target_entry) || target_entry->document_state->reload_pending)
             results.append(*navigable);
 
-        // 3. If targetEntry's document is navigable's document, and targetEntry's document state's reload pending is
-        //    false, then extend navigablesToCheck with the child navigables of navigable.
+        // 3. If targetEntry's document is navigable's active document, and targetEntry's document state's reload
+        //    pending is false, then extend navigablesToCheck with the child navigables of navigable.
         if (navigable->active_document_is(*target_entry) && !target_entry->document_state->reload_pending) {
             for (auto const& child : navigable->children())
                 navigables_to_check.append(child.ptr());
@@ -777,8 +744,8 @@ Vector<Web::HTML::CrossProcessId> TraversableSessionHistory::get_all_navigables_
         if (!target_entry)
             continue;
 
-        // 2. If targetEntry's document is not navigable's document or targetEntry's document state's reload pending
-        //    is true, then append navigable to results.
+        // 2. If targetEntry's document is not navigable's active document or targetEntry's document state's reload
+        //    pending is true, then append navigable to results.
         if (!navigable->active_document_is(*target_entry) || target_entry->document_state->reload_pending) {
             results.append(navigable->id());
         }

@@ -19,10 +19,12 @@ use libwasm_engine::module::ImportDescription;
 use libwasm_engine::runtime::{ExternValue, Instance as CoreInstance, InstanceAddress};
 use libwasm_engine::types::{FuncType, GlobalType, HeapType, RefType, ValType};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::{Ref, Wrappable, wrap};
 use crate::bindings::realm_data::wrapper_world_of;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::with_call_context;
+use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
 use crate::web_assembly::builtins::{instantiate_a_builtin_set, instantiate_imported_strings, refers_to_a_builtin_set};
 use crate::web_assembly::errors::{WebAssemblyError, throw_webassembly_error};
 use crate::web_assembly::exported_function::{
@@ -31,13 +33,13 @@ use crate::web_assembly::exported_function::{
 use crate::web_assembly::global::Global;
 use crate::web_assembly::memory::Memory;
 use crate::web_assembly::module::Module;
+use crate::web_assembly::promise_integration::{create_a_suspending_function, wrapped_function_of_suspending};
 use crate::web_assembly::table::Table;
 use crate::web_assembly::tag::Tag;
 use crate::web_assembly::values::to_webassembly_value;
 use crate::web_assembly::{Agent, CompiledModule, EntityRef, throw_of_instantiation_error};
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Instance {
     // [[Instance]]
     instance: EntityRef<CoreInstance>,
@@ -61,14 +63,14 @@ impl EmbedderValue for Imports {
 
 // SAFETY: Visits the cell of every entity of the list.
 unsafe impl Trace for Imports {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         for &import in self.0.borrow().iter() {
             match import {
-                ExternValue::Function(address) => EntityRef(address).trace(visitor),
-                ExternValue::Table(address) => EntityRef(address).trace(visitor),
-                ExternValue::Memory(address) => EntityRef(address).trace(visitor),
-                ExternValue::Global(address) => EntityRef(address).trace(visitor),
-                ExternValue::Tag(address) => EntityRef(address).trace(visitor),
+                ExternValue::Function(address) => EntityRef(address).visit(visitor),
+                ExternValue::Table(address) => EntityRef(address).visit(visitor),
+                ExternValue::Memory(address) => EntityRef(address).visit(visitor),
+                ExternValue::Global(address) => EntityRef(address).visit(visitor),
+                ExternValue::Tag(address) => EntityRef(address).visit(visitor),
             }
         }
     }
@@ -248,32 +250,49 @@ pub(crate) fn read_the_imports(
         match &import.description {
             // 6.5. If externtype is of the form func functype,
             ImportDescription::Function(type_index) => {
-                // 6.5.1. If IsCallable(v) is false, throw a LinkError exception.
-                if !v.is_function() {
+                // NB: The steps of this branch are those of the JavaScript Promise Integration proposal,
+                //     https://webassembly.github.io/js-promise-integration/js-api/#read-the-imports
+                // 6.5.1. If IsCallable(v) is true,
+                let function = if v.is_function() {
+                    // 6.5.1.1. If v has a [[FunctionAddress]] internal slot, and therefore is an Exported Function,
+                    //     6.5.1.1.1. Let funcaddr be the value of v's [[FunctionAddress]] internal slot.
+                    // 6.5.1.2. Otherwise,
+                    //     6.5.1.2.1. Create a host function from v and functype, and let funcaddr be the result.
+                    exported_function_address(v.as_object()).unwrap_or_else(|| {
+                        create_host_function(
+                            vm,
+                            v.as_function(),
+                            function_type_in_store(vm, module, *type_index),
+                            imported_function_count,
+                        )
+                    })
+                }
+                // 6.5.2. Otherwise, if v has a [[WrappedFunction]] internal slot,
+                else if let Some(wrapped_function) = wrapped_function_of_suspending(v) {
+                    // 6.5.2.1. Let func be the value of v's [[WrappedFunction]] internal slot.
+                    // 6.5.2.2. Assert: IsCallable(func) is true.
+                    // 6.5.2.3. Create a suspending function from func and functype, and let funcaddr be the result.
+                    create_a_suspending_function(
+                        vm,
+                        wrapped_function,
+                        function_type_in_store(vm, module, *type_index),
+                        imported_function_count,
+                    )
+                }
+                // 6.5.3. Otherwise, throw a LinkError exception.
+                else {
                     let message = ErrorType::IsNotAEvaluatedFrom.message(&[
                         &v.to_utf16_string_without_side_effects(),
                         &"function",
                         &format!("[wasm import object][\"{}\"]", import.name),
                     ]);
                     return link_error(vm, &String::from_utf16_lossy(&message.to_utf16()));
-                }
+                };
 
-                // 6.5.2. If v has a [[FunctionAddress]] internal slot, and therefore is an Exported Function,
-                //     6.5.2.1. Let funcaddr be the value of v's [[FunctionAddress]] internal slot.
-                // 6.5.3. Otherwise,
-                //     6.5.3.1. Create a host function from v and functype, and let funcaddr be the result.
-                //     6.5.3.2. Let index be the number of external functions in imports. This value index is known as the index of the host function funcaddr.
-                let function = exported_function_address(v.as_object()).unwrap_or_else(|| {
-                    create_host_function(
-                        vm,
-                        v.as_function(),
-                        function_type_in_store(vm, module, *type_index),
-                        imported_function_count,
-                    )
-                });
-
-                // 6.5.4. Let externfunc be the external value func funcaddr.
-                // 6.5.5. Append externfunc to imports.
+                // 6.5.4. Let index be the number of external functions in imports. This value index is known as the
+                //        index of the host function funcaddr.
+                // 6.5.5. Let externfunc be the external value func funcaddr.
+                // 6.5.6. Append externfunc to imports.
                 imports.push(ExternValue::Function(function));
                 imported_function_count += 1;
             }
@@ -399,45 +418,47 @@ pub(crate) fn instantiate_the_core_of_a_webassembly_module(
 
 // https://webassembly.github.io/spec/js-api/#create-an-exports-object
 fn create_an_exports_object(vm: &Vm, realm: Gc<Realm>, instance: InstanceAddress) -> Gc<Object> {
-    let cx = CallContext::new(vm, realm);
-    let exports_object = Object::create(vm, realm, None);
-    let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::ENUMERABLE | Attribute::CONFIGURABLE);
+    with_call_context(vm, realm, |cx| {
+        let exports_object = Object::create(vm, realm, None);
+        let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::ENUMERABLE | Attribute::CONFIGURABLE);
 
-    // NB: Creating the object of an export may reach the store, so nothing of it stays borrowed across the loop.
-    let module = Agent::the(vm).store().instance(instance).module.clone();
-    for export in &module.exports {
-        let Some(value) = Agent::the(vm).store().instance(instance).export(&export.name) else {
-            continue;
-        };
-        let value = match value {
-            ExternValue::Function(function) => {
-                Value::from_object(create_exported_function(vm, realm, function).upcast::<Object>())
-            }
-            ExternValue::Global(global) => Value::from_object(wrap(&cx, Global::from_address(vm, global))),
-            ExternValue::Memory(memory) => Value::from_object(wrap(&cx, Memory::from_address(vm, memory))),
-            ExternValue::Table(table) => Value::from_object(wrap(&cx, Table::from_address(vm, table))),
-            ExternValue::Tag(tag) => Value::from_object(wrap(&cx, Tag::from_address(vm, realm, tag))),
-        };
-        exports_object.define_direct_property(
-            vm,
-            &PropertyKey::from(Utf16FlyString::from_utf8(&export.name)),
-            value,
-            attributes,
-        );
-    }
+        // NB: Creating the object of an export may reach the store, so nothing of it stays borrowed across the loop.
+        let module = Agent::the(vm).store().instance(instance).module.clone();
+        for export in &module.exports {
+            let Some(value) = Agent::the(vm).store().instance(instance).export(&export.name) else {
+                continue;
+            };
+            let value = match value {
+                ExternValue::Function(function) => {
+                    Value::from_object(create_exported_function(vm, realm, function).upcast::<Object>())
+                }
+                ExternValue::Global(global) => Value::from_object(wrap(cx, Global::from_address(vm, global))),
+                ExternValue::Memory(memory) => Value::from_object(wrap(cx, Memory::from_address(vm, memory))),
+                ExternValue::Table(table) => Value::from_object(wrap(cx, Table::from_address(vm, table))),
+                ExternValue::Tag(tag) => Value::from_object(wrap(cx, Tag::from_address(vm, realm, tag))),
+            };
+            exports_object.define_direct_property(
+                vm,
+                &PropertyKey::from(Utf16FlyString::from_utf8(&export.name)),
+                value,
+                attributes,
+            );
+        }
 
-    exports_object.set_integrity_level(vm, IntegrityLevel::Frozen).must();
-    exports_object
+        exports_object.set_integrity_level(vm, IntegrityLevel::Frozen).must();
+        exports_object
+    })
 }
 
 impl Instance {
     // https://webassembly.github.io/spec/js-api/#dom-instance-instance
-    pub(crate) fn construct(
-        cx: &mut CallContext,
+    pub(crate) fn construct<'w>(
+        cx: &mut BrandedCallContext<'w>,
         module_object: Ref<Module>,
-        import_object: Option<Gc<Object>>,
+        import_object: Option<world::Object<'w>>,
     ) -> WebIdlResult<Self> {
         let vm = cx.vm();
+        let import_object = import_object.map(world::Object::raw);
 
         // 1. Let builtinSetNames be moduleObject.[[BuiltinSets]].
         let builtin_set_names = module_object.builtin_sets();
@@ -472,13 +493,18 @@ impl Instance {
         self.instance.0
     }
 
+    /// The [[Exports]] object, of the realm that the instance was created in.
+    pub(crate) fn exports_object(&self) -> Gc<Object> {
+        self.exports
+    }
+
     // https://webassembly.github.io/spec/js-api/#dom-instance-exports
-    pub(crate) fn exports(&self, cx: &mut CallContext) -> WebIdlResult<Gc<Object>> {
+    pub(crate) fn exports<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
         let vm = cx.vm();
         assert!(
             wrapper_world_of(vm, cx.realm()) == wrapper_world_of(vm, self.exports.shape().realm()),
             "Reading a WebAssembly instance's exports from another world"
         );
-        Ok(self.exports)
+        Ok(Value::from_object(self.exports).to_world_value(cx))
     }
 }

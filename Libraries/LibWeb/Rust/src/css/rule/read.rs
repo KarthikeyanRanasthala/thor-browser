@@ -123,11 +123,6 @@ pub extern "C" fn rust_rule_view_property(view: &NativeRuleView<'_>) -> *const P
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_view_container(view: &NativeRuleView<'_>) -> *const ContainerConditionsData {
-    view.rule.container().map_or(std::ptr::null(), Arc::as_ptr)
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn rust_rule_view_descriptors(view: &NativeRuleView<'_>) -> *mut FfiDescriptorBlock {
     Box::into_raw(Box::new(FfiDescriptorBlock::new(view.rule.descriptors().unwrap())))
 }
@@ -164,12 +159,10 @@ pub extern "C" fn rust_rule_view_import_media(view: &NativeRuleView<'_>) -> *mut
     Box::into_raw(Box::new(media))
 }
 
-/// Materialize a facade's import rule, including one first exposed after detachment.
-///
-/// # Safety
-/// Identity must identify this import, and media must be its loading state.
+/// Materialize a facade's import rule, including one first exposed after detachment. `identity` must identify this
+/// import, and `media` must be its loading state.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_rule_materialize_import(
+pub extern "C" fn rust_rule_materialize_import(
     identity: u64,
     data: crate::css::ffi_support::ArcRef<'_, ImportRuleData>,
     media: &MediaList,
@@ -203,32 +196,6 @@ pub extern "C" fn rust_rule_view_font_feature_values(view: &NativeRuleView<'_>) 
     Arc::into_raw(data)
 }
 
-/// # Safety
-/// The callback must not mutate the graph or retain borrowed name text.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_rule_view_name(
-    view: &NativeRuleView<'_>,
-    context: *mut std::ffi::c_void,
-    visit: unsafe extern "C" fn(*mut std::ffi::c_void, *const u16, usize),
-) {
-    let name = view.rule.definition_name().unwrap();
-    unsafe {
-        visit(context, name.units().as_ptr(), name.units().len());
-    }
-}
-
-/// The declarations of a `@position-try` rule, retained for the caller.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_view_position_try_declarations(
-    view: &NativeRuleView<'_>,
-) -> *const crate::css::declaration_block::DeclarationBlockHeader {
-    assert!(view.rule.rule_type() == NativeRuleType::PositionTry);
-    view.rule.position_try_declarations().map_or(
-        std::ptr::null(),
-        crate::css::declaration_block::SharedDeclarationBlock::into_raw,
-    )
-}
-
 impl NativeRuleView<'_> {
     /// Each keyframe block of the `@keyframes` rule this views: its keys and its declarations.
     pub(crate) fn for_each_keyframe(&self, mut visit: impl FnMut(&[f64], SharedDeclarationBlock)) {
@@ -249,6 +216,7 @@ impl<'a> RuleRef<'a> {
             | NativeRuleType::Supports
             | NativeRuleType::Container
             | NativeRuleType::Scope
+            | NativeRuleType::StartingStyle
             | NativeRuleType::LayerBlock => self
                 .visit_children(&mut |child| {
                     if child.change_needs_style_environment_bump() {
@@ -265,7 +233,8 @@ impl<'a> RuleRef<'a> {
             | NativeRuleType::FontFace
             | NativeRuleType::Function
             | NativeRuleType::CounterStyle
-            | NativeRuleType::FontFeatureValues => false,
+            | NativeRuleType::FontFeatureValues
+            | NativeRuleType::FontPaletteValues => false,
             _ => true,
         }
     }
@@ -287,6 +256,7 @@ impl<'a> RuleRef<'a> {
                 | RulePayload::FunctionDeclarations(block)
                 | RulePayload::Page { descriptors: block, .. } => Some(block.data()),
                 RulePayload::CounterStyle(rule) => Some(rule.descriptors()),
+                RulePayload::FontPaletteValues(rule) => Some(rule.descriptors()),
                 _ => None,
             },
             Self::Shared(rule, _) => rule.descriptors(),
@@ -357,6 +327,7 @@ impl<'a> RuleRef<'a> {
                 RulePayload::Property(property) => Some(property.name.clone()),
                 RulePayload::Keyframes(name) => Some(name.borrow().clone()),
                 RulePayload::CounterStyle(rule) => Some(rule.name()),
+                RulePayload::FontPaletteValues(rule) => Some(rule.name()),
                 RulePayload::PositionTry { name, .. } => Some(name.clone()),
                 _ => None,
             },
@@ -601,7 +572,7 @@ pub unsafe extern "C" fn rust_rule_list_visit_font_rules(
     let _ = list.visit_descendant_rules(&mut |rule| {
         if matches!(
             rule.rule_type(),
-            NativeRuleType::FontFace | NativeRuleType::FontFeatureValues
+            NativeRuleType::FontFace | NativeRuleType::FontFeatureValues | NativeRuleType::FontPaletteValues
         ) {
             unsafe {
                 visit(context, &NativeRuleView { rule, containers: &[] });

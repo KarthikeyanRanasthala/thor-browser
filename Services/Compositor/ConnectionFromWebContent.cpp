@@ -5,7 +5,6 @@
  */
 
 #include <AK/Debug.h>
-#include <AK/Math.h>
 #include <Compositor/ConnectionFromWebContent.h>
 #include <LibGfx/ColorSpace.h>
 #include <LibWebCommon/Page/InputEvent.h>
@@ -18,6 +17,15 @@ ConnectionFromWebContent::ConnectionFromWebContent(NonnullOwnPtr<IPC::Transport>
     , m_web_content_client_id(m_compositor_state->register_web_content_client(*this))
     , m_canvas_host(m_compositor_state->skia_backend_context(), m_compositor_state->canvas_surface_registry(), m_video_frame_holds)
 {
+    set_message_readiness_check([this](IPC::Message const& message) {
+        return m_compositor_state->is_web_content_message_ready(m_web_content_client_id, message.message_id());
+    });
+}
+
+void ConnectionFromWebContent::did_parse_raw_message(IPC::RawMessage& message)
+{
+    if (message.endpoint_magic() == CompositorWebContentServerEndpoint::static_magic())
+        m_compositor_state->prepare_message_from_web_content(m_web_content_client_id, message);
 }
 
 void ConnectionFromWebContent::die()
@@ -51,14 +59,10 @@ void ConnectionFromWebContent::install_render_clock_channel(IPC::TransportHandle
     }
     // A new channel replaces the one before it, whose requests were for the contexts the process armed then.
     m_render_clock_connection = RenderClockConnection::construct(transport_or_error.release_value(), client_id());
-    m_render_clock_connection->on_request_clock_tick = [this](Web::CompositorContextId context_id, double maximum_frames_per_second) {
-        if (!context_is_owned_by_this_connection(context_id))
-            return;
-        if (!isfinite(maximum_frames_per_second) || maximum_frames_per_second <= 0) {
-            did_misbehave("WebContent sent an invalid maximum clock tick rate");
-            return;
-        }
-        m_compositor_state->request_clock_tick(context_id, maximum_frames_per_second);
+    m_render_clock_connection->on_raw_message = [this](IPC::RawMessage& message) {
+        auto outcome = m_compositor_state->handle_message_from_render_clock(web_content_client_id(), message);
+        if (outcome.misbehavior.has_value())
+            did_misbehave(outcome.misbehavior->characters());
     };
 }
 
@@ -197,11 +201,6 @@ void ConnectionFromWebContent::notify_compositor_lost()
     async_did_lose_compositor();
 }
 
-void ConnectionFromWebContent::post_message_to_web_content(IPC::MessageBuffer& buffer)
-{
-    (void)post_message(buffer);
-}
-
 void ConnectionFromWebContent::post_message_to_render_clock(IPC::MessageBuffer& buffer)
 {
     if (m_render_clock_connection)
@@ -231,42 +230,6 @@ bool ConnectionFromWebContent::context_is_owned_by_this_connection(Web::Composit
     }
 
     VERIFY_NOT_REACHED();
-}
-
-void ConnectionFromWebContent::request_rendering_opportunity(Web::CompositorContextId context_id, double maximum_frames_per_second)
-{
-    if (!context_is_owned_by_this_connection(context_id))
-        return;
-    if (!isfinite(maximum_frames_per_second) || maximum_frames_per_second <= 0) {
-        did_misbehave("WebContent sent an invalid maximum frame rate");
-        return;
-    }
-    m_compositor_state->request_rendering_opportunity(context_id, maximum_frames_per_second);
-}
-
-void ConnectionFromWebContent::hurry_rendering_opportunity(Web::CompositorContextId context_id)
-{
-    if (!context_is_owned_by_this_connection(context_id))
-        return;
-    m_compositor_state->hurry_rendering_opportunity(context_id);
-}
-
-void ConnectionFromWebContent::set_parent_context(Web::CompositorContextId context_id, Optional<Web::CompositorContextId> parent_context_id)
-{
-    if (!context_is_owned_by_this_connection(context_id))
-        return;
-    if (parent_context_id.has_value() && !m_compositor_state->context_can_be_nested_in(context_id, *parent_context_id)) {
-        did_misbehave("WebContent nested a compositor context that cannot be nested");
-        return;
-    }
-    m_compositor_state->set_parent_context(context_id, parent_context_id);
-}
-
-void ConnectionFromWebContent::stop_presenting_to_client(Web::CompositorContextId context_id)
-{
-    if (!context_is_owned_by_this_connection(context_id))
-        return;
-    m_compositor_state->stop_presenting_to_client(context_id);
 }
 
 void ConnectionFromWebContent::destroy_context(Web::CompositorContextId context_id)
@@ -346,48 +309,19 @@ Messages::CompositorWebContentServer::GetPlaceholderCanvasPixelsResponse Connect
     return { move(result.pixels), result.origin_clean };
 }
 
-void ConnectionFromWebContent::placeholder_canvas_committed(Compositing::CanvasId canvas_id, Gfx::IntSize size, bool origin_clean)
-{
-    async_placeholder_canvas_committed(canvas_id, size, origin_clean);
-}
-
-void ConnectionFromWebContent::viewport_size_updated(Web::CompositorContextId context_id, Gfx::IntSize viewport_size, double device_pixel_ratio, Compositing::WindowResizingInProgress window_resize_in_progress)
-{
-    if (!context_is_owned_by_this_connection(context_id))
-        return;
-    if (!isfinite(device_pixel_ratio) || device_pixel_ratio <= 0) {
-        did_misbehave("WebContent sent an invalid device pixel ratio");
-        return;
-    }
-    m_compositor_state->viewport_size_updated(context_id, viewport_size, device_pixel_ratio, window_resize_in_progress);
-}
-
-void ConnectionFromWebContent::present_frame(Web::CompositorContextId context_id, Gfx::IntRect viewport_rect)
-{
-    if (!context_is_owned_by_this_connection(context_id))
-        return;
-    m_compositor_state->present_frame(context_id, viewport_rect);
-}
-
-void ConnectionFromWebContent::prepare_remote_descendants_for_screenshot(Web::CompositorContextId context_id, u64 request_id)
-{
-    if (!context_is_owned_by_this_connection(context_id)) {
-        async_remote_descendants_prepared_for_screenshot(request_id);
-        return;
-    }
-    m_compositor_state->prepare_remote_descendants_for_screenshot(*this, context_id, request_id);
-}
-
 void ConnectionFromWebContent::did_paint_contexts_for_screenshot(u64 preparation_id)
 {
     m_compositor_state->did_paint_contexts_for_screenshot(*this, preparation_id);
 }
 
-void ConnectionFromWebContent::request_screenshot(Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap)
+void ConnectionFromWebContent::prepare_remote_descendants_for_screenshot(Compositing::ScreenshotRequestId request_id, Web::CompositorContextId context_id)
 {
-    if (!context_is_owned_by_this_connection(context_id))
-        return;
-    m_compositor_state->request_screenshot(*this, context_id, request_id, move(target_bitmap));
+    m_compositor_state->prepare_remote_descendants_for_screenshot(*this, request_id, context_id);
+}
+
+void ConnectionFromWebContent::screenshot_frame_ready(Compositing::ScreenshotRequestId request_id, Web::CompositorContextId context_id, Gfx::IntSize size, Gfx::IntPoint origin)
+{
+    m_compositor_state->screenshot_frame_ready(*this, request_id, context_id, size, origin);
 }
 
 }

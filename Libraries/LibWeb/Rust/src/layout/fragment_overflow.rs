@@ -242,7 +242,7 @@ fn inline_box_unions(
         }
         let physical_piece = crate::layout::inline_content::InlineBoxPieceRecord {
             present_edges: plane.piece_present_edges(piece),
-            ..*piece
+            ..piece.clone()
         };
         unite(
             &mut padding_union,
@@ -384,7 +384,8 @@ pub(crate) fn scrollable_overflow_of<'link>(
         let Some(child_row) = GeometryRead::node(arena, child_node) else {
             continue;
         };
-        if !node_facts::kind_is_box(child_row.kind()) {
+        // NB: The SVG boxes a box outside SVG content contains are those of an SVG resource it references.
+        if !node_facts::kind_is_box(child_row.kind()) || node_facts::kind_is_svg_box(child_row.kind()) {
             continue;
         }
 
@@ -399,7 +400,7 @@ pub(crate) fn scrollable_overflow_of<'link>(
         if child_position == positioning::FIXED {
             continue;
         }
-        if link.placement.shown_as.facts.is_invisible_for_line_clamp
+        if link.placement.is_invisible_for_line_clamp()
             && !hidden_content_is_scrollable_overflow(arena, fragment, child_node)
         {
             continue;
@@ -431,7 +432,7 @@ pub(crate) fn scrollable_overflow_of<'link>(
         if box_is_scroll_container && (child_is_in_flow || child_is_floating) {
             let mut normal_flow_border_box = untransformed_child_border_box;
             if child_position == positioning::RELATIVE {
-                let inset = link.placement.insets;
+                let inset = link.placement.insets();
                 normal_flow_border_box = normal_flow_border_box.translated(-inset.left, -inset.top);
             }
             // INTEROP: The edges of in-flow and floated content, after which the container's end padding comes,
@@ -466,15 +467,14 @@ pub(crate) fn scrollable_overflow_of<'link>(
                     //     what that flow collapsed there, not the box's own: The margins of the box's contents that
                     //     collapse through its block end count too, and those that collapse through the box itself
                     //     count once.
-                    let [top, right, bottom, left] =
-                        match link.placement.shown_as.facts.block_end_margin_collapsed_in_flow {
-                            Some(block_end_margin) => {
-                                let mut margins = [top, right, bottom, left];
-                                margins[container_frame.physical_side(Side::Bottom) as usize] = block_end_margin;
-                                margins
-                            }
-                            None => [top, right, bottom, left],
-                        };
+                    let [top, right, bottom, left] = match link.placement.block_end_margin_collapsed_in_flow() {
+                        Some(block_end_margin) => {
+                            let mut margins = [top, right, bottom, left];
+                            margins[container_frame.physical_side(Side::Bottom) as usize] = block_end_margin;
+                            margins
+                        }
+                        None => [top, right, bottom, left],
+                    };
                     let (left, right) = if overflow_directions.horizontal_axis_is_positive {
                         (left.max(zero), right.max(-border_box.width))
                     } else {
@@ -519,30 +519,13 @@ pub(crate) fn scrollable_overflow_of<'link>(
         if !child_is_absolutely_positioned {
             child_border_box = clip_in_flow(child_border_box);
         }
-        // INTEROP: Chrome and Firefox retain reachable overflow in each axis independently, even when
-        //          the border box lies wholly in the other axis's unreachable region.
-        let wholly_in_unreachable_horizontal_axis = if overflow_directions.horizontal_axis_is_positive {
-            child_border_box.right() < own.padding_box.x
-        } else {
-            child_border_box.x > own.padding_box.right()
-        };
-        let wholly_in_unreachable_vertical_axis = if overflow_directions.vertical_axis_is_positive {
-            child_border_box.bottom() < own.padding_box.y
-        } else {
-            child_border_box.y > own.padding_box.bottom()
-        };
-        if wholly_in_unreachable_horizontal_axis && wholly_in_unreachable_vertical_axis {
-            continue;
-        }
-
+        // NB: A border box wholly in the unreachable scrollable overflow region of an axis only extends that region,
+        //     which is clipped away below, so it needs no filter here. The scrollable overflow of its contents still
+        //     counts wherever it reaches.
         // Border boxes with zero area do not affect the scrollable overflow area.
         if !child_border_box.is_empty() {
-            if !wholly_in_unreachable_horizontal_axis {
-                scrollable_overflow_rect.unite_horizontally(child_border_box);
-            }
-            if !wholly_in_unreachable_vertical_axis {
-                scrollable_overflow_rect.unite_vertically(child_border_box);
-            }
+            scrollable_overflow_rect.unite_horizontally(child_border_box);
+            scrollable_overflow_rect.unite_vertically(child_border_box);
         }
 
         // - The scrollable overflow areas of all of the above boxes (including zero-area boxes and accounting for
@@ -569,10 +552,10 @@ pub(crate) fn scrollable_overflow_of<'link>(
                 child_scrollable_overflow = clip_in_flow(child_scrollable_overflow);
             }
             if !child_scrollable_overflow.is_empty() {
-                if child_overflow_x == overflow::VISIBLE && !wholly_in_unreachable_horizontal_axis {
+                if child_overflow_x == overflow::VISIBLE {
                     scrollable_overflow_rect.unite_horizontally(child_scrollable_overflow);
                 }
-                if child_overflow_y == overflow::VISIBLE && !wholly_in_unreachable_vertical_axis {
+                if child_overflow_y == overflow::VISIBLE {
                     scrollable_overflow_rect.unite_vertically(child_scrollable_overflow);
                 }
             }
@@ -640,10 +623,44 @@ pub(crate) fn scrollable_overflow_of<'link>(
         has_scrollable_overflow = !own.padding_box.contains_rect(scrollable_overflow_rect) && box_is_scroll_container;
     }
 
+    if box_is_scroll_container {
+        scrollable_overflow_rect = without_overflow_that_rounds_away(
+            scrollable_overflow_rect,
+            own.padding_box,
+            style.map_or(1.0, |style| f64::from(style.effective_zoom())),
+        );
+        has_scrollable_overflow = !own.padding_box.contains_rect(scrollable_overflow_rect);
+    }
+
     FragmentScrollableOverflow {
         rect_relative_to_padding_box: scrollable_overflow_rect,
         has_scrollable_overflow,
     }
+}
+
+/// `overflow` with each edge that passes `scrollport` by too little to change the scroll size, once both are unzoomed
+/// and rounded to whole pixels, pulled back to the scrollport's edge. So, a fraction of a pixel of overflow leaves
+/// nothing to scroll.
+fn without_overflow_that_rounds_away(overflow: CssPixelRect, scrollport: CssPixelRect, zoom: f64) -> CssPixelRect {
+    let rounds_away =
+        |extent: CssPixels, size: CssPixels| extent.scaled(1.0 / zoom).round() <= size.scaled(1.0 / zoom).round();
+    let mut left = overflow.left();
+    let mut right = overflow.right();
+    let mut top = overflow.top();
+    let mut bottom = overflow.bottom();
+    if right > scrollport.right() && rounds_away(right - scrollport.left(), scrollport.width) {
+        right = scrollport.right();
+    }
+    if left < scrollport.left() && rounds_away(scrollport.right() - left, scrollport.width) {
+        left = scrollport.left();
+    }
+    if bottom > scrollport.bottom() && rounds_away(bottom - scrollport.top(), scrollport.height) {
+        bottom = scrollport.bottom();
+    }
+    if top < scrollport.top() && rounds_away(scrollport.bottom() - top, scrollport.height) {
+        top = scrollport.top();
+    }
+    CssPixelRect::new(left, top, right - left, bottom - top)
 }
 
 /// The boxes whose committed links a box other than their containing block holds, by the containing block they were
@@ -758,8 +775,6 @@ impl LayoutNodeArena {
         link: &FragmentLink,
         fragment_index: u32,
     ) -> Vec<FragmentLink> {
-        let mut met = crate::fast_hash::FastSet::default();
-        let mut contained = Vec::new();
         let holder_fragment = self
             .committed_link_holder(node)
             .map(|(holder, _)| holder)
@@ -770,6 +785,12 @@ impl LayoutNodeArena {
             })
             .map(|holder_link| holder_link.fragment)
             .filter(|holder_fragment| holder_fragment.outer_links != OuterLinks::None);
+        let held_apart = self.links_held_apart_from_their_containing_blocks.held_apart_from(node);
+        if link.fragment.children.is_empty() && holder_fragment.is_none() && held_apart.is_empty() {
+            return Vec::new();
+        }
+        let mut met = crate::fast_hash::FastSet::default();
+        let mut contained = Vec::new();
         let links_held_beside = holder_fragment
             .iter()
             .flat_map(|holder_fragment| holder_fragment.children.iter())
@@ -778,12 +799,7 @@ impl LayoutNodeArena {
         let candidates = contained_links(&link.fragment)
             .map(|contained_link| contained_link.fragment.node)
             .chain(links_held_beside)
-            .chain(
-                self.links_held_apart_from_their_containing_blocks
-                    .held_apart_from(node)
-                    .iter()
-                    .copied(),
-            );
+            .chain(held_apart.iter().copied());
         for candidate in candidates {
             if met.insert(candidate)
                 && self.slot_is_live(candidate)

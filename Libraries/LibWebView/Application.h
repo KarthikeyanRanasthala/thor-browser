@@ -9,12 +9,14 @@
 #include <AK/ByteBuffer.h>
 #include <AK/ByteString.h>
 #include <AK/Function.h>
+#include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/JsonValue.h>
 #include <AK/LexicalPath.h>
 #include <AK/NonnullRawPtr.h>
 #include <AK/Optional.h>
 #include <AK/Variant.h>
+#include <AK/WeakPtr.h>
 #include <LibCompositing/Forward.h>
 #include <LibCompositing/Types.h>
 #include <LibCore/AnonymousBuffer.h>
@@ -25,8 +27,10 @@
 #include <LibDatabase/Forward.h>
 #include <LibDevTools/DevToolsDelegate.h>
 #include <LibDevTools/Forward.h>
+#include <LibGfx/DrmRenderNode.h>
 #include <LibGfx/GpuDeviceIdentity.h>
 #include <LibGfx/Point.h>
+#include <LibGfx/ShareableBitmap.h>
 #include <LibGfx/Size.h>
 #include <LibIPC/Forward.h>
 #include <LibMain/Main.h>
@@ -46,6 +50,7 @@
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/Page/PageId.h>
+#include <LibWebCommon/WebDriver/Response.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowserProcess.h>
 #include <LibWebView/BrowsingSession.h>
@@ -53,7 +58,6 @@
 #include <LibWebView/ExternalURLHandler.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/Forward.h>
-#include <LibWebView/LocalFileRoot.h>
 #include <LibWebView/MediaSessionCoordinator.h>
 #include <LibWebView/Options.h>
 #include <LibWebView/PlatformFeatureDecisions.h>
@@ -97,7 +101,6 @@ public:
 
     static Settings& settings() { return *the().m_settings; }
     static Profile const& profile() { return *the().m_profile; }
-    static LocalFileGrantPolicy const& local_file_grant_policy() { return the().m_local_file_grant_policy; }
     BrowserProcess& browser_process() { return *m_browser_process; }
     bool should_exit_after_profile_coordination() const { return m_should_exit_after_profile_coordination; }
     // Whether the process exits because a browser is running for the profile, but does not take what we were asked to
@@ -116,10 +119,52 @@ public:
 
     Translator* translator() { return m_translator.ptr(); }
     void set_translator(OwnPtr<Translator>);
-    MicrophoneAuthorizer& microphone_authorizer();
+    CaptureAuthorizer& capture_authorizer();
     DefaultBrowser& default_browser();
     static FontService& font_service() { return *the().m_font_service; }
     static FontServiceHost& font_service_host() { return *the().m_font_service_host; }
+    static ExtensionRegistry& extension_registry() { return *the().m_extension_registry; }
+    // Loads the extension in the directory, which must be an absolute path, and starts its background page.
+    ErrorOr<NonnullRefPtr<Extension>, String> load_extension(StringView directory);
+    // Stops the extension with the ID: its popups and the tabs that show its pages close, without a prompt to unload,
+    // its ports, messages and listeners go away, and requests that wait for it go on as if it had none. A tab that is
+    // still on its way to a page of the extension stays, and the load of that page fails, as for any page of an
+    // extension that is not loaded. Its pages in frames of other pages stay, as do its content scripts in their
+    // documents, but none of them can use its API any more. Its UUID and the storage it keeps stay.
+    ErrorOr<void, String> unload_extension(StringView id);
+    // Unloads the extension with the ID and loads it again from where it loaded, as runtime.reload() asks.
+    ErrorOr<void, String> reload_extension(StringView id);
+    // The directory of the extension with the name that tests load, if this browser runs tests.
+    virtual Optional<ByteString> test_extension_directory(StringView) const { return {}; }
+    // Loads the extension in the directory as a new one, see ExtensionRegistry::load_with_new_id_for_testing().
+    ErrorOr<NonnullRefPtr<Extension>, String> load_extension_with_new_id_for_testing(StringView directory);
+
+    // Installs the extension in the packed file at the path, which the user picked, once the user accepts the prompt
+    // that this has the UI show. Nothing is copied into the profile for good or loaded before then.
+    void begin_extension_install(StringView path);
+    void answer_extension_install(u64 request_id, bool accepted);
+    // Enables, disables or removes an extension that the user installed, which loads or unloads it at once. What cannot
+    // take effect at once, as in a browser that does not own the profile, does at the next start, which the UI tells.
+    void set_installed_extension_enabled(StringView id, bool enabled);
+    void remove_installed_extension(StringView id);
+
+    // Opens the popup of the toolbar button of the extension with the ID, as part of the tab of the view, and closes the
+    // one that the tab had open. See ExtensionPopup.h.
+    ErrorOr<void, String> open_extension_popup(ViewImplementation& owner_view, StringView extension_id);
+    // The URL of the popup that open_extension_popup() would open, or why it would not.
+    ErrorOr<URL::URL, String> extension_popup_url(ViewImplementation const& owner_view, StringView extension_id) const;
+    void close_extension_popup(u64 owner_view_id);
+    void close_all_extension_popups();
+    ExtensionPopup* extension_popup_of_tab(u64 owner_view_id);
+    ExtensionPopup* extension_popup_with_view(u64 view_id);
+    // Whether the popup that the view shows may show the URL, which only a page of its extension is.
+    bool extension_popup_may_show(u64 view_id, URL::URL const&);
+    // For tests: the popup of the tab as JSON, "null" with none open, and a call back once that is no longer the state
+    // given, which a change to the popup checks for.
+    String extension_popup_state_for_testing(ViewImplementation const& owner_view);
+    void when_extension_popup_state_changes_for_testing(ViewImplementation const& owner_view, String state, Function<void(String)>);
+    void extension_popup_state_may_have_changed(u64 owner_view_id);
+    void view_will_be_destroyed(u64 view_id);
     JsonValue const& site_compatibility_data() const { return m_site_compatibility_data; }
     bool blocks_pop_ups() const { return m_blocks_pop_ups; }
     ErrorOr<void> reload_site_compatibility_data();
@@ -156,6 +201,9 @@ public:
     virtual bool platform_scrollbar_track_press_jumps() const { return false; }
     // Tells the compositor of a change to what platform_scrollbar_track_press_jumps() returns.
     void platform_scrollbar_track_press_behavior_changed();
+    // Returns true if the system scrollbar preference uses always-visible scrollbars.
+    virtual bool platform_scrollbars_always_shown() const { return false; }
+    void platform_scrollbar_visibility_changed();
     // Returns true if the platform's settings ask for less motion, which pages see while the motion preference is Auto.
     virtual bool platform_prefers_reduced_motion() const { return false; }
     // Tells every page of a change to what platform_prefers_reduced_motion() returns.
@@ -173,6 +221,16 @@ public:
     virtual Vector<u64> platform_presentation_drm_format_modifiers() const { return {}; }
 
     virtual OwnPtr<PictureInPictureWindow> create_picture_in_picture_window(WebContentPage& requesting_page, CanonicalTraversable&, Gfx::IntSize video_size);
+    virtual OwnPtr<ExtensionPopup> create_extension_popup(ViewImplementation& owner_view, String extension_id);
+    // An extension was loaded.
+    virtual void extensions_did_change() { }
+    // Asks the user whether to install the extension, which the UI answers with answer_extension_install(). A browser
+    // without a UI installs nothing.
+    virtual void show_extension_install_prompt(ExtensionInstallPrompt const&);
+    // Tells the user what became of an install or another change to the installed extensions, or why it failed.
+    virtual void show_extension_notice(String const& title, String const& text);
+    // Has the UI ask the user for a packed extension to install.
+    virtual void choose_extension_to_install() { }
 
     // The platform's notification support; the NotificationManager asks once, the first time a page shows one.
     virtual NonnullOwnPtr<NotificationBackend> create_notification_backend();
@@ -185,6 +243,7 @@ public:
     void appearance_changed(Badge<ApplicationSettingsObserver>);
     void tab_settings_changed(Badge<ApplicationSettingsObserver>);
     void languages_changed(Badge<ApplicationSettingsObserver>);
+    void global_privacy_control_changed(Badge<ApplicationSettingsObserver>);
 
     // The spoofing choices in effect: what every page and worker reports from its navigator.
     String user_agent_string() const;
@@ -200,6 +259,8 @@ public:
     void permissions_changed(Badge<ApplicationPermissionManagerObserver>, PermissionManager const&);
 
     bool content_blocking_enabled() const;
+    // The canonical hosts of the sites the user turned content blocking off for.
+    HashTable<String> sites_without_content_blocking() const;
     bool has_content_blocking_rules() const;
     void apply_content_blocking_policy(WebContentPage&);
     void content_blocker_settings_changed(Badge<ApplicationSettingsObserver>);
@@ -233,6 +294,7 @@ public:
     static ProcessManager& process_manager() { return *the().m_process_manager; }
 #if defined(AK_OS_WINDOWS)
     static IPC::HandleBrokerServer& handle_broker_server() { return *the().m_handle_broker_server; }
+    static HelperOutputRelay& helper_output_relay() { return *the().m_helper_output_relay; }
 #endif
 
 #if defined(AK_OS_MACOS)
@@ -265,6 +327,7 @@ public:
     Web::HTML::CrossProcessId allocate_ui_process_cross_process_id();
 
     void reset_private_browsing_session();
+    bool another_private_session_is_current(BrowsingSession const&) const;
 
     virtual void notify_webdriver_window_created(String const& handle);
     void notify_webdriver_window_closed(String const& handle);
@@ -274,6 +337,9 @@ public:
     void update_webdriver_session_config(Badge<WebDriverBrowserConnection>, Function<void(WebDriverSessionConfig&)> update);
     Optional<u64> webdriver_page_load_timeout() const;
     void complete_webdriver_content_command(u64 command_id, Web::WebDriver::Response);
+    // The command takes a screenshot with the request it is sent with, and is answered once both the Compositor and the
+    // process have answered.
+    Compositing::ScreenshotRequestId begin_webdriver_screenshot_command(u64 command_id, String name, WebContentPage&);
 
     Web::CompositorContextId allocate_compositor_context_id();
     ErrorOr<void> connect_web_content_to_compositor(WebContentClient&);
@@ -283,12 +349,13 @@ public:
     ErrorOr<IPC::TransportHandle> connect_new_compositor_canvas_client();
     // Counts the Compositor processes that were launched, so that a client can tell which one it is connected to.
     u64 compositor_generation() const { return m_compositor_generation; }
+    size_t compositor_restart_count() const { return m_compositor_restart_count; }
     void register_compositor_context(WebContentClient&, Web::CompositorContextId, Optional<Web::PageId> page_id);
     ErrorOr<void> try_register_compositor_context(WebContentClient&, Web::CompositorContextId, Optional<Web::PageId> page_id);
     void update_compositor_viewport(Web::CompositorContextId, Gfx::IntSize viewport_size, double device_pixel_ratio, Compositing::WindowResizingInProgress = Compositing::WindowResizingInProgress::No);
     void update_compositor_ui_overlays(Web::CompositorContextId, Compositing::UIOverlays const&);
     void update_compositor_high_dynamic_range_surfaces();
-    void update_compositor_display_metadata(Web::CompositorContextId, Optional<u64> display_id, double refresh_rate);
+    void update_compositor_display_metadata(Web::CompositorContextId, Optional<u64> display_id, double refresh_rate, Optional<float> high_dynamic_range_headroom);
     void update_compositor_context_visibility(Web::CompositorContextId, Web::HTML::VisibilityState);
     void update_compositor_context_presents_from_cpu_memory(Web::CompositorContextId, bool);
     void update_compositor_context_scales_frames_to_fit(Web::CompositorContextId, bool);
@@ -306,6 +373,11 @@ public:
     void await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize);
     void commit_synchronized_resize(u64 remote_layer_id, u64 token);
     void take_frame_snapshot(Web::CompositorContextId, Function<void(Optional<Gfx::ShareableBitmap>)>);
+    // Asks the Compositor for a screenshot that the page names the context and area of once it is sent the request. The
+    // callback is called once the Compositor answers, or the page's process says it won't name them, or goes away.
+    Compositing::ScreenshotRequestId request_screenshot(WebContentPage&, Function<void(Optional<Gfx::ShareableBitmap>)>);
+    void cancel_screenshot(Compositing::ScreenshotRequestId);
+    void web_content_did_cancel_screenshot(WebContentClient&, Compositing::ScreenshotRequestId);
     bool handle_and_dispatch_key_event_in_compositor(Web::CompositorContextId, Web::KeyEvent const&, bool allow_keyboard_scroll);
     bool handle_and_dispatch_pinch_event_in_compositor(Web::CompositorContextId, Web::PinchEvent const&);
     bool handle_and_dispatch_mouse_event_in_compositor(Web::CompositorContextId, Web::MouseEvent const&);
@@ -314,11 +386,15 @@ public:
     Function<void()> on_compositor_process_death;
 
     virtual Optional<ViewImplementation&> active_web_view() const { return {}; }
-    virtual Optional<ViewImplementation&> activate_tab_with_url(URL::URL const&, URL::ExcludeFragment) const { return {}; }
 
-    virtual Optional<ViewImplementation&> open_blank_new_tab(Web::HTML::ActivateTab, ViewImplementation const* = nullptr) const { return {}; }
+    // Opens a tab like the related view, or like the active one if there is none. The tab is private only if that view
+    // is and `may_be_private` lets it be.
+    enum class MayBePrivate : u8 {
+        No,
+        Yes,
+    };
+    virtual Optional<ViewImplementation&> open_blank_new_tab(Web::HTML::ActivateTab, ViewImplementation const* = nullptr, MayBePrivate = MayBePrivate::Yes) const { return {}; }
     virtual void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab, ViewImplementation const* source_view = nullptr) const;
-    virtual void activate_or_open_tab_with_url(URL::URL const&) const;
     virtual void open_urls_in_new_tabs(ReadonlySpan<URL::URL>) const;
     virtual void open_url_in_new_window(URL::URL const&, IsPrivate) { }
     virtual void open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor, Web::HTML::ActivateTab, ViewImplementation const* source_view = nullptr) const;
@@ -421,10 +497,17 @@ public:
     // CPU-shared backing stores.
     void notify_compositor_gpu_presentation_unavailable();
 
-    // Runs the callback with the GPU that hardware decoders must output to for the Compositor to display their frames,
-    // if there is one, as soon as the Compositor has reported it.
-    using CompositorGpuDeviceIdentityCallback = Function<void(Optional<Gfx::GpuDeviceIdentity> const&)>;
-    void when_compositor_gpu_device_identity_is_known(CompositorGpuDeviceIdentityCallback);
+    // The GPU that hardware decoders must output to for the Compositor to display their frames, if there is one.
+    struct CompositorGpuDevice {
+        Optional<Gfx::GpuDeviceIdentity> identity;
+        // How other processes reach it, where the system has render nodes.
+        Optional<Gfx::DrmRenderNode> render_node;
+
+        bool operator==(CompositorGpuDevice const&) const = default;
+    };
+    // Runs the callback with that GPU as soon as the Compositor has reported it.
+    using CompositorGpuDeviceCallback = Function<void(CompositorGpuDevice const&)>;
+    void when_compositor_gpu_device_is_known(CompositorGpuDeviceCallback);
 
     // Calls back once the features are decided from this launch's probe rather than from cached facts.
     void when_platform_features_are_current(Function<void()>);
@@ -449,7 +532,7 @@ protected:
     virtual void create_platform_options(BrowserOptions&, RequestServerOptions&, WebContentOptions&) { }
     virtual void create_platform_actions() { }
     virtual Core::EventLoop& create_platform_event_loop();
-    virtual NonnullOwnPtr<MicrophoneAuthorizer> create_microphone_authorizer();
+    virtual NonnullOwnPtr<CaptureAuthorizer> create_capture_authorizer();
     virtual NonnullOwnPtr<DefaultBrowser> create_default_browser();
 
     virtual bool should_coordinate_browser_process() const { return true; }
@@ -480,6 +563,7 @@ private:
     ErrorOr<void> create_profile(Optional<StringView> profile_name, Optional<StringView> profile_path, bool temporary_profile);
     void create_mach_port_server(ByteString const& profile_identity);
     void update_website_color_scheme();
+    void send_motion_preference_to_compositor();
     ErrorOr<NonnullRefPtr<WebContentClient>> create_web_content_client(BrowsingSession&, Web::PageId initial_page_id, Optional<Web::HTML::CrossProcessId> navigable_to_adopt = {}, Optional<Web::HTML::CrossProcessId> initial_document_state_id = {}, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables = {}, Optional<Web::HTML::SessionHistoryEntryDescriptor> canonical_initial_history_entry = {}, Web::HTML::VisibilityState system_visibility_state = Web::HTML::VisibilityState::Hidden);
 
     ErrorOr<void> launch_services();
@@ -497,7 +581,7 @@ private:
 #if defined(AK_OS_WINDOWS)
     bool is_window_of_compositor_process(u64 window_handle);
 #endif
-    void compositor_reported_gpu_device_identity(Optional<Gfx::GpuDeviceIdentity>);
+    void compositor_reported_gpu_device(CompositorGpuDevice);
     void handle_compositor_process_death();
     void recover_compositor_process();
     void relaunch_compositor_process(bool counts_as_crash);
@@ -505,6 +589,7 @@ private:
     ErrorOr<void> launch_devtools_server();
     // Returns whether the combined rules changed.
     ErrorOr<bool> load_content_blocker_lists();
+    void install_content_blocker_rules_in_ui_process();
     void apply_content_blocker_settings();
     void rebuild_content_blocker_list_paths();
     ByteString content_blocker_list_path(StringView identifier) const;
@@ -524,6 +609,11 @@ private:
     void schedule_permission_expiry();
 
     void initialize_page_options();
+    void initialize_extensions(ProfileOwnership);
+    void did_load_extension(NonnullRefPtr<Extension> const&);
+    void load_installed_extension(StringView id, String const& error_title);
+
+    void update_ui_process_loader_config();
 
     WebDriverBrowserConnection* webdriver_browser_connection();
 
@@ -620,7 +710,6 @@ private:
     static Application* s_the;
 
     Optional<Profile> m_profile;
-    LocalFileGrantPolicy m_local_file_grant_policy;
     OwnPtr<Settings> m_settings;
     OwnPtr<BrowserProcess> m_browser_process;
     bool m_should_exit_after_profile_coordination { false };
@@ -669,6 +758,17 @@ private:
     bool m_content_blocker_list_update_cancelled { false };
     bool m_content_blocker_list_update_had_success { false };
 
+    OwnPtr<ExtensionRegistry> m_extension_registry;
+    // The popup that each tab has open, by the ID of the tab's view.
+    HashMap<u64, NonnullOwnPtr<ExtensionPopup>> m_extension_popups;
+    struct ExtensionPopupStateWaiter {
+        String state;
+        Function<void(String)> on_change;
+    };
+    HashMap<u64, Vector<ExtensionPopupStateWaiter>> m_extension_popup_state_waiters_for_testing;
+    Vector<ByteString> m_extension_directories;
+    Vector<ByteString> m_extension_ids_to_forget;
+
     RefPtr<WebDriverBrowserConnection> m_webdriver_browser_connection;
     bool m_webdriver_browser_connection_failed { false };
     WebDriverSessionConfig m_webdriver_session_config;
@@ -676,18 +776,39 @@ private:
     OwnPtr<RequestServerManager> m_request_server_manager;
     OwnPtr<ImageDecoderManager> m_image_decoder_manager;
     RefPtr<CompositorClient> m_compositor_client;
+
+    struct PendingScreenshot {
+        WeakPtr<WebContentClient> client;
+        Web::PageId page_id;
+        Function<void(Optional<Gfx::ShareableBitmap>)> callback;
+    };
+    void ask_compositor_for_screenshot(Compositing::ScreenshotRequestId, i32 web_content_connection_id);
+    void did_take_screenshot(Compositing::ScreenshotRequestId, Optional<Gfx::ShareableBitmap>);
+    void fail_screenshots_of_closed_web_content_clients();
+    HashMap<Compositing::ScreenshotRequestId, PendingScreenshot> m_pending_screenshots;
+    u64 m_next_screenshot_request_id { 1 };
+
+    struct WebDriverScreenshotCommand {
+        String name;
+        Compositing::ScreenshotRequestId request_id;
+        Optional<Optional<Gfx::ShareableBitmap>> screenshot;
+        Optional<Web::WebDriver::Response> response;
+    };
+    void complete_webdriver_screenshot_command_if_answered(u64 command_id);
+    HashMap<u64, WebDriverScreenshotCommand> m_webdriver_screenshot_commands;
     u64 m_compositor_generation { 0 };
     RefPtr<CompositorPresentationClient> m_compositor_presentation_client;
     u64 m_compositor_presentation_id { 0 };
     // IDs are never reused, so one from before a Compositor restart names no layer of the new process.
     u64 m_next_remote_layer_id { 1 };
     bool m_reported_compositor_gpu_presentation_unavailable { false };
-    // The last identity a Compositor reported, which outlives that Compositor until its replacement reports.
-    Optional<Optional<Gfx::GpuDeviceIdentity>> m_compositor_gpu_device_identity;
-    Vector<CompositorGpuDeviceIdentityCallback> m_callbacks_awaiting_compositor_gpu_device_identity;
+    // The last GPU a Compositor reported, which outlives that Compositor until its replacement reports.
+    Optional<CompositorGpuDevice> m_compositor_gpu_device;
+    Vector<CompositorGpuDeviceCallback> m_callbacks_awaiting_compositor_gpu_device;
     size_t m_compositor_restart_count { 0 };
     // Set when the Browser ends a Compositor to relaunch it with other features, which does not count as a crash.
     bool m_compositor_relaunch_is_planned { false };
+    RefPtr<Core::Timer> m_compositor_relaunch_timer;
     ByteString m_compositor_launched_features;
     bool m_compositor_gpu_painting_enabled { true };
 
@@ -723,18 +844,20 @@ private:
     HashTable<int> m_unrestricted_request_server_clients;
 
     // Whether a RequestServer client may use cookies in the given context for a request for url.
-    bool request_server_client_may_use_cookies_in(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&) const;
+    bool request_server_client_may_use_cookies_in(int client_id, Optional<HTTP::Cookie::PartitionContext> const&) const;
 
     OwnPtr<Core::GeolocationProvider> m_geolocation_provider;
     OwnPtr<SpellChecker> m_spell_checker;
     OwnPtr<Translator> m_translator;
-    OwnPtr<MicrophoneAuthorizer> m_microphone_authorizer;
+    OwnPtr<CaptureAuthorizer> m_capture_authorizer;
     OwnPtr<DefaultBrowser> m_default_browser;
     OwnPtr<Core::TimeZoneWatcher> m_time_zone_watcher;
 
     Core::EventLoop* m_event_loop { nullptr };
 #if defined(AK_OS_WINDOWS)
     OwnPtr<IPC::HandleBrokerServer> m_handle_broker_server;
+    // NB: This is declared before the processes that write to it, so it prints what they wrote once they are gone.
+    OwnPtr<HelperOutputRelay> m_helper_output_relay;
 #endif
     OwnPtr<ProcessManager> m_process_manager;
     OwnPtr<TabDiscarder> m_tab_discarder;

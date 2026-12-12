@@ -4,12 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/RefCounted.h>
+#include <AK/AtomicRefCounted.h>
 #include <LibIPC/ReceivedMessageBytes.h>
 
 namespace IPC {
 
-class ReceivedMessageBytes::Impl final : public RefCounted<ReceivedMessageBytes::Impl> {
+class ReceivedMessageBytes::Impl final : public AtomicRefCounted<ReceivedMessageBytes::Impl> {
 public:
     explicit Impl(Vector<u8> bytes)
         : m_vector(move(bytes))
@@ -52,13 +52,6 @@ ReceivedMessageBytes::ReceivedMessageBytes(NonnullRefPtr<Impl> impl)
 {
 }
 
-ReceivedMessageBytes ReceivedMessageBytes::from_vector(Vector<u8> bytes)
-{
-    if (bytes.is_empty())
-        return {};
-    return ReceivedMessageBytes { adopt_ref(*new Impl(move(bytes))) };
-}
-
 ReceivedMessageBytes ReceivedMessageBytes::adopt_foreign_storage(ReadonlyBytes bytes, void* owner, void (*release)(void* owner))
 {
     if (bytes.is_empty()) {
@@ -73,6 +66,17 @@ ReadonlyBytes ReceivedMessageBytes::bytes() const
     if (!m_impl)
         return {};
     return m_impl->bytes();
+}
+
+FfiReceivedMessageBytes ReceivedMessageBytes::release_to_ffi()
+{
+    VERIFY(m_impl);
+    auto* owner = m_impl.leak_ref();
+    return {
+        .bytes = owner->bytes(),
+        .owner = owner,
+        .destroy = [](void* owner) { static_cast<Impl*>(owner)->unref(); },
+    };
 }
 
 }

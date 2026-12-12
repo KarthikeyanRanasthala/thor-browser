@@ -7,10 +7,13 @@
 #pragma once
 
 #include <AK/NonnullOwnPtr.h>
+#include <AK/NonnullRefPtr.h>
 #include <AK/kmalloc.h>
 #include <LibCore/EventLoopImplementation.h>
 
 namespace Core {
+
+struct ThreadWaker;
 
 class EventLoopManagerWindows final : public EventLoopManager {
 public:
@@ -31,7 +34,7 @@ public:
     virtual int register_signal(int signal_number, Function<void(int)> handler) override;
     virtual void unregister_signal(int handler_id) override;
 
-    virtual void register_process(pid_t pid, ESCAPING Function<void(pid_t)> exit_handler) override;
+    virtual ErrorOr<void> register_process(Process const&, ESCAPING Function<void(pid_t, Optional<int> exit_code)> exit_handler) override;
     virtual void unregister_process(pid_t pid) override;
 };
 
@@ -48,8 +51,8 @@ public:
     virtual void wake() override;
 
 private:
-    // The wake event handle of this event loop needs to be accessible from other threads.
-    void* m_wake_event;
+    // What other threads wake this event loop through, which they may do once the thread of the loop is gone.
+    NonnullRefPtr<ThreadWaker> m_waker;
 };
 
 using EventLoopManagerPlatform = EventLoopManagerWindows;

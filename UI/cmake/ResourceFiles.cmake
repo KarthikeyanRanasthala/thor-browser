@@ -5,7 +5,19 @@ set(FONTS
 list(TRANSFORM FONTS PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/fonts/")
 
 set(16x16_ICONS
+    ladybird.svg
     open-parent-directory.png
+    page-bookmarks.svg
+    page-certificate.svg
+    page-crashes.svg
+    page-downloads.svg
+    page-extensions.svg
+    page-history.svg
+    page-info.svg
+    page-licenses.svg
+    page-newtab.svg
+    page-settings.svg
+    page-support.svg
 )
 set(32x32_ICONS
     filetype-folder.png
@@ -38,12 +50,16 @@ set(ABOUT_PAGES
     certificate.html
     crashes.html
     downloads.html
+    extensions.html
     history.html
     licenses.html
+    logomark-bright.svg
+    logomark-dark.svg
     newtab.html
     settings.html
     support.html
     version.html
+    version-logomark.js
     webui.css
     welcome.css
     welcome.html
@@ -94,6 +110,7 @@ if (PDFJS_FOUND)
     file(GLOB PDFJS_BUILD_FILES "${PDFJS_DIR}/build/*.mjs")
     set(_pdfjs_ladybird_dir "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/pdfjs")
     set(PDFJS_WEB_BASE_FILES
+        "${_pdfjs_ladybird_dir}/pdfjs-ladybird-storage.mjs"
         "${_pdfjs_ladybird_dir}/pdfjs-ladybird-transport.mjs"
         "${PDFJS_DIR}/web/viewer.mjs"
         "${PDFJS_DIR}/web/viewer.css"
@@ -113,33 +130,30 @@ function(copy_resource_set subdir)
         return()
     endif()
 
-    if (APPLE)
-        target_sources(${COPY_TARGET} PRIVATE ${inputs})
-        set_source_files_properties(${inputs} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources/${subdir}")
-    else()
-        set(outputs "")
-        foreach (input IN LISTS inputs)
-            get_filename_component(input_name "${input}" NAME)
-            list(APPEND outputs "${COPY_DESTINATION}/${subdir}/${input_name}")
-        endforeach()
+    set(outputs "")
+    foreach (input IN LISTS inputs)
+        get_filename_component(input_name "${input}" NAME)
+        list(APPEND outputs "${COPY_DESTINATION}/${subdir}/${input_name}")
+    endforeach()
 
-        add_custom_command(
-            OUTPUT ${outputs}
-            DEPENDS ${inputs}
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "${COPY_DESTINATION}/${subdir}"
-            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${inputs}" "${COPY_DESTINATION}/${subdir}"
-            COMMAND_EXPAND_LISTS
-            VERBATIM
-        )
-        string(REPLACE "/" "_" subdir_underscores "${subdir}")
-        set(target_name "copy_${subdir_underscores}_resources_to_build")
-        while (TARGET ${target_name})
-            set(target_name "${target_name}_")
-        endwhile()
-        add_custom_target(${target_name} DEPENDS ${outputs})
-        add_dependencies(ladybird_codegen_accumulator ${target_name})
-        add_dependencies("${COPY_TARGET}_build_resource_files" ${target_name})
-    endif()
+    add_custom_command(
+        OUTPUT ${outputs}
+        DEPENDS ${inputs}
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${COPY_DESTINATION}/${subdir}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${inputs}" "${COPY_DESTINATION}/${subdir}"
+        COMMAND_EXPAND_LISTS
+        VERBATIM
+    )
+    string(REPLACE "/" "_" subdir_underscores "${subdir}")
+    set(target_name "copy_${subdir_underscores}_resources_to_build")
+    while (TARGET ${target_name})
+        set(target_name "${target_name}_")
+    endwhile()
+    add_custom_target(${target_name} DEPENDS ${outputs})
+    # The application bundle is signed again whenever one of its resources changes.
+    set_property(GLOBAL APPEND PROPERTY LADYBIRD_RESOURCE_OUTPUTS ${outputs})
+    add_dependencies(ladybird_codegen_accumulator ${target_name})
+    add_dependencies("${COPY_TARGET}_build_resource_files" ${target_name})
 endfunction()
 
 function(copy_resources_to_build base_directory bundle_target)

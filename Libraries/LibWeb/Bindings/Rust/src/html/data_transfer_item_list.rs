@@ -10,14 +10,15 @@
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{Trace, Utf16StringBuilder, Utf16View, Vm};
 
-use super::data_transfer::{DataTransfer, READ_WRITE};
+use super::data_transfer::DataTransfer;
 use super::data_transfer_item::DataTransferItem;
+use super::drag_data_store::Mode;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::file_api::file::File;
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct DataTransferItemList {
     data_transfer: Ref<DataTransfer>,
 }
@@ -30,14 +31,14 @@ impl DataTransferItemList {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransferitemlist-length
-    pub(crate) fn length(&self, _: &mut CallContext) -> WebIdlResult<u32> {
+    pub(crate) fn length(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         // The length attribute must return zero if the object is in the disabled mode; otherwise it must return the number
         // of items in the drag data store item list.
         let length = self.data_transfer.store().map_or(0, |store| store.len());
         Ok(u32::try_from(length).expect("a transfer has fewer than 2^32 items"))
     }
 
-    pub(crate) fn item(&self, _: &mut CallContext, index: u32) -> WebIdlResult<Ref<DataTransferItem>> {
+    pub(crate) fn item(&self, _: &BrandedCallContext<'_>, index: u32) -> WebIdlResult<Ref<DataTransferItem>> {
         // The generated indexed property getter checks the index against length.
         Ok(self.data_transfer.item(index as usize))
     }
@@ -45,12 +46,16 @@ impl DataTransferItemList {
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransferitemlist-add
     pub(crate) fn add_string(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         data: Utf16String,
         type_string: Utf16String,
     ) -> WebIdlResult<Option<Ref<DataTransferItem>>> {
         // 1. If the DataTransferItemList object is not in the read/write mode, return null.
-        let Some(store) = self.data_transfer.store().filter(|store| store.mode() == READ_WRITE) else {
+        let Some(store) = self
+            .data_transfer
+            .store()
+            .filter(|store| store.mode() == Mode::ReadWrite)
+        else {
             return Ok(None);
         };
 
@@ -75,7 +80,7 @@ impl DataTransferItemList {
         // value of the method's second argument, converted to ASCII lowercase, and whose data is the string given by the
         // method's first argument.
         let lowercase_type = Utf16FlyString::from_utf16_string(&type_string.to_ascii_lowercase());
-        store.add_text(&lowercase_type, &data);
+        store.add_text(lowercase_type, data);
 
         // 3. Determine the value of the indexed property corresponding to the newly added item, and return that value (a
         //    newly created DataTransferItem object).
@@ -85,11 +90,15 @@ impl DataTransferItemList {
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransferitemlist-add
     pub(crate) fn add_file(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         file: Ref<File>,
     ) -> WebIdlResult<Option<Ref<DataTransferItem>>> {
         // 1. If the DataTransferItemList object is not in the read/write mode, return null.
-        let Some(store) = self.data_transfer.store().filter(|store| store.mode() == READ_WRITE) else {
+        let Some(store) = self
+            .data_transfer
+            .store()
+            .filter(|store| store.mode() == Mode::ReadWrite)
+        else {
             return Ok(None);
         };
 
@@ -106,9 +115,13 @@ impl DataTransferItemList {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransferitemlist-remove
-    pub(crate) fn remove(&self, cx: &mut CallContext, index: u32) -> WebIdlResult<()> {
+    pub(crate) fn remove(&self, cx: &BrandedCallContext<'_>, index: u32) -> WebIdlResult<()> {
         // 1. If the DataTransferItemList object is not in the read/write mode, throw an "InvalidStateError" DOMException.
-        let Some(store) = self.data_transfer.store().filter(|store| store.mode() == READ_WRITE) else {
+        let Some(store) = self
+            .data_transfer
+            .store()
+            .filter(|store| store.mode() == Mode::ReadWrite)
+        else {
             return Err(Exception::Dom(
                 "InvalidStateError",
                 Utf16String::from_ascii(b"DataTransferItemList is not in read/write mode"),
@@ -127,10 +140,14 @@ impl DataTransferItemList {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransferitemlist-clear
-    pub(crate) fn clear(&self, cx: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn clear(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // The clear() method, if the DataTransferItemList object is in the read/write mode, must remove all the items from
         // the drag data store. Otherwise, it must do nothing.
-        let Some(store) = self.data_transfer.store().filter(|store| store.mode() == READ_WRITE) else {
+        let Some(store) = self
+            .data_transfer
+            .store()
+            .filter(|store| store.mode() == Mode::ReadWrite)
+        else {
             return Ok(());
         };
 

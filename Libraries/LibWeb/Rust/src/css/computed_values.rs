@@ -30,19 +30,19 @@ use crate::abort_on_panic;
 pub use crate::css::computed_value_types::{
     AlignmentValues, AnchorValues, AnimationValues, BackgroundValues, BorderValues, BoxValues, ComputedAspectRatio,
     ComputedClipEdge, ComputedColorOrAuto, ComputedContainIntrinsicSize, ComputedCursor, ComputedFilter,
-    ComputedFilterOperation, ComputedFlexBasis, ComputedGap, ComputedGridArea, ComputedGridPlacement,
+    ComputedFilterOperation, ComputedFlexBasis, ComputedGap, ComputedGapRules, ComputedGridArea, ComputedGridPlacement,
     ComputedGridPlacementKind, ComputedGridTrackBreadth, ComputedGridTrackEntry, ComputedGridTrackEntryKind,
     ComputedGridTrackList, ComputedLengthBox, ComputedLengthPercentageOrAuto, ComputedOverflowClipMargin,
     ComputedOverflowClipMarginSide, ComputedPositionTryFallback, ComputedResolvedTransform, ComputedSize,
-    ComputedSizeKind, ComputedStyleValueHandle, ComputedSvgDash, ComputedTextIndent, ComputedTextUnderlineOffset,
-    ComputedTextUnderlinePosition, ComputedVerticalAlign, ContentValues, EffectsValues, FontValues, GRID_NO_INDEX,
-    GridValues, InheritedBits, InheritedListTableValues, InheritedSVGValues, InheritedSetValues, InheritedTextValues,
-    InheritedUIValues, MaskValues, MiscInteractionValues, MiscLayoutValues, ResetBits, RetainedComputedCursorList,
-    RetainedComputedFilterOperationList, RetainedComputedResolvedTransformList, RetainedComputedShadowList,
-    RetainedComputedSvgDashList, RetainedGridAreaList, RetainedGridNameIndexList, RetainedGridTrackEntryList,
-    RetainedPositionAreaList, RetainedPositionTryFallbackList, RetainedTextDecorationLineList,
-    RetainedWillChangePropertyList, SVGResetValues, SizingValues, StyleBits, SurroundValues, TextResetValues,
-    TransformValues,
+    ComputedSizeKind, ComputedStyleValueHandle, ComputedSvgDash, ComputedTextBoxEdge, ComputedTextIndent,
+    ComputedTextUnderlineOffset, ComputedTextUnderlinePosition, ComputedVerticalAlign, ContentValues, EffectsValues,
+    FontValues, GRID_NO_INDEX, GridValues, InheritedBits, InheritedListTableValues, InheritedSVGValues,
+    InheritedSetValues, InheritedTextValues, InheritedUIValues, MaskValues, MiscInteractionValues, MiscLayoutValues,
+    ResetBits, RetainedComputedCursorList, RetainedComputedFilterOperationList, RetainedComputedResolvedTransformList,
+    RetainedComputedShadowList, RetainedComputedSvgDashList, RetainedGridAreaList, RetainedGridNameIndexList,
+    RetainedGridTrackEntryList, RetainedPositionAreaList, RetainedPositionTryFallbackList,
+    RetainedTextDecorationLineList, RetainedWillChangePropertyList, SVGResetValues, SizingValues, StyleBits,
+    SurroundValues, TextResetValues, TransformValues,
 };
 use crate::css::computed_value_views::InlineLengthPercentage;
 use crate::css::retained_fly_string::{RetainedUtf16FlyString, RetainedUtf16FlyStringList};
@@ -255,6 +255,7 @@ impl_computed_payload_clone_and_eq!(InheritedTextValues {
     text_wrap_style,
     text_decoration_skip_ink,
     text_underline_position,
+    text_box_edge,
     text_underline_offset,
     overflow_wrap,
     block_ellipsis,
@@ -319,6 +320,9 @@ impl_computed_payload_clone_and_eq!(MiscLayoutValues {
     shape_image_threshold,
     shape_margin,
     shape_outside,
+    column_rules => paint_only,
+    row_rules => paint_only,
+    rule_overlap => paint_only,
     content_visibility,
 });
 impl_computed_payload_clone_and_eq!(MiscInteractionValues {
@@ -351,7 +355,6 @@ impl Clone for FontValues {
             resolved_font_cap_height: self.resolved_font_cap_height,
             resolved_font_zero_advance: self.resolved_font_zero_advance,
             resolved_first_available_font: self.resolved_first_available_font,
-            font_cascade_list: self.font_cascade_list.clone(),
             frozen_font_list: self.frozen_font_list.clone(),
             font_weight: self.font_weight,
             font_width: self.font_width,
@@ -363,6 +366,7 @@ impl Clone for FontValues {
             font_optical_sizing: self.font_optical_sizing.clone(),
             font_synthesis_weight: self.font_synthesis_weight.clone(),
             font_synthesis_style: self.font_synthesis_style.clone(),
+            font_synthesis_small_caps: self.font_synthesis_small_caps.clone(),
             font_feature_settings: self.font_feature_settings.clone(),
             font_kerning: self.font_kerning.clone(),
             font_language_override: self.font_language_override.clone(),
@@ -398,7 +402,6 @@ impl PartialEq for FontValues {
             && self.font_size == other.font_size
             && self.line_height_used() == other.line_height_used()
             && self.font_variant_emoji == other.font_variant_emoji
-            && self.font_cascade_list == other.font_cascade_list
             && self.frozen_font_list == other.frozen_font_list
             && self.font_weight == other.font_weight
             && self.font_width == other.font_width
@@ -410,6 +413,7 @@ impl PartialEq for FontValues {
             && self.font_optical_sizing == other.font_optical_sizing
             && self.font_synthesis_weight == other.font_synthesis_weight
             && self.font_synthesis_style == other.font_synthesis_style
+            && self.font_synthesis_small_caps == other.font_synthesis_small_caps
             && self.font_feature_settings == other.font_feature_settings
             && self.font_kerning == other.font_kerning
             && self.font_language_override == other.font_language_override
@@ -836,16 +840,12 @@ fn layer_values_hold_image(handle: &ComputedStyleValueHandle) -> bool {
 }
 
 /// The `<image>` values a style group's payload holds in the properties whose images a layout node
-/// loads and observes. Only the groups holding such properties override the defaults.
-trait StyleGroupImageValues {
-    fn holds_image_values(&self) -> bool {
-        false
-    }
+/// loads and observes.
+trait StyleGroupImageValues: StyleGroupPayload {
+    fn holds_image_values(&self) -> bool;
 
     /// Whether `self` and `new` hold different images, by value.
-    fn image_values_differ(&self, _new: &Self) -> bool {
-        false
-    }
+    fn image_values_differ(&self, new: &Self) -> bool;
 }
 
 fn image_handles_differ(
@@ -874,11 +874,12 @@ impl StyleGroupImageValues for BackgroundValues {
 
 impl StyleGroupImageValues for MaskValues {
     fn holds_image_values(&self) -> bool {
-        layer_values_hold_image(&self.mask_image)
+        layer_values_hold_image(&self.mask_image) || handle_holds_image(&self.mask_border_source)
     }
 
     fn image_values_differ(&self, new: &Self) -> bool {
         image_handles_differ(&self.mask_image, &new.mask_image, layer_values_hold_image)
+            || image_handles_differ(&self.mask_border_source, &new.mask_border_source, handle_holds_image)
     }
 }
 
@@ -913,81 +914,31 @@ impl StyleGroupImageValues for InheritedUIValues {
     }
 }
 
-macro_rules! impl_style_group_without_image_values {
-    ($($type:ty),+ $(,)?) => {
-        $(impl StyleGroupImageValues for $type {})+
-    };
-}
+impl StyleGroups {
+    /// Whether a layout node loads and observes images from these groups.
+    pub(crate) fn holds_image_values(&self) -> bool {
+        self.image_values_differ_from(None)
+    }
 
-impl_style_group_without_image_values!(
-    SizingValues,
-    AlignmentValues,
-    SVGResetValues,
-    SurroundValues,
-    BoxValues,
-    GridValues,
-    TextResetValues,
-    TransformValues,
-    EffectsValues,
-    AnchorValues,
-    InheritedSVGValues,
-    InheritedTextValues,
-    AnimationValues,
-    ContentValues,
-    MiscLayoutValues,
-    MiscInteractionValues,
-    FontValues,
-);
+    /// Check just the groups whose images layout observes. A box moving between records with
+    /// equal images keeps the resources it loaded. With no previous record, any image is new.
+    pub(crate) fn image_values_differ_from(&self, old: Option<&Self>) -> bool {
+        fn differs<T: StyleGroupImageValues>(new: &StyleGroups, old: Option<&StyleGroups>) -> bool {
+            let index = StyleGroupIndex::new(T::GROUP_INDEX);
+            let new = new.group(index);
+            let Some(old) = old else {
+                return new.values::<T>().holds_image_values();
+            };
+            let old = old.group(index);
+            old.as_ptr() != new.as_ptr() && old.values::<T>().image_values_differ(new.values::<T>())
+        }
 
-/// The payload must be a live payload of the group's type.
-unsafe fn payload_holds_image_values(group: usize, payload: *const c_void) -> bool {
-    with_style_group_type!(group, Payload => unsafe { payload_ref::<Payload>(payload) }.holds_image_values())
-}
-
-/// Whether any of a record's group payloads holds an `<image>` in a property whose images a layout
-/// node loads and observes: the background and mask layers, the cursor, the border-image source and
-/// the list-style image. Nearly every style holds none, and a record answers that with one flag
-/// instead of materializing its layers to find out.
-///
-/// # Safety
-/// Every non-null payload must be a live payload of the group at its index.
-pub(crate) unsafe fn style_group_payloads_hold_image_values(payloads: &[*const c_void]) -> bool {
-    payloads.iter().enumerate().any(|(group_index, &payload)| {
-        // SAFETY: The caller guarantees live payloads of each group.
-        !payload.is_null() && unsafe { payload_holds_image_values(group_index, payload) }
-    })
-}
-
-/// Whether the group payloads `old` and `new`, of two records, hold different `<image>` values in the properties whose
-/// images a layout node loads and observes, by value. Where they hold the same ones, a box that moves from one
-/// record to the other keeps the images it loads and the facts it paints them with.
-///
-/// # Safety
-/// Every non-null payload must be a live payload of the group at its index.
-pub(crate) unsafe fn style_group_payloads_move_image_values(old: &[*const c_void], new: &[*const c_void]) -> bool {
-    old.iter()
-        .zip(new)
-        .enumerate()
-        .any(|(group_index, (&old_payload, &new_payload))| {
-            if old_payload == new_payload {
-                return false;
-            }
-            if old_payload.is_null() || new_payload.is_null() {
-                // SAFETY: As in `style_group_payloads_hold_image_values`.
-                return [old_payload, new_payload]
-                    .into_iter()
-                    .any(|payload| !payload.is_null() && unsafe { payload_holds_image_values(group_index, payload) });
-            }
-            // SAFETY: As in `style_group_payloads_hold_image_values`.
-            unsafe { payload_image_values_differ(group_index, old_payload, new_payload) }
-        })
-}
-
-/// Whether `old` and `new`, two live payloads of `group`, hold different images, by identity.
-unsafe fn payload_image_values_differ(group: usize, old: *const c_void, new: *const c_void) -> bool {
-    with_style_group_type!(group, Payload => unsafe {
-        payload_ref::<Payload>(old).image_values_differ(payload_ref::<Payload>(new))
-    })
+        differs::<InheritedListTableValues>(self, old)
+            || differs::<InheritedUIValues>(self, old)
+            || differs::<MaskValues>(self, old)
+            || differs::<BackgroundValues>(self, old)
+            || differs::<BorderValues>(self, old)
+    }
 }
 
 /// Whether `payload`, a live payload of the group at `group_index`, holds the group's default
@@ -2509,14 +2460,13 @@ unsafe fn group_with_values(
 
 /// Clamps a border box size by the min and max sizes of a sizing group that resolve against the given basis, as
 /// resizing an element by its resizer does.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_sizing_values_clamp_size(
+pub(crate) fn clamp_size(
     values: &SizingValues,
     basis_width: f64,
     basis_height: f64,
-    width: &mut f64,
-    height: &mut f64,
-) {
+    width: f64,
+    height: f64,
+) -> (f64, f64) {
     use crate::css::css_pixels::CssPixels;
     let clamp = |size: f64, basis: f64, minimum: &ComputedSize, maximum: &ComputedSize| {
         let basis = CssPixels::nearest_value_for(basis);
@@ -2529,8 +2479,10 @@ pub extern "C" fn rust_sizing_values_clamp_size(
         }
         size
     };
-    *width = clamp(*width, basis_width, &values.min_width, &values.max_width);
-    *height = clamp(*height, basis_height, &values.min_height, &values.max_height);
+    (
+        clamp(width, basis_width, &values.min_width, &values.max_width),
+        clamp(height, basis_height, &values.min_height, &values.max_height),
+    )
 }
 
 /// The computed font size of a font group, unrounded, as [`FontValues::font_size_for_lengths`] reads it.
@@ -2689,6 +2641,25 @@ pub(crate) fn group_field_descriptors(group: usize) -> &'static [GroupFieldDescr
             SHAPE_MARGIN => RequireZeroPx,
             SHAPE_OUTSIDE => RequireKeyword(k::NONE),
             CONTENT_VISIBILITY @ content_visibility => EnumKeyword(enums::keyword_to_content_visibility),
+            COLUMN_RULE_COLOR @ column_rules.color => RetainedData,
+            COLUMN_RULE_STYLE @ column_rules.style => RetainedData,
+            COLUMN_RULE_WIDTH @ column_rules.width => RetainedData,
+            COLUMN_RULE_INSET_CAP_START @ column_rules.inset_cap_start => RetainedData,
+            COLUMN_RULE_INSET_CAP_END @ column_rules.inset_cap_end => RetainedData,
+            COLUMN_RULE_INSET_JUNCTION_START @ column_rules.inset_junction_start => RetainedData,
+            COLUMN_RULE_INSET_JUNCTION_END @ column_rules.inset_junction_end => RetainedData,
+            COLUMN_RULE_BREAK @ column_rules.rule_break => EnumKeyword(enums::keyword_to_rule_break),
+            COLUMN_RULE_VISIBILITY_ITEMS @ column_rules.visibility_items => EnumKeyword(enums::keyword_to_rule_visibility_items),
+            ROW_RULE_COLOR @ row_rules.color => RetainedData,
+            ROW_RULE_STYLE @ row_rules.style => RetainedData,
+            ROW_RULE_WIDTH @ row_rules.width => RetainedData,
+            ROW_RULE_INSET_CAP_START @ row_rules.inset_cap_start => RetainedData,
+            ROW_RULE_INSET_CAP_END @ row_rules.inset_cap_end => RetainedData,
+            ROW_RULE_INSET_JUNCTION_START @ row_rules.inset_junction_start => RetainedData,
+            ROW_RULE_INSET_JUNCTION_END @ row_rules.inset_junction_end => RetainedData,
+            ROW_RULE_BREAK @ row_rules.rule_break => EnumKeyword(enums::keyword_to_rule_break),
+            ROW_RULE_VISIBILITY_ITEMS @ row_rules.visibility_items => EnumKeyword(enums::keyword_to_rule_visibility_items),
+            RULE_OVERLAP @ rule_overlap => EnumKeyword(enums::keyword_to_rule_overlap),
         },
         group_index::MISC_INTERACTION => fields! { MiscInteractionValues:
             SCROLL_MARGIN_TOP => RequireZeroPx,
@@ -2728,6 +2699,7 @@ pub(crate) fn group_field_descriptors(group: usize) -> &'static [GroupFieldDescr
             TEXT_WRAP_STYLE @ text_wrap_style => EnumKeyword(enums::keyword_to_text_wrap_style),
             TEXT_DECORATION_SKIP_INK @ text_decoration_skip_ink => EnumKeyword(enums::keyword_to_text_decoration_skip_ink),
             TEXT_UNDERLINE_POSITION => RequireKeyword(k::AUTO),
+            TEXT_BOX_EDGE => RequireKeyword(k::AUTO),
             TEXT_UNDERLINE_OFFSET => RequireKeyword(k::AUTO),
             TEXT_INDENT => RequireInitialValue,
             TAB_SIZE => RequireInitialValue,
@@ -2781,6 +2753,12 @@ pub(crate) fn group_field_descriptors(group: usize) -> &'static [GroupFieldDescr
             MASK_ORIGIN => RequireInitialValue,
             MASK_SIZE => RequireInitialValue,
             MASK_COMPOSITE => RequireInitialValue,
+            MASK_BORDER_SOURCE => RequireKeyword(k::NONE),
+            MASK_BORDER_SLICE => RequireInitialValue,
+            MASK_BORDER_WIDTH => RequireInitialValue,
+            MASK_BORDER_OUTSET => RequireInitialValue,
+            MASK_BORDER_REPEAT => RequireInitialValue,
+            MASK_BORDER_MODE => RequireInitialValue,
         },
         // Elements without animations, timelines or transitions adopt a shared payload.
         group_index::ANIMATION => fields! { AnimationValues:
@@ -3655,7 +3633,7 @@ const PAYLOAD_TYPED_LONGHANDS: [(u16, usize, usize, u8); 18] = {
 
 /// The longhands whose computed value a handle of their group's payload holds as it is, by the
 /// handle's offset: the group's values keep no second copy of them.
-const PAYLOAD_HANDLE_LONGHANDS: [(u16, usize, usize); 54] = {
+const PAYLOAD_HANDLE_LONGHANDS: [(u16, usize, usize); 61] = {
     use crate::css::computed_value_types::{BackgroundValues, EffectsValues, FontValues, MaskValues, SVGResetValues};
     use crate::css::property_metadata::property_id as p;
     use std::mem::offset_of;
@@ -3725,6 +3703,12 @@ const PAYLOAD_HANDLE_LONGHANDS: [(u16, usize, usize); 54] = {
         (p::MASK_ORIGIN, mask, offset_of!(MaskValues, mask_origin)),
         (p::MASK_SIZE, mask, offset_of!(MaskValues, mask_size)),
         (p::MASK_COMPOSITE, mask, offset_of!(MaskValues, mask_composite)),
+        (p::MASK_BORDER_SOURCE, mask, offset_of!(MaskValues, mask_border_source)),
+        (p::MASK_BORDER_SLICE, mask, offset_of!(MaskValues, mask_border_slice)),
+        (p::MASK_BORDER_WIDTH, mask, offset_of!(MaskValues, mask_border_width)),
+        (p::MASK_BORDER_OUTSET, mask, offset_of!(MaskValues, mask_border_outset)),
+        (p::MASK_BORDER_REPEAT, mask, offset_of!(MaskValues, mask_border_repeat)),
+        (p::MASK_BORDER_MODE, mask, offset_of!(MaskValues, mask_border_mode)),
         (p::OPACITY, effects, offset_of!(EffectsValues, opacity_style_value)),
         (p::FILTER, effects, offset_of!(EffectsValues, filter_style_value)),
         (
@@ -3766,6 +3750,11 @@ const PAYLOAD_HANDLE_LONGHANDS: [(u16, usize, usize); 54] = {
             p::FONT_SYNTHESIS_STYLE,
             font,
             offset_of!(FontValues, font_synthesis_style),
+        ),
+        (
+            p::FONT_SYNTHESIS_SMALL_CAPS,
+            font,
+            offset_of!(FontValues, font_synthesis_small_caps),
         ),
         (
             p::FONT_FEATURE_SETTINGS,
@@ -5204,6 +5193,10 @@ impl<'a> GroupValuesWriter<'a> {
         self.effective_color_scheme = scheme;
     }
 
+    pub(crate) fn effective_zoom(&self) -> f32 {
+        self.effective_zoom
+    }
+
     pub(crate) fn set_effective_zoom(&mut self, zoom: f32) {
         self.effective_zoom = zoom;
     }
@@ -6005,7 +5998,9 @@ impl ComputedAspectRatio {
 
 impl BoxValues {
     fn initial() -> Self {
-        use crate::css::css_enums::{baseline_source, field_sizing, resize, text_overflow, vertical_align};
+        use crate::css::css_enums::{
+            baseline_source, field_sizing, resize, text_box_trim, text_overflow, vertical_align,
+        };
         use crate::css::display::FfiDisplay;
 
         Self {
@@ -6013,6 +6008,7 @@ impl BoxValues {
             display_before_box_type_transformation: FfiDisplay::inline(),
             field_sizing: field_sizing::FIXED,
             baseline_source: baseline_source::AUTO,
+            text_box_trim: text_box_trim::NONE,
             resize: resize::NONE,
             text_overflow: text_overflow::CLIP,
             grid_auto_flow_row: true,
@@ -6302,6 +6298,10 @@ impl InheritedTextValues {
                 horizontal: 0,
                 vertical: 0,
             },
+            text_box_edge: ComputedTextBoxEdge {
+                over: css_enums::text_box_edge_over::AUTO,
+                under: css_enums::text_box_edge_under::AUTO,
+            },
             text_underline_offset: ComputedTextUnderlineOffset {
                 used_value: CssPixels::from_integer(2),
                 is_auto: true,
@@ -6371,6 +6371,12 @@ impl MaskValues {
             mask_origin: initial(property_id::MASK_ORIGIN),
             mask_size: initial(property_id::MASK_SIZE),
             mask_composite: initial(property_id::MASK_COMPOSITE),
+            mask_border_source: initial(property_id::MASK_BORDER_SOURCE),
+            mask_border_slice: initial(property_id::MASK_BORDER_SLICE),
+            mask_border_width: initial(property_id::MASK_BORDER_WIDTH),
+            mask_border_outset: initial(property_id::MASK_BORDER_OUTSET),
+            mask_border_repeat: initial(property_id::MASK_BORDER_REPEAT),
+            mask_border_mode: initial(property_id::MASK_BORDER_MODE),
         }
     }
 }
@@ -6583,6 +6589,29 @@ impl MiscLayoutValues {
             shape_image_threshold: 0.0,
             shape_margin: initial(property_id::SHAPE_MARGIN),
             shape_outside: initial(property_id::SHAPE_OUTSIDE),
+            column_rules: ComputedGapRules {
+                color: initial(property_id::COLUMN_RULE_COLOR),
+                style: initial(property_id::COLUMN_RULE_STYLE),
+                width: initial(property_id::COLUMN_RULE_WIDTH),
+                inset_cap_start: initial(property_id::COLUMN_RULE_INSET_CAP_START),
+                inset_cap_end: initial(property_id::COLUMN_RULE_INSET_CAP_END),
+                inset_junction_start: initial(property_id::COLUMN_RULE_INSET_JUNCTION_START),
+                inset_junction_end: initial(property_id::COLUMN_RULE_INSET_JUNCTION_END),
+                rule_break: crate::css::css_enums::rule_break::NORMAL,
+                visibility_items: crate::css::css_enums::rule_visibility_items::NORMAL,
+            },
+            row_rules: ComputedGapRules {
+                color: initial(property_id::ROW_RULE_COLOR),
+                style: initial(property_id::ROW_RULE_STYLE),
+                width: initial(property_id::ROW_RULE_WIDTH),
+                inset_cap_start: initial(property_id::ROW_RULE_INSET_CAP_START),
+                inset_cap_end: initial(property_id::ROW_RULE_INSET_CAP_END),
+                inset_junction_start: initial(property_id::ROW_RULE_INSET_JUNCTION_START),
+                inset_junction_end: initial(property_id::ROW_RULE_INSET_JUNCTION_END),
+                rule_break: crate::css::css_enums::rule_break::NORMAL,
+                visibility_items: crate::css::css_enums::rule_visibility_items::NORMAL,
+            },
+            rule_overlap: crate::css::css_enums::rule_overlap::ROW_OVER_COLUMN,
             content_visibility: crate::css::css_enums::content_visibility::VISIBLE,
         }
     }
@@ -6634,7 +6663,6 @@ impl FontValues {
             resolved_font_cap_height: 0.0,
             resolved_font_zero_advance: 0.0,
             resolved_first_available_font: std::ptr::null(),
-            font_cascade_list: libgfx_rust::font::FontCascadeListHandle::null(),
             frozen_font_list: libgfx_rust::font::FrozenFontListRef::null(),
             font_weight: 400.0,
             font_width: 100.0,
@@ -6646,6 +6674,7 @@ impl FontValues {
             font_optical_sizing: initial(property_id::FONT_OPTICAL_SIZING),
             font_synthesis_weight: initial(property_id::FONT_SYNTHESIS_WEIGHT),
             font_synthesis_style: initial(property_id::FONT_SYNTHESIS_STYLE),
+            font_synthesis_small_caps: initial(property_id::FONT_SYNTHESIS_SMALL_CAPS),
             font_feature_settings: initial(property_id::FONT_FEATURE_SETTINGS),
             font_kerning: initial(property_id::FONT_KERNING),
             font_language_override: initial(property_id::FONT_LANGUAGE_OVERRIDE),

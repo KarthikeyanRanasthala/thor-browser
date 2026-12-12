@@ -12,9 +12,10 @@ use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 
 use super::audio_buffer::AudioBuffer;
+use crate::bindings::WebIdlResult;
 use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::EventInit;
 
 pub(crate) struct AudioProcessingEventInit {
@@ -26,7 +27,6 @@ pub(crate) struct AudioProcessingEventInit {
 
 // https://webaudio.github.io/web-audio-api/#AudioProcessingEvent
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct AudioProcessingEvent {
     pub(crate) event: CppEvent,
     playback_time: f64,
@@ -59,7 +59,7 @@ impl AudioProcessingEvent {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: AudioProcessingEventInit,
     ) -> WebIdlResult<Ref<Self>> {
@@ -79,15 +79,19 @@ impl AudioProcessingEvent {
         ))
     }
 
-    pub(crate) fn playback_time(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn event(&self) -> &CppEvent {
+        &self.event
+    }
+
+    pub(crate) fn playback_time(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.playback_time)
     }
 
-    pub(crate) fn input_buffer(&self, _: &mut CallContext) -> WebIdlResult<Ref<AudioBuffer>> {
+    pub(crate) fn input_buffer(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioBuffer>> {
         Ok(self.input_buffer)
     }
 
-    pub(crate) fn output_buffer(&self, _: &mut CallContext) -> WebIdlResult<Ref<AudioBuffer>> {
+    pub(crate) fn output_buffer(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioBuffer>> {
         Ok(self.output_buffer)
     }
 }

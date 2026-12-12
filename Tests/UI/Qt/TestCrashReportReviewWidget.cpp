@@ -7,6 +7,7 @@
 #include <AK/LexicalPath.h>
 #include <AK/ScopeGuard.h>
 #include <AK/Vector.h>
+#include <LibCore/BrowserVersion.h>
 #include <LibCore/Directory.h>
 #include <LibCore/File.h>
 #include <LibCore/StandardPaths.h>
@@ -33,7 +34,7 @@ using Ladybird::CrashReportReviewWidget;
 using WebView::ReportSubmission;
 
 static constexpr auto report_text = "Ladybird crash report, format 1\n"
-                                    "Process: WebContent\n"
+                                    "Process: ladybird-render\n"
                                     "Version: 1.0\n"
                                     "Termination signal: SIGSEGV\n"
                                     "Termination signal number: 11\n"
@@ -55,7 +56,7 @@ static void cleanup()
 
 static ByteString write_report(StringView timestamp)
 {
-    auto name = ByteString::formatted("{}-WebContent-abc123.txt", timestamp);
+    auto name = ByteString::formatted("{}-ladybird-render-abc123.txt", timestamp);
     auto directory = MUST(Core::Directory::create(test_directory(), Core::Directory::CreateDirectories::Yes));
     auto file = MUST(directory.open(name, Core::File::OpenMode::Write));
     MUST(file->write_until_depleted(report_text.bytes()));
@@ -114,7 +115,7 @@ TEST_CASE(the_details_of_a_report_take_the_dark_interface_theme_where_qt_keeps_a
 
     QLabel* process = nullptr;
     for (auto* label : widget.findChildren<QLabel*>()) {
-        if (label->text() == QStringLiteral("WebContent"))
+        if (label->text() == QStringLiteral("ladybird-render"))
             process = label;
     }
     VERIFY(process);
@@ -281,7 +282,7 @@ TEST_CASE(sending_shows_its_progress_and_outcome)
 
     widget.show_sent();
     EXPECT_EQ(status_title(widget), "Report sent");
-    EXPECT_EQ(message.text(), "Thank you for helping Ladybird.");
+    EXPECT_EQ(message.text(), "Thank you for helping " BROWSER_NAME ".");
 }
 
 TEST_CASE(the_full_report_is_shown_in_place_of_the_review)

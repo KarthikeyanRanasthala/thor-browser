@@ -48,6 +48,10 @@ impl PropertyKey {
     pub const NUMBER_FLAG: usize = 3;
     const FLAG_MASK: usize = 3;
 
+    pub fn raw_bits(&self) -> usize {
+        self.0.get()
+    }
+
     pub fn from_value(vm: &Vm, value: Value) -> ThrowCompletionOr<PropertyKey> {
         assert!(!value.is_empty());
         if value.is_symbol() {
@@ -89,7 +93,7 @@ impl PropertyKey {
 
     pub fn from_fly_string(string: Utf16FlyString, string_may_be_number: StringMayBeNumber) -> Self {
         if string_may_be_number == StringMayBeNumber::Yes
-            && let Some(property_index) = array_index_of_canonical_string(Utf16View::of_fly_string(&string))
+            && let Some(property_index) = Utf16View::of_fly_string(&string).as_array_index()
         {
             return Self::from_array_index(property_index);
         }
@@ -175,29 +179,6 @@ impl PropertyKey {
     }
 }
 
-/// The index an array-index string stands for, if it is one: the canonical decimal form of an integer below u32::MAX,
-/// which a PropertyKey stores as a number.
-fn array_index_of_canonical_string(string: Utf16View<'_>) -> Option<u32> {
-    if string.is_empty() {
-        return None;
-    }
-    let first_code_unit = string.code_unit_at(0);
-    let is_ascii_digit = |code_unit: u16| (u16::from(b'0')..=u16::from(b'9')).contains(&code_unit);
-    if !is_ascii_digit(first_code_unit) || (first_code_unit == u16::from(b'0') && string.length_in_code_units() > 1) {
-        return None;
-    }
-    let mut property_index: u32 = 0;
-    for code_unit in string.code_units() {
-        if !is_ascii_digit(code_unit) {
-            return None;
-        }
-        property_index = property_index
-            .checked_mul(10)?
-            .checked_add(u32::from(code_unit - u16::from(b'0')))?;
-    }
-    (property_index < u32::MAX).then_some(property_index)
-}
-
 impl From<u32> for PropertyKey {
     fn from(index: u32) -> Self {
         Self::from_number(u64::from(index))
@@ -257,7 +238,7 @@ impl Hash for PropertyKey {
 
 // SAFETY: A key reaches a cell only when it holds a symbol, which this visits.
 unsafe impl Trace for PropertyKey {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         if self.is_symbol() {
             visitor.visit(self.as_symbol());
         }

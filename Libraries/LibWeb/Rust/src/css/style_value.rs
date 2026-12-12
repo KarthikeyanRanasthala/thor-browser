@@ -15,16 +15,12 @@ use crate::css::style_value_arc::OwnedStyleValue;
 use crate::css::style_value_arc::StyleValueArc;
 use std::ffi::c_void;
 
-use crate::css::css_tokenizer::{
-    ParserSource, ParserTokenKind, SourcePosition, TokenizerInput, trim_component_value_boundary_whitespace,
-};
+use crate::css::css_tokenizer::{ParserSource, ParserTokenKind, SourcePosition, TokenizerInput};
 use crate::css::parser::arbitrary_substitution::SubstitutionFunctionsPresence;
 use crate::css::parser::component_value::{
     ComponentKind, ComponentSerializationMode, ComponentValue, ComponentValueList,
 };
-use crate::css::serialize::{
-    original_component_values_source, serialize_component_values_to_utf16, trim_ascii_whitespace_start,
-};
+use crate::css::serialize::{original_component_values_source, serialize_component_values_to_utf16};
 
 pub(crate) use crate::css::css_string::{CssString, CssStringList};
 
@@ -985,21 +981,6 @@ pub struct RetainedRequestUrlModifier {
     string_value: CssString,
 }
 
-/// Host input records carry leaked AK string references, never Rust string handles.
-#[repr(C)]
-pub struct FfiRequestUrlModifier {
-    modifier_type: u8,
-    enum_value: u8,
-    string_value: usize,
-}
-
-#[repr(C)]
-pub struct FfiCounterDefinition {
-    name: usize,
-    is_reversed: bool,
-    value: RetainedStyleValueData,
-}
-
 impl RetainedRequestUrlModifier {
     pub(crate) fn from_enum(modifier_type: u8, enum_value: u8) -> Self {
         Self {
@@ -1035,23 +1016,6 @@ impl RetainedRequestUrlModifier {
 pub struct RetainedRequestUrlModifierList {
     pointer: *mut RetainedRequestUrlModifier,
     length: usize,
-}
-
-impl RetainedRequestUrlModifierList {
-    /// Copies and releases each modifier's leaked host string reference.
-    unsafe fn from_raw(elements: *const FfiRequestUrlModifier, length: usize) -> Self {
-        let modifiers: Vec<RetainedRequestUrlModifier> = (0..length)
-            .map(|i| {
-                let element = unsafe { &*elements.add(i) };
-                RetainedRequestUrlModifier {
-                    modifier_type: element.modifier_type,
-                    enum_value: element.enum_value,
-                    string_value: unsafe { CssString::from_leaked_raw(element.string_value) },
-                }
-            })
-            .collect();
-        Self::from_vec(modifiers)
-    }
 }
 
 retained_list!(RetainedRequestUrlModifierList, RetainedRequestUrlModifier);
@@ -1106,22 +1070,6 @@ impl RetainedCounterDefinition {
 pub struct RetainedCounterDefinitionList {
     pointer: *mut RetainedCounterDefinition,
     length: usize,
-}
-
-impl RetainedCounterDefinitionList {
-    unsafe fn from_raw(elements: *const FfiCounterDefinition, length: usize) -> Self {
-        let elements = (0..length)
-            .map(|i| {
-                let element = unsafe { &*elements.add(i) };
-                RetainedCounterDefinition {
-                    name: unsafe { CssString::from_leaked_raw(element.name) },
-                    is_reversed: element.is_reversed,
-                    value: unsafe { std::ptr::read(&raw const element.value) },
-                }
-            })
-            .collect();
-        Self::from_vec(elements)
-    }
 }
 
 retained_list!(RetainedCounterDefinitionList, RetainedCounterDefinition);
@@ -3246,15 +3194,14 @@ pub const COMPUTED_FONT_FAMILY_STRING: u8 = 2;
 /// Copies the entries of a computed font-family value without constructing C++ StyleValues.
 ///
 /// # Safety
-/// `value` must point at live font-family StyleValueData. When `output` is non-null, it must
-/// point at space for at least `capacity` entries.
+/// When `output` is non-null, it must point at space for at least `capacity` entries.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_style_value_copy_computed_font_families(
-    value: *const c_void,
+    value: &StyleValueData,
     output: *mut FfiComputedFontFamilyEntry,
     capacity: usize,
 ) -> usize {
-    let StyleValueData::ValueList { values, .. } = (unsafe { &*(value as *const StyleValueData) }) else {
+    let StyleValueData::ValueList { values, .. } = value else {
         unreachable!("computed font-family must be a value list");
     };
     if output.is_null() {
@@ -4109,11 +4056,6 @@ pub extern "C" fn rust_style_value_create_number(value: f64) -> *const StyleValu
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_create_integer(value: i32) -> *const StyleValueData {
-    StyleValueArc::into_raw(shared_style_value(StyleValueData::Integer { value }))
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn rust_style_value_create_angle(value: f64, unit: u8) -> *const StyleValueData {
     StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::Angle { value, unit }))
 }
@@ -4182,20 +4124,6 @@ pub extern "C" fn rust_style_value_create_guaranteed_invalid() -> *const StyleVa
     StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::GuaranteedInvalid))
 }
 
-/// Takes ownership of one leaked reference to the name and one strong reference to the value data.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_value_create_function(
-    name: usize,
-    value: OwnedStyleValue,
-) -> *const StyleValueData {
-    StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::Function(StyleValueBox::new(
-        FunctionPayload {
-            name: unsafe { CssString::from_leaked_raw(name) },
-            value: RetainedStyleValueData::from_arc(value.into_arc()),
-        },
-    ))))
-}
-
 /// Takes ownership of one strong reference to the angle value data if it is non-null.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_style_value_create_font_style(
@@ -4261,93 +4189,24 @@ pub unsafe extern "C" fn rust_style_value_create_shorthand(
     ))))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_create_display(raw: u32) -> *const StyleValueData {
-    StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::Display { raw }))
-}
-
-/// Creates an unresolved value from borrowed token source, deriving its source text according to
-/// the requested SourceTextMode and retaining the component tree.
-///
-/// Takes ownership of one strong reference to `parsed_value` when it is non-null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_value_create_unresolved_from_source(
-    token_source_ascii_units: *const u8,
-    token_source_code_units: *const u16,
-    token_source_length: usize,
-    source_text_mode: u8,
-    presence_attr: bool,
-    presence_dashed_function: bool,
-    presence_env: bool,
-    presence_if: bool,
-    presence_inherit: bool,
-    presence_var: bool,
-    contains_attr_tainted_values: bool,
-    parsed_value: *const StyleValueData,
-) -> *const StyleValueData {
-    let token_source = unsafe {
-        TokenizerInput::from_raw_parts(token_source_ascii_units, token_source_code_units, token_source_length)
-    }
-    .unwrap_or_default();
+/// An unresolved value of the borrowed token source, which keeps its text as it is written.
+pub(crate) fn unresolved_style_value_from_source(
+    token_source: TokenizerInput<'_>,
+    presence: SubstitutionFunctionsPresence,
+) -> StyleValueData {
     let components = crate::css::parser::component_value::consume_a_list_of_component_values(
         crate::css::css_tokenizer::tokenize_for_parser(token_source),
     )
     .unwrap_or_default();
-    let normalized = serialize_component_values_to_utf16(&components, ComponentSerializationMode::Normalized);
-    let source_text = match source_text_mode {
-        0 | 1 => serialize_component_values_to_utf16(&components, ComponentSerializationMode::PreserveNumericSource),
-        2 => original_component_values_source(&components).unwrap_or(normalized),
-        _ => unreachable!("unknown unresolved source text mode"),
-    };
-    let source_text = if source_text_mode == 0 {
-        trim_component_value_boundary_whitespace(&source_text)
-    } else if source_text_mode == 1 {
-        trim_ascii_whitespace_start(&source_text)
-    } else {
-        &source_text
-    };
-    let presence = SubstitutionFunctionsPresence {
-        attr: presence_attr,
-        dashed_function: presence_dashed_function,
-        env: presence_env,
-        if_: presence_if,
-        inherit: presence_inherit,
-        var: presence_var,
-    };
-    let payload = UnresolvedBox::new(
-        TokenizerInput::Utf16(source_text),
+    let source_text = original_component_values_source(&components)
+        .unwrap_or_else(|| serialize_component_values_to_utf16(&components, ComponentSerializationMode::Normalized));
+    StyleValueData::Unresolved(UnresolvedBox::new(
+        TokenizerInput::Utf16(&source_text),
         UnresolvedValueComponents::OfText(&components),
         presence,
-        contains_attr_tainted_values,
-        unsafe { RetainedStyleValueData::from_retained_optional_pointer(parsed_value) },
-    );
-    StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::Unresolved(payload)))
-}
-
-/// Takes ownership of the definitions' retained strings and values.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_value_create_counter_definitions(
-    definitions: *const FfiCounterDefinition,
-    length: usize,
-) -> *const StyleValueData {
-    StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::CounterDefinitions(
-        StyleValueBox::new(CounterDefinitionsPayload {
-            counter_definitions: unsafe { RetainedCounterDefinitionList::from_raw(definitions, length) },
-        }),
-    )))
-}
-
-/// A counter style reference by name. Takes ownership of one leaked reference to the name.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_value_create_counter_style(name: usize) -> *const StyleValueData {
-    StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::CounterStyle(StyleValueBox::new(
-        CounterStylePayload {
-            is_symbols: false,
-            name: unsafe { CssString::from_leaked_raw(name) },
-            symbols_type: 0,
-            symbols: CssStringList::from_strings(Vec::new()),
-        },
-    ))))
+        false,
+        RetainedStyleValueData::none(),
+    ))
 }
 
 /// Takes ownership of one strong reference to each non-null value and one leaked reference to
@@ -4383,32 +4242,6 @@ pub unsafe extern "C" fn rust_style_value_create_color_function(
     ))))
 }
 
-/// Copies the borrowed native URL text and takes ownership of each modifier string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_value_create_image(
-    url: crate::css::ffi_support::FfiUtf16View,
-    url_type: u8,
-    url_modifiers: *const FfiRequestUrlModifier,
-    url_modifier_count: usize,
-    resource_base_url: crate::css::ffi_support::FfiUtf16View,
-    has_resource_base_url: bool,
-) -> *const StyleValueData {
-    StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::Image(StyleValueBox::new(
-        ImagePayload {
-            url: RetainedString::from_units(url.units().expect("invalid URL text")),
-            url_type,
-            url_modifiers: unsafe { RetainedRequestUrlModifierList::from_raw(url_modifiers, url_modifier_count) },
-            resource_context: ImageResourceContext {
-                base_url: RetainedString::from_units(resource_base_url.units().expect("invalid base URL text")),
-                has_base_url: has_resource_base_url,
-                has_parent_style_sheet_origin_clean: false,
-                parent_style_sheet_origin_clean: false,
-                should_absolutize_url_for_computed_value: false,
-            },
-        },
-    ))))
-}
-
 pub(crate) unsafe fn release_style_value(value: *const StyleValueData) {
     if value.is_null() {
         return;
@@ -4417,8 +4250,8 @@ pub(crate) unsafe fn release_style_value(value: *const StyleValueData) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_value_release(value: *const StyleValueData) {
-    unsafe { release_style_value(value) };
+pub extern "C" fn rust_style_value_release(value: OwnedStyleValue) {
+    drop(value);
 }
 
 /// Whether two shared style values hold the same value.
@@ -4497,6 +4330,62 @@ pub(crate) unsafe fn retain_style_value(value: *const StyleValueData) -> *const 
         unsafe { StyleValueArc::increment_strong_count(value) };
     }
     value
+}
+
+impl RetainedImageSetOption {
+    /// Whether the option has no type() or one of a supported image MIME type.
+    fn has_supported_type(&self) -> bool {
+        self.type_string().is_none_or(|type_string| {
+            crate::html::source_set::is_supported_image_type(ak::Utf16StringUnits::Utf16(type_string.units()))
+        })
+    }
+}
+
+/// The resolution of an image-set() option, in dots per CSS pixel.
+fn image_set_option_resolution(resolution: &StyleValueData) -> Option<f64> {
+    match resolution {
+        StyleValueData::Resolution { value, unit } => {
+            Some(value * crate::css::calc::RESOLUTION_UNIT_CANONICAL_RATIOS[*unit as usize])
+        }
+        StyleValueData::Calculated { .. } => match crate::css::calc::collapse_calculated_without_context(resolution)? {
+            StyleValueData::Resolution { value, .. } => Some(value),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The option of the image-set() `image_set` that a device with `device_pixels_per_css_pixel` device pixels per CSS
+/// pixel shows: of the options of a supported type, the one of the lowest resolution at least the device's, or else the
+/// one of the highest resolution. Answers the index of the option and its resolution in dots per CSS pixel.
+pub(crate) fn image_set_select_option(
+    image_set: &ImageSetPayload,
+    device_pixels_per_css_pixel: f64,
+) -> Option<(u32, f64)> {
+    let mut best_below: Option<(u32, f64)> = None;
+    let mut best_above: Option<(u32, f64)> = None;
+    for (option_index, option) in image_set.options.as_slice().iter().enumerate() {
+        if !option.has_supported_type() {
+            continue;
+        }
+        let Some(resolution) = image_set_option_resolution(option.resolution.data()) else {
+            continue;
+        };
+        // INTEROP: An option with a resolution of 0 would have an infinite natural size. Other engines never choose it,
+        //          so an image-set() of such options alone is an invalid image.
+        if resolution.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+            continue;
+        }
+        let option_index = u32::try_from(option_index).expect("an image-set() has fewer than 2^32 options");
+        if resolution >= device_pixels_per_css_pixel {
+            if best_above.is_none_or(|(_, best)| resolution < best) {
+                best_above = Some((option_index, resolution));
+            }
+        } else if best_below.is_none_or(|(_, best)| resolution > best) {
+            best_below = Some((option_index, resolution));
+        }
+    }
+    best_above.or(best_below)
 }
 
 #[unsafe(no_mangle)]
@@ -4588,8 +4477,8 @@ mod substitution_clone_tests {
         assert_ne!(original.as_slice()[0].pointer(), cloned_values.as_slice()[0].pointer());
 
         unsafe {
-            rust_style_value_release(shorthand);
-            rust_style_value_release(cloned_shorthand);
+            drop(StyleValueArc::from_raw(shorthand));
+            drop(StyleValueArc::from_raw(cloned_shorthand));
         }
     }
 }

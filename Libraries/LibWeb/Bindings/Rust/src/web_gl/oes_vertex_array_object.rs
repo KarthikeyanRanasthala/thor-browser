@@ -11,12 +11,12 @@ use libjs_rust::api::{Gc, Realm, Trace, Vm};
 use super::state::VertexArrayBinding;
 use super::state::{ContextRef, ContextState};
 use super::web_gl_vertex_array_object_oes::WebGLVertexArrayObjectOES;
+use crate::bindings::WebIdlResult;
 use crate::bindings::interface::Inherits;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct OESVertexArrayObject {
     context: ContextRef,
 }
@@ -41,7 +41,10 @@ impl OESVertexArrayObject {
         )
     }
 
-    pub(crate) fn create_vertex_array_oes(&self, cx: &mut CallContext) -> WebIdlResult<Ref<WebGLVertexArrayObjectOES>> {
+    pub(crate) fn create_vertex_array_oes(
+        &self,
+        cx: &BrandedCallContext<'_>,
+    ) -> WebIdlResult<Ref<WebGLVertexArrayObjectOES>> {
         let context = self.context.state();
         let mut handle = [0];
         context.proxy.gen_vertex_arrays_oes(&mut handle);
@@ -50,7 +53,7 @@ impl OESVertexArrayObject {
 
     pub(crate) fn delete_vertex_array_oes(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         array_object: Option<Ref<WebGLVertexArrayObjectOES>>,
     ) -> WebIdlResult<()> {
         let context = self.context.state();
@@ -70,7 +73,7 @@ impl OESVertexArrayObject {
 
     pub(crate) fn is_vertex_array_oes(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         array_object: Option<Ref<WebGLVertexArrayObjectOES>>,
     ) -> WebIdlResult<bool> {
         let context = self.context.state();
@@ -85,7 +88,7 @@ impl OESVertexArrayObject {
 
     pub(crate) fn bind_vertex_array_oes(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         array_object: Option<Ref<WebGLVertexArrayObjectOES>>,
     ) -> WebIdlResult<()> {
         let context = self.context.state();

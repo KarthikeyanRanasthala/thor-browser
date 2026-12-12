@@ -680,9 +680,25 @@ pub(in crate::css::style) struct ProjectionGeneration {
     rows: ColumnSnapshot<Row, ROWS_PER_CHUNK>,
     committed: ColumnSnapshot<Row, ROWS_PER_CHUNK>,
     shadows: ShadowSnapshot,
+    text_assigned_slots: crate::cow_map::CowMap<StyleNodeID, StyleNodeID>,
 }
 
 impl ProjectionGeneration {
+    /// The slot a text node is assigned to in this generation, as [`Projection::assigned_slot_of`] answers for one.
+    pub(in crate::css::style) fn text_assigned_slot_of(&self, node: StyleNodeID) -> Option<StyleNodeID> {
+        node.text_index()?;
+        self.text_assigned_slots.get(&node).copied()
+    }
+
+    /// The host of a shadow root in this generation, as [`Projection::host_of`] answers.
+    pub(in crate::css::style) fn host_of(&self, shadow_root: StyleNodeID) -> Option<StyleNodeID> {
+        // NB: The column only reaches as far as the last element that has a shadow root.
+        self.shadows
+            .get(shadow_root.element_slot())
+            .and_then(Option::as_deref)
+            .and_then(|shadow| shadow.host)
+    }
+
     /// The element `node` inherits from in this generation, as [`Projection::inheritance_parent`] answers for an
     /// element.
     pub(in crate::css::style) fn element_inheritance_parent(&self, node: StyleNodeID) -> Option<StyleNodeID> {
@@ -691,13 +707,7 @@ impl ProjectionGeneration {
             return Some(slot);
         }
         let parent = row.links.parent?;
-        // NB: The column only reaches as far as the last element that has a shadow root.
-        let host = self
-            .shadows
-            .get(parent.element_slot())
-            .and_then(Option::as_deref)
-            .and_then(|shadow| shadow.host);
-        Some(host.unwrap_or(parent))
+        Some(self.host_of(parent).unwrap_or(parent))
     }
 
     /// The link around `element`, walking up as `DOM::Node::enclosing_link_element()` does: no link where none is
@@ -795,8 +805,6 @@ pub(in crate::css::style) struct Projection {
     host_fact_sets: Arc<HostFactSets>,
     /// A slotted text node's slot. Text nodes have no rows, and a slotted one is rare.
     text_assigned_slots: crate::cow_map::CowMap<StyleNodeID, StyleNodeID>,
-    /// The elements whose facts say they are disabled, as the host last published them.
-    disabled: crate::cow_map::CowSet<StyleNodeID>,
     /// The elements whose rows the host's publications wrote since the last barrier.
     written: WrittenRows,
     /// Each write since the last barrier, which whether a written row changes the committed
@@ -927,7 +935,6 @@ impl Projection {
             bytes += texts.values().map(|text| size_of_val::<[u16]>(text)).sum::<usize>();
         }
         bytes += self.text_assigned_slots.heap_size();
-        bytes += self.disabled.heap_size();
         if let Some(watched_keys) = &self.watched_keys {
             bytes += sizer.arc_shallow(watched_keys) + crate::heap_size::set_bytes(&watched_keys.keys);
         }
@@ -983,6 +990,7 @@ impl Projection {
             rows: self.rows.clone(),
             committed: self.committed.clone(),
             shadows: self.shadows.clone(),
+            text_assigned_slots: self.text_assigned_slots.clone(),
         }
     }
 
@@ -1345,7 +1353,6 @@ impl Projection {
             catalogs,
             host_fact_sets,
             text_assigned_slots,
-            disabled,
             written,
             links_written,
             relations_written,
@@ -1360,7 +1367,6 @@ impl Projection {
         self.catalogs = catalogs;
         self.host_fact_sets = host_fact_sets;
         self.text_assigned_slots = text_assigned_slots;
-        self.disabled = disabled;
         for node in written {
             self.note_written(node, node.element_slot());
             self.pending_change_scan.writes.push(node);
@@ -1397,12 +1403,6 @@ impl Projection {
     }
 
     // -- Reads ---------------------------------------------------------------------------------
-
-    /// The elements whose facts as written say they are disabled.
-    #[must_use]
-    pub(in crate::css::style) fn written_disabled(&self) -> &crate::cow_map::CowSet<StyleNodeID> {
-        &self.disabled
-    }
 
     /// One past the greatest element slot the projection holds a row for.
     #[must_use]
@@ -2088,36 +2088,48 @@ impl ChangePass {
     const ALL: [Self; 3] = [Self::Relations, Self::Facts, Self::States];
 }
 
-/// Visit what is in one of `a` and `b`, sorted lists, and not in the other.
-fn for_each_difference<T: Ord + Copy>(a: &[T], b: &[T], mut visit: impl FnMut(T)) {
-    let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
-    loop {
-        match (a.peek(), b.peek()) {
-            (None, None) => return,
-            (Some(&&x), None) => {
-                visit(x);
-                a.next();
+/// Merge two lists sorted by key, visiting each added, removed or changed key once.
+fn for_each_difference<T: Copy + Eq>(
+    mut before: &[T],
+    mut after: &[T],
+    key: impl Fn(T) -> StyleAtomID,
+    mut visit: impl FnMut(StyleAtomID),
+) {
+    while let ([old, old_rest @ ..], [new, new_rest @ ..]) = (before, after) {
+        let old_key = key(*old);
+        let new_key = key(*new);
+        match old_key.cmp(&new_key) {
+            std::cmp::Ordering::Less => {
+                visit(old_key);
+                before = old_rest;
             }
-            (None, Some(&&y)) => {
-                visit(y);
-                b.next();
+            std::cmp::Ordering::Greater => {
+                visit(new_key);
+                after = new_rest;
             }
-            (Some(&&x), Some(&&y)) => match x.cmp(&y) {
-                std::cmp::Ordering::Less => {
-                    visit(x);
-                    a.next();
+            std::cmp::Ordering::Equal => {
+                if old != new {
+                    visit(old_key);
                 }
-                std::cmp::Ordering::Greater => {
-                    visit(y);
-                    b.next();
-                }
-                std::cmp::Ordering::Equal => {
-                    a.next();
-                    b.next();
-                }
-            },
+                before = old_rest;
+                after = new_rest;
+            }
         }
     }
+    for &entry in before.iter().chain(after) {
+        visit(key(entry));
+    }
+}
+
+fn for_each_unsorted_difference(before: &[StyleAtomID], after: &[StyleAtomID], visit: impl FnMut(StyleAtomID)) {
+    if before == after {
+        return;
+    }
+    let mut before = SmallVec::<[StyleAtomID; 4]>::from_slice(before);
+    let mut after = SmallVec::<[StyleAtomID; 4]>::from_slice(after);
+    before.sort_unstable();
+    after.sort_unstable();
+    for_each_difference(&before, &after, std::convert::identity, visit);
 }
 
 /// Note what one pass over the elements of a transaction finds changed of `node` between its row
@@ -2160,43 +2172,26 @@ fn note_changes(
             if was.id() != is.id() {
                 note(ElementChange::Id(was.id(), is.id()));
             }
-            for_each_difference(was.classes(), is.classes(), |class| {
+            for_each_difference(was.classes(), is.classes(), std::convert::identity, |class| {
                 note(ElementChange::Feature(LocalFeatureKey::Class(class)));
             });
-            let mut parts: SmallVec<[StyleAtomID; 4]> = SmallVec::from_slice(was.parts());
-            parts.sort_unstable();
-            let mut now: SmallVec<[StyleAtomID; 4]> = SmallVec::from_slice(is.parts());
-            now.sort_unstable();
-            for_each_difference(&parts, &now, |part| {
+            for_each_unsorted_difference(was.parts(), is.parts(), |part| {
                 note(ElementChange::Feature(LocalFeatureKey::Part(part)));
             });
-            parts.clear();
-            parts.extend_from_slice(was.custom_states());
-            parts.sort_unstable();
-            now.clear();
-            now.extend_from_slice(is.custom_states());
-            now.sort_unstable();
-            for_each_difference(&parts, &now, |state| {
+            for_each_unsorted_difference(was.custom_states(), is.custom_states(), |state| {
                 note(ElementChange::Feature(LocalFeatureKey::CustomState(state)));
             });
             if was.has_text_content() != is.has_text_content() {
                 note(ElementChange::Feature(LocalFeatureKey::Emptiness));
             }
-            // An attribute whose value moved is one change, as one that came or went is.
-            let names = |attributes: &[AttributeFact]| -> SmallVec<[StyleAtomID; 8]> {
-                attributes.iter().map(|attribute| attribute.name).collect()
-            };
-            let (old_names, new_names) = (names(was.attributes()), names(is.attributes()));
-            for_each_difference(&old_names, &new_names, |name| {
-                note(ElementChange::Feature(LocalFeatureKey::Attribute(name)));
-            });
-            for attribute in was.attributes() {
-                if let Ok(index) = new_names.binary_search(&attribute.name)
-                    && is.attributes()[index].value != attribute.value
-                {
-                    note(ElementChange::Feature(LocalFeatureKey::Attribute(attribute.name)));
-                }
-            }
+            for_each_difference(
+                was.attributes(),
+                is.attributes(),
+                |attribute| attribute.name,
+                |name| {
+                    note(ElementChange::Feature(LocalFeatureKey::Attribute(name)));
+                },
+            );
             if was.language() != is.language() {
                 note(ElementChange::Feature(LocalFeatureKey::Language));
             }
@@ -3011,6 +3006,27 @@ mod tests {
             fork.test_writer.rows_version(),
             version,
             "an edit that changes nothing copies no chunk"
+        );
+    }
+
+    #[test]
+    fn attribute_changes_visit_each_changed_name_once() {
+        let mut projection = document();
+        let node = element(3);
+        let removed = StyleAtomID(12);
+        let unchanged = StyleAtomID(16);
+        let added = StyleAtomID(25);
+        projection.set_attribute(node, removed, HREF_VALUE, true);
+        projection.set_attribute(node, unchanged, HREF_VALUE, true);
+        projection.commit();
+
+        projection.set_attribute(node, removed, StyleAtomID::NONE, false);
+        projection.set_attribute(node, HREF, StyleAtomID(22), true);
+        projection.set_attribute(node, added, HREF_VALUE, true);
+        projection.commit();
+        assert_eq!(
+            projection.changes(),
+            [removed, HREF, added].map(|name| (node, ElementChange::Feature(LocalFeatureKey::Attribute(name))))
         );
     }
 

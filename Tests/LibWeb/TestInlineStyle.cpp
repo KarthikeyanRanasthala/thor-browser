@@ -5,20 +5,18 @@
  */
 
 #include <LibCore/AnonymousBuffer.h>
+#include <LibFetch/Loader/ContentBlocker.h>
 #include <LibGC/CellAllocator.h>
-#include <LibJS/Runtime/Realm.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/DOM/ElementFactory.h>
+#include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/HTMLDocument.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/Loader/ContentBlocker.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/FontPlugin.h>
@@ -82,10 +80,8 @@ static void install_font_plugin()
 TEST_CASE(replacing_custom_property_only_inline_blocks_updates_dependent_style)
 {
     install_font_plugin();
-    auto principal_realm = Web::Bindings::create_a_principal_javascript_realm();
-    VERIFY(principal_realm.ptr());
-    auto& vm = Web::Bindings::main_thread_vm();
-    auto client = vm.heap().allocate<TestPageClient>();
+    (void)Web::Bindings::create_a_window_for_testing();
+    auto client = GC::Heap::the().allocate<TestPageClient>();
     auto page = Web::Page::create(client);
     client->m_page = page.ptr();
     auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
@@ -116,11 +112,9 @@ TEST_CASE(replacing_custom_property_only_inline_blocks_updates_dependent_style)
 TEST_CASE(content_blocking_policy_isolated_between_pages)
 {
     install_font_plugin();
-    auto principal_realm = Web::Bindings::create_a_principal_javascript_realm();
-    VERIFY(principal_realm.ptr());
-    auto& vm = Web::Bindings::main_thread_vm();
+    (void)Web::Bindings::create_a_window_for_testing();
     auto make_page = [&] {
-        auto client = vm.heap().allocate<TestPageClient>();
+        auto client = GC::Heap::the().allocate<TestPageClient>();
         auto page = Web::Page::create(client);
         client->m_page = page.ptr();
         auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
@@ -129,7 +123,7 @@ TEST_CASE(content_blocking_policy_isolated_between_pages)
         if (!document.body())
             MUST(document.populate_with_html_head_and_body());
         auto element = MUST(Web::DOM::create_element(document, "div"_utf16_fly_string, Web::Namespace::HTML));
-        element->set_attribute("class"_fly_string, "advertisement"_utf16);
+        element->set_attribute_value(Web::HTML::AttributeNames::class_, "advertisement"_utf16);
         MUST(document.body()->append_child(element));
         return page;
     };

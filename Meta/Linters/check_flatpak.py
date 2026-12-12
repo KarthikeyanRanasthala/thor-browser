@@ -36,9 +36,7 @@ flatpak_build_tools = [
 
 # List of libraries that are transitive dependencies
 # These are in the manifest to fetch before building, but not explicitely versioned
-flatpak_transitive_deps = [
-    "libyuv",
-]
+flatpak_transitive_deps = []
 
 # List of libraries that are in the Flatpak runtime and therefore not in the manifest
 # See: https://docs.flatpak.org/en/latest/available-runtimes.html#check-software-available-in-runtimes
@@ -48,6 +46,9 @@ flatpak_runtime_libs = [
     "freetype",
     "harfbuzz",
     "libjpeg-turbo",
+    "libpng",
+    "libva",
+    "libvpx",
     "nghttp2",
     "qtbase",
     "qtpositioning",
@@ -60,8 +61,10 @@ flatpak_runtime_libs = [
     "zlib",
 ]
 
-# List of build tools that vcpkg installs for its own builds, which the Flatpak SDK provides
+# List of build tools that vcpkg installs for its own builds, which the Flatpak SDK or modules provide
 vcpkg_host_tools = [
+    "ffmpeg-bin2c",
+    "glslang",
     "vcpkg-tool-meson",
 ]
 
@@ -69,8 +72,6 @@ vcpkg_host_tools = [
 vcpkg_not_linux = [
     "dirent",
     "md4c",
-    "mman",
-    "pthread",
     "sparkle",
 ]
 

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -42,7 +42,7 @@ fn typed_this_relative_time_format(vm: &Vm) -> ThrowCompletionOr<Gc<RelativeTime
 
 impl RelativeTimeFormatPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<RelativeTimeFormatPrototype> {
-        realm.create_object(vm, |_| RelativeTimeFormatPrototype {
+        realm.create_prototype_object(vm, |_| RelativeTimeFormatPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,

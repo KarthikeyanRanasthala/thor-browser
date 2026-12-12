@@ -45,9 +45,9 @@ public:
     };
     using Command = Variant<Submission, EndOfStream, Flush, ReplaceRing>;
 
-    static ErrorOr<NonnullRefPtr<DecoderSession>> create(ThreadSafeWeakRef<VideoDecoderServerConnection> connection, Core::EventLoop& connection_event_loop, ReadonlySpan<VideoDecoderRegistration> hosted_decoders, u64 decoder_id, u32 generation, CodecID codec_id, ByteBuffer codec_initialization_data)
+    static ErrorOr<NonnullRefPtr<DecoderSession>> create(ThreadSafeWeakRef<VideoDecoderServerConnection> connection, Core::EventLoop& connection_event_loop, ReadonlySpan<VideoDecoderRegistration> hosted_decoders, u64 decoder_id, u32 generation, ParsedCodec codec, u32 first_hosted_decoder_index, DecoderSearch decoder_search, ByteBuffer codec_initialization_data)
     {
-        auto session = TRY(adopt_nonnull_ref_or_enomem(new (nothrow) DecoderSession(move(connection), connection_event_loop, hosted_decoders, decoder_id, generation, codec_id, move(codec_initialization_data))));
+        auto session = TRY(adopt_nonnull_ref_or_enomem(new (nothrow) DecoderSession(move(connection), connection_event_loop, hosted_decoders, decoder_id, generation, move(codec), first_hosted_decoder_index, decoder_search, move(codec_initialization_data))));
         session->m_thread = TRY(Threading::Thread::try_create("Video Decoder"sv, [session]() -> intptr_t {
             session->run();
             return 0;
@@ -96,12 +96,14 @@ private:
         bool decode_completed { false };
     };
 
-    DecoderSession(ThreadSafeWeakRef<VideoDecoderServerConnection> connection, Core::EventLoop& connection_event_loop, ReadonlySpan<VideoDecoderRegistration> hosted_decoders, u64 decoder_id, u32 generation, CodecID codec_id, ByteBuffer codec_initialization_data)
+    DecoderSession(ThreadSafeWeakRef<VideoDecoderServerConnection> connection, Core::EventLoop& connection_event_loop, ReadonlySpan<VideoDecoderRegistration> hosted_decoders, u64 decoder_id, u32 generation, ParsedCodec codec, u32 first_hosted_decoder_index, DecoderSearch decoder_search, ByteBuffer codec_initialization_data)
         : m_connection(move(connection))
         , m_connection_event_loop(connection_event_loop)
         , m_hosted_decoders(hosted_decoders)
         , m_decoder_id(decoder_id)
-        , m_codec_id(codec_id)
+        , m_codec(move(codec))
+        , m_first_hosted_decoder_index(first_hosted_decoder_index)
+        , m_decoder_search(decoder_search)
         , m_codec_initialization_data(move(codec_initialization_data))
         , m_newest_requested_generation(generation)
         , m_generation(generation)
@@ -141,19 +143,17 @@ private:
 
     void create_decoder()
     {
-        auto decoder_or_error = [&] -> DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> {
-            for (auto const& registration : m_hosted_decoders) {
-                auto decoder = registration.create(m_codec_id, m_codec_initialization_data);
-                if (!decoder.is_error() || decoder.error().category() != DecoderErrorCategory::NotImplemented)
-                    return decoder;
-            }
-            return DecoderError::format(DecoderErrorCategory::NotImplemented, "The video decoder server has no decoder for codec {}", m_codec_id);
-        }();
+        auto decoder_or_error = create_video_decoder_in_set(m_hosted_decoders, m_codec, m_codec_initialization_data, m_first_hosted_decoder_index, m_decoder_search);
         if (decoder_or_error.is_error()) {
             fail(decoder_or_error.release_error());
             return;
         }
-        m_decoder = decoder_or_error.release_value();
+        auto decoder = decoder_or_error.release_value();
+        m_decoder = move(decoder.decoder);
+        m_reported_decoder_name = m_decoder->name();
+        m_connection.with_target([&](auto& connection) {
+            connection.async_decoder_created(m_decoder_id, decoder.index, m_reported_decoder_name);
+        });
         m_decoder->set_storage_freed_callback([wait_state = m_wait_state] {
             MutexLocker locker { wait_state->mutex };
             wait_state->storage_was_freed = true;
@@ -197,6 +197,17 @@ private:
         });
     }
 
+    void report_decoder_name_if_changed()
+    {
+        auto name = m_decoder->name();
+        if (name == m_reported_decoder_name)
+            return;
+        m_reported_decoder_name = move(name);
+        m_connection.with_target([&](auto& connection) {
+            connection.async_decoder_renamed(m_decoder_id, m_reported_decoder_name);
+        });
+    }
+
     void acknowledge_submission()
     {
         report_whether_any_decode_is_in_progress();
@@ -219,7 +230,7 @@ private:
         Optional<FixedArray<u8>> new_codec_configuration;
         if (submission.new_codec_configuration.has_value())
             new_codec_configuration = DECODER_TRY_ALLOC(FixedArray<u8>::create(submission.new_codec_configuration->bytes()));
-        CodedFrame coded_frame { m_codec_id, submission.presentation_timestamp, submission.decode_timestamp, submission.duration, submission.flags, move(data), move(new_codec_configuration) };
+        CodedFrame coded_frame { m_codec.codec_id(), submission.presentation_timestamp, submission.decode_timestamp, submission.duration, submission.flags, move(data), move(new_codec_configuration) };
         coded_frame.set_maximum_scene_luminance(submission.maximum_scene_luminance);
         return coded_frame;
     }
@@ -242,6 +253,7 @@ private:
         if (receive_result.is_error()) {
             fail(receive_result.release_error());
         } else {
+            report_decoder_name_if_changed();
             m_output_target = submission.output_target;
             take_outputs();
         }
@@ -250,12 +262,14 @@ private:
 
     void drain_to_end_of_stream(u32 generation)
     {
-        if (m_failure.has_value() || is_superseded_by_flush(generation))
+        if (is_superseded_by_flush(generation))
             return;
-        m_decoder->signal_end_of_stream();
-        m_output_target = {};
-        if (!take_outputs())
-            return;
+        if (!m_failure.has_value()) {
+            m_decoder->signal_end_of_stream();
+            m_output_target = {};
+            if (!take_outputs())
+                return;
+        }
         m_connection.with_target([&](auto& connection) {
             connection.async_decoder_drained(m_decoder_id, m_generation);
         });
@@ -313,14 +327,21 @@ private:
         auto pixels = frame->storage()->pixels();
 
         auto should_close_connection = false;
+        auto should_stall = false;
         m_connection.with_target([&](auto& connection) {
             // The frame is held before the client hears of it, so that its release cannot arrive first.
             auto frame_id = connection.hold_frame_until_released(move(frame));
             connection.async_frame_decoded(m_decoder_id, m_generation, frame_id, metadata, move(pixels));
             should_close_connection = connection.should_close_after_decoding_frame();
+            should_stall = connection.should_stall_after_decoding_frame();
         });
         if (should_close_connection)
             close_connection();
+        if (should_stall) {
+            MutexLocker locker { m_wait_state->mutex };
+            while (!m_exit_requested)
+                m_wait_state->condition.wait();
+        }
     }
 
     void close_connection()
@@ -338,7 +359,9 @@ private:
     Core::EventLoop& m_connection_event_loop;
     ReadonlySpan<VideoDecoderRegistration> const m_hosted_decoders;
     u64 const m_decoder_id;
-    CodecID const m_codec_id;
+    ParsedCodec const m_codec;
+    u32 const m_first_hosted_decoder_index;
+    DecoderSearch const m_decoder_search;
     ByteBuffer const m_codec_initialization_data;
 
     // Only the connection's thread uses this.
@@ -351,6 +374,7 @@ private:
 
     // Only the decoder thread uses these.
     OwnPtr<VideoDecoder> m_decoder;
+    String m_reported_decoder_name;
     Optional<DecoderError> m_failure;
     bool m_any_decode_was_reported_in_progress { false };
     u32 m_generation { 0 };
@@ -374,6 +398,9 @@ VideoDecoderServerConnection::~VideoDecoderServerConnection()
 void VideoDecoderServerConnection::die()
 {
     revoke_weak_refs();
+    // A process that exits here does not wait for its decoders, which may be stuck on their device for good.
+    if (on_death)
+        on_death();
     // The client may still be showing frames in the slots held for it, so nothing may decode into them anymore.
     for (auto& entry : m_sessions)
         entry.value->exit_and_join();
@@ -385,9 +412,6 @@ void VideoDecoderServerConnection::die()
         held_frames = move(m_held_frames);
     }
     held_frames.clear();
-
-    if (on_death)
-        on_death();
 }
 
 void VideoDecoderServerConnection::close_after_decoded_frame_count(u32 frame_count)
@@ -399,20 +423,16 @@ Messages::VideoDecoderServer::DecoderCapabilitiesResponse VideoDecoderServerConn
 {
     if (track_type_from_codec_id(codec.codec_id()) != TrackType::Video)
         return Optional<DecoderCapabilities> {};
-    for (auto const& registration : m_hosted_decoders) {
-        if (auto capabilities = registration.capabilities(codec); capabilities.has_value())
-            return capabilities;
-    }
-    return Optional<DecoderCapabilities> {};
+    return video_decoder_set_capabilities(m_hosted_decoders, codec);
 }
 
-void VideoDecoderServerConnection::create_decoder(u64 decoder_id, u32 generation, CodecID codec_id, ByteBuffer codec_initialization_data)
+void VideoDecoderServerConnection::create_decoder(u64 decoder_id, u32 generation, ParsedCodec codec, u32 first_hosted_decoder_index, DecoderSearch decoder_search, ByteBuffer codec_initialization_data)
 {
     if (m_sessions.contains(decoder_id)) {
         did_misbehave("create_decoder: decoder ID already exists");
         return;
     }
-    auto session = DecoderSession::create(make_weak_ref(), m_event_loop, m_hosted_decoders, decoder_id, generation, codec_id, move(codec_initialization_data));
+    auto session = DecoderSession::create(make_weak_ref(), m_event_loop, m_hosted_decoders, decoder_id, generation, move(codec), first_hosted_decoder_index, decoder_search, move(codec_initialization_data));
     if (session.is_error()) {
         async_decoder_failed(decoder_id, generation, DecoderError::format(DecoderErrorCategory::Memory, "Could not start a video decoder: {}", session.error()));
         return;
@@ -482,16 +502,31 @@ u64 VideoDecoderServerConnection::hold_frame_until_released(NonnullRefPtr<VideoF
     return frame_id;
 }
 
-bool VideoDecoderServerConnection::should_close_after_decoding_frame()
+void VideoDecoderServerConnection::stall_after_decoded_frame_count(u32 frame_count)
 {
-    auto frames_until_close = m_frames_until_close.load(AK::MemoryOrder::memory_order_relaxed);
+    m_frames_until_stall.store(frame_count, AK::MemoryOrder::memory_order_relaxed);
+}
+
+static bool count_down_decoded_frame(Atomic<u32>& frames_remaining)
+{
+    auto frames = frames_remaining.load(AK::MemoryOrder::memory_order_relaxed);
     while (true) {
-        if (frames_until_close == 0)
+        if (frames == 0)
             return false;
-        if (m_frames_until_close.compare_exchange_strong(frames_until_close, frames_until_close - 1, AK::MemoryOrder::memory_order_relaxed))
+        if (frames_remaining.compare_exchange_strong(frames, frames - 1, AK::MemoryOrder::memory_order_relaxed))
             break;
     }
-    return frames_until_close == 1;
+    return frames == 1;
+}
+
+bool VideoDecoderServerConnection::should_close_after_decoding_frame()
+{
+    return count_down_decoded_frame(m_frames_until_close);
+}
+
+bool VideoDecoderServerConnection::should_stall_after_decoding_frame()
+{
+    return count_down_decoded_frame(m_frames_until_stall);
 }
 
 }

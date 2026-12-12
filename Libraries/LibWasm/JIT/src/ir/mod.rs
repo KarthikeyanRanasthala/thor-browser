@@ -102,6 +102,9 @@ pub enum Effect {
     Terminator,
 }
 
+/// In `Node::flags` of `SelectCompare`: the condition compares lhs & rhs with zero, `Eq` or `Ne`.
+pub const SELECT_TEST: u8 = 0x80;
+
 /// An integer comparison, in `Node::flags` of `Compare` and `BranchCompare`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -654,6 +657,9 @@ ops! {
 
     /// args: condition, value if nonzero, value if zero.
     Select: Fixed(3), Pure, "select";
+    /// operands: value if the condition fails, lhs, rhs, value if it holds; flags: `IntCondition` of lhs and rhs, or
+    /// with SELECT_TEST, `Eq` or `Ne` of lhs & rhs and zero. A select on a comparison that only it uses.
+    SelectCompare: Variadic, Pure, "select_compare";
 
     // Vectors. The SIMD sub-opcode says which operation; the node's type is its result's.
     /// args: operand, sub-opcode. Splats, unary lane operations and the reductions to an i32.
@@ -720,7 +726,8 @@ ops! {
 
     // GC objects. A field or element is accessed with `Load`, `VectorLoad` and `Store` at its address, or at the
     // object with the field's offset where the data is inline.
-    /// args: instance, the module's type index. The `Rtt` of the type, which never changes.
+    /// args: instance, the offset of the type's identity in the instance's array of them. The `Rtt` of the type, which
+    /// never changes.
     Rtt: Fixed(1), Pure, "rtt";
     /// args: i32. The i31 reference of its low 31 bits.
     I31New: Fixed(1), Pure, "ref_i31";

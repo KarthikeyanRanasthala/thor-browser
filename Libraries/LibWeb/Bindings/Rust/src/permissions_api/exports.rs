@@ -15,26 +15,14 @@ use crate::bindings::interface::{allocate, cell_into_abi};
 use crate::permissions_api::permission_store::update_statuses_of_this_agent;
 use crate::permissions_api::permissions::Permissions;
 
-/// # Safety
-///
-/// The VM must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_permissions_api_create_permissions(vm: *const c_void) -> *mut c_void {
-    // SAFETY: The caller passes a live VM.
-    let vm = unsafe { &*vm.cast::<Vm>() };
+pub extern "C" fn web_rust_permissions_api_create_permissions() -> *mut c_void {
+    let vm = Vm::of_this_thread();
     cell_into_abi(allocate(vm, |_| Permissions))
 }
 
-/// # Safety
-///
-/// The VM must be the live VM of the thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_permissions_api_update_statuses_of_this_agent(
-    vm: *const c_void,
-    revision: u64,
-    store_changed: bool,
-) -> bool {
-    // SAFETY: The caller passes the live VM.
-    let vm = unsafe { &*vm.cast::<Vm>() };
+pub extern "C" fn web_rust_permissions_api_update_statuses_of_this_agent(revision: u64, store_changed: bool) -> bool {
+    let vm = Vm::of_this_thread();
     update_statuses_of_this_agent(vm, revision, store_changed)
 }

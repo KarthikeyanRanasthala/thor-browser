@@ -16,10 +16,11 @@ use libweb_rust::AnimationRecordRef;
 
 use super::css_animation::CSSAnimation;
 use crate::animations::animation::{Animation, AnyAnimation, animation_object};
+use crate::bindings::WebIdlResult;
 use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::Inherits;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::EventInit;
 
 /// The animation an event names, as its record. The event visits what keeps the record's object, or the elements the
@@ -40,7 +41,7 @@ impl EventAnimation {
     }
 
     /// The object of the animation, which a CSS animation or transition gets as script first asks for it.
-    pub(crate) fn wrap(&self, cx: &CallContext) -> AnyAnimation {
+    pub(crate) fn wrap(&self, cx: &BrandedCallContext<'_>) -> AnyAnimation {
         let animation = self.0.borrow();
         animation_object(
             cx.vm(),
@@ -56,7 +57,7 @@ impl EventAnimation {
 
 // SAFETY: Visits the cells of the host that keep the record's object, or the elements the record names, alive.
 unsafe impl Trace for EventAnimation {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         if let Some(animation) = self.0.borrow().as_ref() {
             animation.for_each_host_cell(|cell, _| {
                 // SAFETY: The record names live cells of the host, which the event keeps alive.
@@ -77,7 +78,6 @@ pub(crate) struct AnimationEventInit {
 
 // https://drafts.csswg.org/css-animations-2/#interface-animationevent
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct AnimationEvent {
     event: CppEvent,
     #[gc(untraced)]
@@ -144,7 +144,7 @@ impl AnimationEvent {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         animation_event_init_dict: AnimationEventInit,
     ) -> WebIdlResult<Ref<AnimationEvent>> {
@@ -155,19 +155,19 @@ impl AnimationEvent {
         &self.event
     }
 
-    pub(crate) fn animation_name(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn animation_name(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.animation_name.clone())
     }
 
-    pub(crate) fn elapsed_time(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn elapsed_time(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.elapsed_time)
     }
 
-    pub(crate) fn pseudo_element(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn pseudo_element(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.pseudo_element.clone())
     }
 
-    pub(crate) fn animation(&self, cx: &mut CallContext) -> WebIdlResult<Option<AnyAnimation>> {
+    pub(crate) fn animation(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<AnyAnimation>> {
         Ok(self.animation.as_ref().map(|animation| animation.wrap(cx)))
     }
 }

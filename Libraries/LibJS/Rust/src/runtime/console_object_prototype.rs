@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -25,7 +25,7 @@ define_object_class!(ConsoleObjectPrototype, extends: [Object], methods: {
 
 impl ConsoleObjectPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ConsoleObjectPrototype> {
-        realm.create_object(vm, |_| ConsoleObjectPrototype {
+        realm.create_prototype_object(vm, |_| ConsoleObjectPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,

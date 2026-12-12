@@ -22,6 +22,7 @@ from Generators.libweb_bindings.rust_names import rust_identifier
 from Generators.libweb_bindings.rust_types import INTEGER_TYPES
 from Generators.libweb_bindings.rust_types import UnsupportedByRustBindings
 from Generators.libweb_bindings.rust_types import idl_integer_value
+from Generators.libweb_bindings.rust_types import is_implemented_in_rust
 from Utils.webidl_parser import Attribute
 from Utils.webidl_parser import Constructor
 from Utils.webidl_parser import IDLType
@@ -38,46 +39,103 @@ RUST_METHOD_NAME = re.compile(r"[a-z][a-z0-9_]*")
 SUPPORTED_ATTRIBUTE_EXTENDED_ATTRIBUTES = {
     "AttributeCallbackName",
     "CachedAccessor",
+    # NB: Only an unforgeable attribute of an interface implemented in C++ can be [CachedAttribute], whose getter the
+    #     main world wrapper caches on itself.
+    "CachedAttribute",
     "CEReactions",
+    # NB: The getter of a [CppGetter] attribute returns the object that its C++ getter returns, see is_cpp_getter().
+    "CppGetter",
+    # NB: The setter converts the value of an attribute of an integer type with [Clamp] or [EnforceRange] as it does a
+    #     parameter with it.
+    "Clamp",
+    "DirectGetter",
+    "EnforceRange",
+    "Experimental",
     "Exposed",
     "FIXME",
     "ImplementedAs",
+    # NB: A member of a mixin is [ImplementedIn=Rust] for the C++ interfaces that include the mixin, which says nothing
+    #     more for an interface implemented in Rust.
+    "ImplementedIn",
     "LegacyNullToEmptyString",
+    # NB: An unforgeable attribute of an interface implemented in C++ is defined on the object itself.
+    "LegacyUnforgeable",
+    # NB: The member is exposed only in that navigator compatibility mode.
+    "NavigatorCompatibilityMode",
     "NeedsCallerRealm",
     "NewObject",
     "PutForwards",
+    # NB: The setter of a read only [LegacyLenientSetter] attribute does nothing once it checks the this value.
+    "LegacyLenientSetter",
+    # NB: The setter of a read only [Replaceable] attribute defines an own data property on the this value.
+    "Replaceable",
     "ReturnsJSValue",
+    # NB: The steps of a [RustBindings] member are its C++ method, see has_cpp_steps().
+    "RustBindings",
     "SameObject",
     "SecureContext",
+    # NB: See SUPPORTED_OPERATION_EXTENDED_ATTRIBUTES.
+    "Unscopable",
 }
 SUPPORTED_OPERATION_EXTENDED_ATTRIBUTES = {
     "CreatesPromise",
     "CEReactions",
     "Default",
+    "Experimental",
     "Exposed",
     "FIXME",
     "ImplementedAs",
+    # NB: See SUPPORTED_ATTRIBUTE_EXTENDED_ATTRIBUTES.
+    "ImplementedIn",
+    "LegacyUnforgeable",
+    "NavigatorCompatibilityMode",
     "NeedsCallerRealm",
     "NewObject",
+    # NB: The implementation returns the JS value of the result, as it does for an attribute.
+    "ReturnsJSValue",
+    # NB: The native function of the operation is no web_native!(), see native_function_of_operation_set().
+    "ReturnsValuesOfOtherWorlds",
+    "RustBindings",
     "SameObject",
     "SecureContext",
+    # NB: The C++ bindings define @@unscopables on the interface prototype object, whichever language implements the
+    #     member.
+    "Unscopable",
 }
-SUPPORTED_STRINGIFIER_EXTENDED_ATTRIBUTES = {"Exposed"}
+# NB: A stringifier converts no arguments and returns a string, which the realm of the call does not change.
+SUPPORTED_STRINGIFIER_EXTENDED_ATTRIBUTES = {"Exposed", "LegacyUnforgeable", "NeedsCallerRealm"}
 
 # The values of [Exposed] that the Rust bindings handle on a member, without spaces, with the condition on the realm
 # under which the member is exposed.
 MEMBER_EXPOSURE_CONDITIONS = {
     "Window": "realm_is_window(realm)",
     "(Window,Worker)": "window_or_worker_global_scope_from_global_object(realm.global_object()).is_some()",
+    "DedicatedWorker": "is_dedicated_worker_global_scope(realm.global_object())",
 }
 
 
 def member_exposure_condition(extended_attributes: dict) -> Optional[str]:
-    """The condition on the realm under which a member is exposed, if it names the globals that expose it."""
+    """The condition on the realm under which a member is exposed, if it names the globals that expose it or the
+    navigator compatibility mode that exposes it."""
+    conditions = []
     exposure = extended_attributes.get("Exposed")
-    if exposure is None:
+    if exposure is not None:
+        condition = MEMBER_EXPOSURE_CONDITIONS.get(exposure.replace(" ", ""))
+        if condition is not None:
+            conditions.append(condition)
+    mode = extended_attributes.get("NavigatorCompatibilityMode")
+    if mode is not None:
+        conditions.append(f"navigator_compatibility_mode_is(NavigatorCompatibilityMode::{mode})")
+    if not conditions:
         return None
-    return MEMBER_EXPOSURE_CONDITIONS.get(exposure.replace(" ", ""))
+    return " && ".join(conditions)
+
+
+def experimental_member_name(interface: Interface, member_name: str, extended_attributes: dict) -> Optional[str]:
+    """The name of an [Experimental] member, which must match the name the C++ bindings give it."""
+    if "Experimental" not in extended_attributes:
+        return None
+    return f"{interface.name}.{member_name}"
 
 
 def generated_function_stem(method: str) -> str:
@@ -106,6 +164,29 @@ class RustAttribute:
         return self.attribute.extended_attributes.get("PutForwards")
 
     @property
+    def is_replaceable(self) -> bool:
+        """Whether the setter of the read only attribute replaces it with an own data property of the this value:
+        [Replaceable], https://webidl.spec.whatwg.org/#Replaceable"""
+        return self.attribute.readonly and "Replaceable" in self.attribute.extended_attributes
+
+    @property
+    def is_legacy_lenient_setter(self) -> bool:
+        """Whether the read only attribute has a setter that does nothing once it checks the this value:
+        [LegacyLenientSetter], https://webidl.spec.whatwg.org/#LegacyLenientSetter"""
+        return self.attribute.readonly and "LegacyLenientSetter" in self.attribute.extended_attributes
+
+    @property
+    def has_setter(self) -> bool:
+        """Whether the attribute has a setter, which a read only attribute has only where an extended attribute gives it
+        one."""
+        return (
+            not self.attribute.readonly
+            or self.put_forwards is not None
+            or self.is_replaceable
+            or self.is_legacy_lenient_setter
+        )
+
+    @property
     def is_cached(self) -> bool:
         """Whether the getter returns the same value for as long as the object lives, which the engine then caches on
         the object: [CachedAccessor]."""
@@ -121,10 +202,11 @@ class RustAttribute:
 
     @property
     def function_stem(self) -> str:
-        """What the generated native functions are named after. [AttributeCallbackName] tells apart the attributes that
-        name the same methods."""
+        """What the generated native functions are named after: the identifier of the attribute, which several
+        attributes that name the same method with [ImplementedAs] do not share. [AttributeCallbackName] tells apart the
+        attributes whose identifiers are the same Rust identifier."""
         callback_name = self.attribute.extended_attributes.get("AttributeCallbackName")
-        return callback_name or generated_function_stem(self.getter_method)
+        return callback_name or generated_function_stem(rust_identifier(self.attribute.name))
 
     @property
     def getter_function(self) -> str:
@@ -161,7 +243,12 @@ class RustOperation:
         """The generated function of the steps of the operation, when the operation is one of several overloads that
         the function of the prototype chooses between."""
         suffix = f"_{len(self.operation.parameters)}" if self.omitted_parameter is not None else ""
-        return f"{generated_function_stem(self.method)}{suffix}_steps"
+        stem = generated_function_stem(rust_identifier(self.operation.name))
+        method_stem = generated_function_stem(self.method)
+        # NB: The overloads of several operations can name the same methods with [ImplementedAs].
+        if not method_stem.startswith(stem):
+            method_stem = f"{stem}_as_{method_stem}"
+        return f"{method_stem}{suffix}_steps"
 
 
 @dataclass
@@ -170,11 +257,14 @@ class RustOperationSet:
 
     name: str
     overloads: List[RustOperation]
+    # NB: A static operation can share its identifier with a regular one, so its function is named apart.
+    is_static: bool = False
 
     @property
     def function(self) -> str:
-        """The generated native function that the prototype holds."""
-        return f"{generated_function_stem(rust_identifier(self.name))}_function"
+        """The generated native function that the prototype or the interface object holds."""
+        prefix = "static_" if self.is_static else ""
+        return f"{prefix}{generated_function_stem(rust_identifier(self.name))}_function"
 
     @property
     def length(self) -> int:
@@ -296,7 +386,7 @@ class RustMaplike:
 
 @dataclass
 class RustAsyncIterator:
-    """The value asynchronously iterable declaration of an interface, https://webidl.spec.whatwg.org/#idl-async-iterable,
+    """The asynchronously iterable declaration of an interface, https://webidl.spec.whatwg.org/#idl-async-iterable,
     whose asynchronous iterator initialization steps the implementation runs through its method
     asynchronous_iterator_initialization_steps, and whose other steps it gives through its implementation of
     AsyncIterable."""
@@ -304,9 +394,15 @@ class RustAsyncIterator:
     parameters: List[OperationParameter]
     # Whether the asynchronous iterator prototype object has a "return" method: [DefinesAsyncIteratorReturn].
     defines_return: bool
+    # Whether the declaration is a pair asynchronously iterable declaration.
+    is_pair: bool
 
-    function = "values_function"
     method = "asynchronous_iterator_initialization_steps"
+
+    @property
+    def function_names(self) -> List[str]:
+        """The asynchronous iteration methods of the interface prototype object."""
+        return ["entries", "keys", "values"] if self.is_pair else ["values"]
 
     @property
     def length(self) -> int:
@@ -381,7 +477,7 @@ class RustMembers:
         if self.maplike is not None:
             names.extend(self.maplike.function_names + self.maplike.writable_operations)
         if self.async_iterator is not None:
-            names.append("values")
+            names.extend(self.async_iterator.function_names)
         names.extend(constant.name for constant in self.constants)
         return names
 
@@ -399,13 +495,21 @@ def rust_members(interface: Interface) -> RustMembers:
         raise UnsupportedByRustBindings(f"{interface.path}: {interface.name} is [ImplementedIn=Rust], but {message}")
 
     def check_extended_attributes(member_name: str, extended_attributes: dict, supported: set) -> None:
+        if "RustBindings" in extended_attributes:
+            # NB: The C++ steps of a [RustBindings] member call the function of the bindings glue that implements it,
+            #     with the settings object of the realm of the call if it takes that.
+            supported = supported | {"ImplementedInBindings", "NeedsSettingsObject"}
         unsupported = set(extended_attributes) - supported
         if unsupported:
             fail(f"the Rust bindings do not handle the extended attributes {sorted(unsupported)} of {member_name}")
 
     def method_of(member_name: str, extended_attributes: dict) -> str:
-        """The method of the implementation for a member, which the IDL can name with [ImplementedAs]."""
+        """The method of the implementation for a member, which the IDL can name with [ImplementedAs]. A member whose
+        steps are C++ names the C++ method with it, and the generated functions of its bindings are named after its
+        identifier."""
         method = extended_attributes.get("ImplementedAs")
+        if "RustBindings" in extended_attributes:
+            method = None
         if method is None:
             return rust_identifier(member_name)
         if not RUST_METHOD_NAME.fullmatch(method):
@@ -419,7 +523,7 @@ def rust_members(interface: Interface) -> RustMembers:
         if attribute.readonly or not attribute.name.startswith("on"):
             fail(f"its event handler IDL attribute {attribute.name} is not a plain attribute named on<event type>")
         check_extended_attributes(
-            attribute.name, attribute.extended_attributes, {"Exposed", "ImplementedAs", "SecureContext"}
+            attribute.name, attribute.extended_attributes, {"Experimental", "Exposed", "ImplementedAs", "SecureContext"}
         )
         check_exposure(attribute.name, attribute.extended_attributes)
         setter_method = None
@@ -428,14 +532,14 @@ def rust_members(interface: Interface) -> RustMembers:
         event_type = attribute.name.removeprefix("on")
         return RustAttribute(attribute, rust_identifier(attribute.name), setter_method, event_type)
 
-    if interface.async_iterable is not None and interface.async_iterable.key_type is not None:
-        fail("it has a pair asynchronously iterable declaration")
     has_value_iterator = interface.iterable is not None and interface.iterable.key_type is None
 
     members = RustMembers()
     if interface.async_iterable is not None:
         members.async_iterator = RustAsyncIterator(
-            interface.async_iterable.parameters, "DefinesAsyncIteratorReturn" in interface.extended_attributes
+            interface.async_iterable.parameters,
+            "DefinesAsyncIteratorReturn" in interface.extended_attributes,
+            interface.async_iterable.key_type is not None,
         )
     if interface.iterable is not None and interface.iterable.key_type is not None:
         members.pair_iterator = RustPairIterator(interface.iterable.key_type, interface.iterable.value_type)
@@ -514,8 +618,11 @@ def rust_members(interface: Interface) -> RustMembers:
     if named_getter is None and (named_setter is not None or named_deleter is not None):
         fail("it has a named property setter or deleter and no named property getter")
     if named_getter is not None:
-        if getter is not None:
-            fail("it supports both indexed and named properties, which the Rust bindings do not handle yet")
+        if setter is not None:
+            fail(
+                "it has an indexed property setter and supports named properties, which the Rust bindings do not "
+                "handle yet"
+            )
         if interface.parent_name:
             fail("it supports named properties and inherits from another interface")
         if named_getter.operation.name and not named_getter.operation.return_type.nullable:
@@ -535,7 +642,7 @@ def rust_members(interface: Interface) -> RustMembers:
         if exposure.replace(" ", "") not in MEMBER_EXPOSURE_CONDITIONS:
             fail(
                 f"{member_name} is [Exposed={exposure}], and the Rust bindings only handle [Exposed=Window], "
-                "[Exposed=(Window,Worker)], or the exposure of the interface on members"
+                "[Exposed=(Window,Worker)], [Exposed=DedicatedWorker], or the exposure of the interface on members"
             )
 
     if interface.stringifier is not None:
@@ -586,8 +693,27 @@ def rust_members(interface: Interface) -> RustMembers:
             continue
         if "CachedAccessor" in attribute.extended_attributes and not attribute.readonly:
             fail(f"its attribute {attribute.name} is [CachedAccessor] and not read only")
+        if "LegacyUnforgeable" in attribute.extended_attributes and is_implemented_in_rust(interface):
+            fail(
+                f"its attribute {attribute.name} is [LegacyUnforgeable], which only a member of a C++ interface can be"
+            )
+        if "CachedAttribute" in attribute.extended_attributes and (
+            "LegacyUnforgeable" not in attribute.extended_attributes or not attribute.readonly
+        ):
+            fail(f"its attribute {attribute.name} is [CachedAttribute] and not a read only [LegacyUnforgeable] one")
         if "PutForwards" in attribute.extended_attributes and not attribute.readonly:
             fail(f"its attribute {attribute.name} is [PutForwards] and not read only")
+        if "CppGetter" in attribute.extended_attributes and (
+            is_implemented_in_rust(interface)
+            or not attribute.readonly
+            or set(attribute.extended_attributes) - {"CppGetter", "ImplementedAs", "ImplementedIn", "SameObject"}
+        ):
+            fail(
+                f"its attribute {attribute.name} is [CppGetter], which only a read only attribute of a C++ interface "
+                "without other extended attributes than [ImplementedAs] and [SameObject] can be"
+            )
+        if "Unscopable" in attribute.extended_attributes and is_implemented_in_rust(interface):
+            fail(f"its attribute {attribute.name} is [Unscopable], which only a member of a C++ interface can be")
         if attribute.type.name in ("EventHandler", "EventHandlerNonNull"):
             rust_attribute = event_handler_attribute(attribute)
         else:
@@ -619,6 +745,13 @@ def rust_members(interface: Interface) -> RustMembers:
             ):
                 fail(f"its operation {operation.name} is [CreatesPromise] but does not return a non-nullable promise")
             check_exposure(operation.name, operation.extended_attributes)
+            if "Unscopable" in operation.extended_attributes and is_implemented_in_rust(interface):
+                fail(f"its operation {operation.name} is [Unscopable], which only a member of a C++ interface can be")
+            if "LegacyUnforgeable" in operation.extended_attributes and (static or is_implemented_in_rust(interface)):
+                fail(
+                    f"its operation {operation.name} is [LegacyUnforgeable], which only a regular operation of a C++ "
+                    "interface can be"
+                )
             if "Default" in operation.extended_attributes and (
                 static or operation.name != "toJSON" or operation.return_type.name != "object" or operation.parameters
             ):
@@ -631,9 +764,12 @@ def rust_members(interface: Interface) -> RustMembers:
         #     implemented unless another overload of theirs is.
         overload_sets = operation_overload_sets(interface, static=static)
         for name, operations in overload_sets.items():
+            cpp_steps = all("RustBindings" in operation.extended_attributes for operation in operations)
             if len(operations) > 1:
-                # NB: As for constructors, the IDL names the Rust method of every overload.
-                if not all("ImplementedAs" in operation.extended_attributes for operation in operations):
+                # NB: As for constructors, the IDL names the Rust method of every overload whose steps are Rust.
+                if not cpp_steps and not all(
+                    "ImplementedAs" in operation.extended_attributes for operation in operations
+                ):
                     fail(
                         f"its operation {name} is overloaded, and not all of the overloads name their Rust method with "
                         "[ImplementedAs]"
@@ -641,7 +777,11 @@ def rust_members(interface: Interface) -> RustMembers:
                 if len({operation.return_type_is_promise() for operation in operations}) > 1:
                     fail(f"some overloads of its operation {name} return a promise type and others do not")
                 exposure = {
-                    (operation.extended_attributes.get("Exposed"), "SecureContext" in operation.extended_attributes)
+                    (
+                        operation.extended_attributes.get("Exposed"),
+                        "SecureContext" in operation.extended_attributes,
+                        "Experimental" in operation.extended_attributes,
+                    )
                     for operation in operations
                 }
                 if len(exposure) > 1:
@@ -649,6 +789,10 @@ def rust_members(interface: Interface) -> RustMembers:
             overloads = [
                 RustOperation(operation, method_of(name, operation.extended_attributes)) for operation in operations
             ]
+            if cpp_steps and len(overloads) > 1:
+                # NB: The generated functions of the overloads are named after the number of each.
+                for index, overload in enumerate(overloads):
+                    overload.method = f"{overload.method}_{index}"
             for method in {overload.method for overload in overloads}:
                 shared = [overload for overload in overloads if overload.method == method]
                 if len(shared) == 1:
@@ -674,7 +818,7 @@ def rust_members(interface: Interface) -> RustMembers:
                     overload.omitted_parameter = long_parameters[index]
                     overload.omitted_parameter_index = index
                     overload.implementation_parameters = long_parameters
-            sets.append(RustOperationSet(name, overloads))
+            sets.append(RustOperationSet(name, overloads, is_static=static))
         if static and any("FIXME" in operation.extended_attributes for operation in operations_of_interface):
             fail("it has static operations marked [FIXME], which the Rust bindings do not record yet")
         if not static:
@@ -705,11 +849,18 @@ def rust_members(interface: Interface) -> RustMembers:
         attribute.setter_method for attribute in members.attributes if attribute.setter_method is not None
     )
     methods = sorted(attribute_methods)
-    methods.extend(
-        method
-        for operation_set in members.operation_sets + members.static_operation_sets
-        for method in {overload.method for overload in operation_set.overloads if not overload.is_default_to_json}
-    )
+    # NB: An operation that acts as another, like Window.scrollTo() and scroll(), names its methods with [ImplementedAs].
+    for sets in (members.operation_sets, members.static_operation_sets):
+        methods.extend(
+            sorted(
+                {
+                    overload.method
+                    for operation_set in sets
+                    for overload in operation_set.overloads
+                    if not overload.is_default_to_json
+                }
+            )
+        )
     if members.stringifier is not None and members.stringifier.defines_method:
         methods.append(members.stringifier.method)
     if members.indexed_property_getter is not None:

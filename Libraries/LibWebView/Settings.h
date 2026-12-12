@@ -11,6 +11,7 @@
 #include <AK/HashTable.h>
 #include <AK/JsonValue.h>
 #include <AK/Optional.h>
+#include <AK/Platform.h>
 #include <AK/WeakPtr.h>
 #include <AK/Weakable.h>
 #include <LibGfx/Point.h>
@@ -36,6 +37,7 @@ enum class ShowBookmarksBar : u8 {
     Always,
     Never,
     OnHover,
+    OnNewTabPage,
 };
 
 // Whether something follows the system's light or dark appearance, or always uses one of them.
@@ -65,7 +67,15 @@ enum class ColorTheme : u8 {
 };
 
 struct Appearance {
+    bool show_all_tabs_button { true };
+    bool show_sidebar_button { true };
+    bool show_home_button { false };
     bool show_menu_bar { false };
+#if defined(AK_OS_MACOS)
+    bool always_show_scrollbars { false };
+#else
+    bool always_show_scrollbars { true };
+#endif
     ShowBookmarksBar show_bookmarks_bar { ShowBookmarksBar::Never };
     ThemePreference interface_theme { ThemePreference::System };
     ThemePreference website_color_scheme { ThemePreference::System };
@@ -168,6 +178,7 @@ enum class ConfigVariableID : u8 {
     RestartStalledConnections,
     DisableHighDynamicRangeSurfaces,
     OfferToTrustSelfSignedCertificates,
+    OfferToTrustInvalidCertificates,
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     UpdateCheckInterval,
 #endif
@@ -182,6 +193,8 @@ struct ConfigVariableDefinition {
     StringView description;
     JsonValue default_value;
     Optional<JsonValue::Type> array_element_type;
+    // This variable has no effect and cannot be changed in Settings while its dependency is off.
+    Optional<ConfigVariableID> depends_on {};
 };
 
 WEBVIEW_API ReadonlySpan<ConfigVariableDefinition> config_variable_definitions();
@@ -210,6 +223,7 @@ public:
     virtual void config_variable_changed(ConfigVariableID) { }
     virtual void background_networking_settings_changed() { }
     virtual void content_blocker_settings_changed() { }
+    virtual void save_failure_changed() { }
 
 private:
     WeakPtr<Settings> m_settings;
@@ -274,6 +288,10 @@ public:
 
     // Called with the settings as they are, whenever they have changed.
     Function<void(JsonValue const&)> on_persist;
+    // Called with each change to the force-dark choices of private windows, which are never persisted: the host, and
+    // its choice, or none once reset.
+    Function<void(String const& host, Optional<bool> enabled)> on_private_force_dark_change;
+    Function<void()> on_private_host_settings_forgotten;
 
     JsonValue serialize_json() const;
 
@@ -282,6 +300,8 @@ public:
     static void apply_changes(JsonObject& settings, JsonObject const& changes);
 
     bool first_run_complete() const { return m_first_run_complete; }
+
+    bool last_save_failed() const { return m_last_save_failed; }
     ErrorOr<void> complete_first_run();
 
     static WindowSettings parse_window_settings(JsonValue const&);
@@ -291,6 +311,7 @@ public:
     static URL::URL const& default_new_tab_page_url();
     URL::URL const& new_tab_page_url() const { return m_new_tab_page_url; }
     void set_new_tab_page_url(URL::URL);
+    bool is_builtin_new_tab_page(URL::URL const&) const;
 
     // Read only at launch, so a change applies at the next launch.
     bool restore_previous_session() const { return m_restore_previous_session; }
@@ -314,6 +335,18 @@ public:
 
     bool force_dark_for_host(StringView host) const;
     void set_force_dark_for_host(String const& host, bool enabled);
+
+    // Private windows start from the profile's choices, and keep their own in memory only, for as long as the private
+    // session lasts.
+    bool force_dark_for_host(StringView host, IsPrivate) const;
+    void set_force_dark_for_host(String const& host, bool enabled, IsPrivate);
+    HashMap<String, bool> force_dark_per_host(IsPrivate) const;
+    bool has_private_force_dark_for_host(StringView host) const { return m_private_force_dark_per_host.contains(host); }
+    void reset_private_force_dark_for_host(StringView host);
+    double zoom_for_host(StringView host, IsPrivate) const;
+    void set_zoom_for_host(String const& host, double zoom_level, IsPrivate);
+    // Runs as the private session ends, so no private view is left to tell.
+    void forget_private_host_settings();
 
     double zoom_for_host(StringView host) const;
     void set_zoom_for_host(String const& host, double zoom_level);
@@ -409,9 +442,14 @@ private:
     void load_from_json(JsonValue const&);
 
     void persist_settings();
+    ErrorOr<void> write_settings_file(JsonValue const&);
 
     ByteString m_settings_path;
+    bool m_last_save_failed { false };
     bool m_dns_override_by_command_line { false };
+
+    HashMap<String, bool> m_private_force_dark_per_host;
+    HashMap<String, double> m_private_zoom_per_host;
 
     Vector<SettingsObserver&> m_observers;
 };

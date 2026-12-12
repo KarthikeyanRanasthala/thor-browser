@@ -6,23 +6,26 @@
 
 #pragma once
 
+#include <AK/Error.h>
+#include <LibGC/Ptr.h>
 #include <LibWeb/Bindings/RTCEncodedVideoFrame.h>
-#include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
+#include <LibWeb/Bindings/RustInterface.h>
+#include <LibWeb/Export.h>
+#include <LibWeb/Forward.h>
+#include <LibWeb/WebRTC/EncodedFrame.h>
 
 namespace Web::WebRTC {
 
-class RTCEncodedVideoFrame final : public Bindings::GCAllocatedWrappable {
-    WEB_WRAPPABLE(RTCEncodedVideoFrame, Bindings::GCAllocatedWrappable);
-    GC_DECLARE_ALLOCATOR(RTCEncodedVideoFrame);
+// https://w3c.github.io/webrtc-encoded-transform/#rtcencodedvideoframe
+// RTCEncodedVideoFrame is implemented in Bindings/Rust/src/web_rtc/rtc_encoded_video_frame.rs.
+class WEB_API RTCEncodedVideoFrame final : public Bindings::RustInterfaceCell {
+    WEB_RUST_INTERFACE(RTCEncodedVideoFrame, rtc_encoded_video_frame)
 
 public:
-    static GC::Ref<RTCEncodedVideoFrame> create();
-    static WebIDL::ExceptionOr<GC::Ref<RTCEncodedVideoFrame>> construct_impl(GC::Ref<RTCEncodedVideoFrame> original_frame, Bindings::RTCEncodedVideoFrameOptions const& = {});
-    virtual ~RTCEncodedVideoFrame() override;
-
-private:
-    explicit RTCEncodedVideoFrame();
+    // Enqueues a new frame of the encoded frame into the readable of the transformer, as the frame enters a script
+    // transform, returning whether that succeeded, and the encoded frame of a frame as it leaves one.
+    static bool enqueue_encoded_frame(RTCRtpScriptTransformer&, EncodedFrame const&);
+    ErrorOr<EncodedFrame> to_encoded_frame() const;
 };
 
 }

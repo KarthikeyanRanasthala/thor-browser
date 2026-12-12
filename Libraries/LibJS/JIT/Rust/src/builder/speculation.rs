@@ -697,18 +697,17 @@ impl<'a> GraphBuilder<'a, '_> {
         let rhs = self.read(rhs)?;
         // NB: Constants that are compared by identity need no check.
         let constant_compares_by_identity = [lhs, rhs].iter().any(|value| {
-            self.graph.constant_value(*value).is_some_and(|bits| {
-                matches!(
-                    value::tag(bits),
-                    value::BOOLEAN_TAG | value::UNDEFINED_TAG | value::NULL_TAG | value::OBJECT_TAG
-                )
-            })
+            self.graph
+                .constant_value(*value)
+                .is_some_and(value::is_identity_comparable)
         });
         let lhs = if constant_compares_by_identity {
             lhs
         } else {
-            let identity_kinds = arith_feedback::OTHER | arith_feedback::OBJECT_PAIR | arith_feedback::BOOLEAN;
-            if feedback == 0 || feedback & !identity_kinds != 0 || !self.may_speculate(ExitKind::BadType) {
+            if feedback == 0
+                || feedback & !arith_feedback::IDENTITY_COMPARABLE != 0
+                || !self.may_speculate(ExitKind::BadType)
+            {
                 return Ok(None);
             }
             self.emit_checked(Op::CheckIdentityComparable, &[lhs, rhs], None)
@@ -737,15 +736,6 @@ impl<'a> GraphBuilder<'a, '_> {
             return Ok(None);
         }
         let (lhs, rhs) = (self.read(lhs)?, self.read(rhs)?);
-        let (value, bits) = match (&self.graph.node(lhs).op, &self.graph.node(rhs).op) {
-            (Op::Typeof, _) if let Some(bits) = self.graph.constant_value(rhs) => {
-                (self.graph.node(lhs).inputs[0], bits)
-            }
-            (_, Op::Typeof) if let Some(bits) = self.graph.constant_value(lhs) => {
-                (self.graph.node(rhs).inputs[0], bits)
-            }
-            _ => return Ok(None),
-        };
         let kinds = [
             (strings.number, TypeofKind::Number),
             (strings.undefined, TypeofKind::Undefined),
@@ -756,10 +746,65 @@ impl<'a> GraphBuilder<'a, '_> {
             (strings.bigint, TypeofKind::Bigint),
             (strings.function, TypeofKind::Function),
         ];
-        let Some(&(_, kind)) = kinds.iter().find(|(string, _)| *string == bits) else {
+        let kind_of = |bits| kinds.iter().find(|(string, _)| *string == bits).map(|(_, kind)| *kind);
+        let canonical = |node| match self.graph.node(node).op {
+            Op::Typeof => true,
+            Op::Constant(bits) => kind_of(bits).is_some(),
+            _ => false,
+        };
+        let is_type_name = |node| match self.graph.node(node).op {
+            Op::Phi => self
+                .current_phi_inputs(node)
+                .is_some_and(|inputs| inputs.iter().copied().all(canonical)),
+            _ => canonical(node),
+        };
+        let (value, kind) = match (&self.graph.node(lhs).op, &self.graph.node(rhs).op) {
+            (Op::Typeof, _) if let Some(bits) = self.graph.constant_value(rhs) => {
+                (self.graph.node(lhs).inputs[0], kind_of(bits))
+            }
+            (_, Op::Typeof) if let Some(bits) = self.graph.constant_value(lhs) => {
+                (self.graph.node(rhs).inputs[0], kind_of(bits))
+            }
+            // A merge of type names, like a helper returning either "undefined" or
+            // typeof x, still holds one of the VM's unique strings for these names.
+            (Op::Typeof, Op::Typeof) | (Op::Phi, _) | (_, Op::Phi) if is_type_name(lhs) && is_type_name(rhs) => {
+                let result = self.emit(Op::TaggedEquals { equal }, &[lhs, rhs], Some(Repr::Bool));
+                return self.finish_comparison(result, outcome).map(Some);
+            }
+            _ => return Ok(None),
+        };
+        let Some(kind) = kind else {
             return Ok(None);
         };
         self.assume_no_htmldda_objects();
+        // A jump on a kind that a branch condition tests exactly branches on
+        // it, which tells the code after the branch what the value is. Only
+        // `[[IsHTMLDDA]]` objects are "undefined" and not `undefined`.
+        let condition = match kind {
+            TypeofKind::String => Some(BranchCondition::String),
+            TypeofKind::Undefined if self.runtime.no_htmldda_objects => Some(BranchCondition::Undefined),
+            _ => None,
+        };
+        if let (Some(condition), Outcome::Jump(true_target, false_target)) = (condition, outcome) {
+            let (true_target, false_target) = if equal {
+                (true_target, false_target)
+            } else {
+                (false_target, true_target)
+            };
+            let if_true = self.block_for_label(true_target)?;
+            let if_false = self.block_for_label(false_target)?;
+            self.end_with_branch(
+                |if_true, if_false| Op::Branch {
+                    condition,
+                    if_true,
+                    if_false,
+                },
+                &[value],
+                if_true,
+                if_false,
+            )?;
+            return Ok(Some(Flow::Ended));
+        }
         let result = self.emit(Op::TypeofIs { kind, equal }, &[value], Some(Repr::Bool));
         self.finish_comparison(result, outcome).map(Some)
     }
@@ -1043,10 +1088,23 @@ impl<'a> GraphBuilder<'a, '_> {
     /// string and an integer whose string the VM has.
     fn build_concatenation_paths(&mut self, paths: &mut SlowPaths<'a>, lhs: NodeId, rhs: NodeId, integers: bool) {
         let (lhs, rhs) = (self.tagged(lhs), self.tagged(rhs));
+        // A constant string fixes which operand may need conversion. Avoid building a
+        // second case when that conversion misses the integer string cache.
+        let is_string = |id| {
+            self.graph
+                .constant_value(id)
+                .is_some_and(|bits| value::tag(bits) == value::STRING_TAG)
+        };
+        if is_string(rhs) {
+            let other = self.string_on_path(paths, lhs, integers);
+            self.finish_concatenation(paths, other, rhs);
+            return;
+        }
+        let try_integer_lhs = integers && !is_string(lhs);
         let string = self.branch_to_next_case(paths, BranchCondition::String, &[lhs], true);
         let other = self.string_on_path(paths, rhs, integers);
         self.finish_concatenation(paths, string, other);
-        if integers && self.start_next_case(paths) {
+        if try_integer_lhs && self.start_next_case(paths) {
             let string = self.branch_to_next_case(paths, BranchCondition::String, &[rhs], true);
             let other = self.string_on_path(paths, lhs, true);
             self.finish_concatenation(paths, other, string);
@@ -1111,8 +1169,16 @@ impl<'a> GraphBuilder<'a, '_> {
     }
 
     fn finish_concatenation(&mut self, paths: &mut SlowPaths<'a>, lhs: NodeId, rhs: NodeId) {
-        let result = self.emit(Op::ConcatenateStrings { key: false }, &[lhs, rhs], Some(Repr::Tagged));
-        let result = self.test_not_empty(paths, result);
+        // Both operands have already been converted to strings on this path.
+        let empty = self.runtime.layout.empty_string;
+        let result = if empty != 0 && self.graph.constant_value(lhs) == Some(empty) {
+            rhs
+        } else if empty != 0 && self.graph.constant_value(rhs) == Some(empty) {
+            lhs
+        } else {
+            let result = self.emit(Op::ConcatenateStrings { key: false }, &[lhs, rhs], Some(Repr::Tagged));
+            self.test_not_empty(paths, result)
+        };
         self.end_hot_path(paths, &[result]);
     }
 
@@ -1184,8 +1250,11 @@ impl<'a> GraphBuilder<'a, '_> {
                 let result = if op == UnaryOp::BitwiseNot {
                     let all_ones = self.int32_constant(-1);
                     self.int32_binary(BinaryOp::BitwiseXor, integer, all_ones)
-                } else {
+                } else if crate::passes::may_stand_for_result(&self.graph, integer) {
                     integer
+                } else {
+                    let double = self.int32_to_float64(integer);
+                    self.emit(Op::Float64ToInt32, &[double], Some(Repr::Int32))
                 };
                 let result = self.tagged(result);
                 self.end_hot_path(&mut paths, &[result]);
@@ -1249,7 +1318,6 @@ impl<'a> GraphBuilder<'a, '_> {
         //     equal to undefined and null, and nothing else is.
         if let Some(equal) = equality
             && comparison.is_loose()
-            && self.runtime.no_htmldda_objects
         {
             let nullish = |builder: &Self, value: NodeId| {
                 builder
@@ -1265,15 +1333,23 @@ impl<'a> GraphBuilder<'a, '_> {
                 None
             };
             if let Some(other) = other {
-                self.assume_no_htmldda_objects();
                 let other = self.tagged(other);
+                let matches_nullish = self.typed_constant(u64::from(equal), Repr::Bool);
+                let does_not_match = self.typed_constant(u64::from(!equal), Repr::Bool);
                 let mut paths = self.start_slow_paths(Some(slow_repr))?;
                 self.branch_to_next_case(&mut paths, BranchCondition::Nullish, &[other], true);
-                let truth = self.typed_constant(u64::from(equal), Repr::Bool);
-                self.end_hot_path(&mut paths, &[truth]);
+                self.end_hot_path(&mut paths, &[matches_nullish]);
                 self.start_next_case(&mut paths);
-                let truth = self.typed_constant(u64::from(!equal), Repr::Bool);
-                self.end_hot_path(&mut paths, &[truth]);
+                if self.runtime.no_htmldda_objects {
+                    self.assume_no_htmldda_objects();
+                } else {
+                    let object = self.branch_to_next_case(&mut paths, BranchCondition::Object, &[other], true);
+                    let address = self.cell_address(object);
+                    self.branch_to_next_case(&mut paths, BranchCondition::HtmlDdaObject, &[address], true);
+                    self.end_hot_path(&mut paths, &[matches_nullish]);
+                    self.start_next_case(&mut paths);
+                }
+                self.end_hot_path(&mut paths, &[does_not_match]);
                 return Ok(Some(paths));
             }
         }
@@ -1286,7 +1362,11 @@ impl<'a> GraphBuilder<'a, '_> {
         // NB: Strict equality with an int32 is false for anything but
         //     numbers.
         let strict_with_int32 = equality.is_some() && !comparison.is_loose() && with_int32;
-        if !int32s && !doubles && !strings && !strict_with_int32 {
+        let identities = equality.is_some()
+            && !comparison.is_loose()
+            && !strict_with_int32
+            && feedback & arith_feedback::IDENTITY_COMPARABLE != 0;
+        if !int32s && !doubles && !strings && !strict_with_int32 && !identities {
             return Ok(None);
         }
         let mut paths = self.start_slow_paths(Some(slow_repr))?;
@@ -1314,9 +1394,20 @@ impl<'a> GraphBuilder<'a, '_> {
             let lhs = self.branch_to_next_case(&mut paths, BranchCondition::String, &[lhs], true);
             let rhs = self.branch_to_next_case(&mut paths, BranchCondition::String, &[rhs], true);
             let result = self.emit(Op::StringsEqual, &[lhs, rhs], Some(Repr::Tagged));
-            let result = self.test_not_empty(&mut paths, result);
+            let result = self.branch_if_empty(&mut paths, result);
             let truth = self.constant(value::TRUE);
             let result = self.emit(Op::TaggedEquals { equal }, &[result, truth], Some(Repr::Bool));
+            self.end_hot_path(&mut paths, &[result]);
+            started = true;
+        }
+        // NB: Strict equality with a value of one of these kinds compares bits.
+        if let Some(equal) = equality
+            && identities
+            && (!started || self.start_next_case(&mut paths))
+        {
+            let (lhs, rhs) = (self.tagged(lhs), self.tagged(rhs));
+            self.branch_to_next_case(&mut paths, BranchCondition::IdentityComparable, &[lhs, rhs], true);
+            let result = self.emit(Op::TaggedEquals { equal }, &[lhs, rhs], Some(Repr::Bool));
             self.end_hot_path(&mut paths, &[result]);
         }
         if strict_with_int32 && self.start_next_case(&mut paths) {

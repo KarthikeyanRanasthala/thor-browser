@@ -11,7 +11,6 @@ use crate::css::css_enums::{
     positioning, transform_style,
 };
 use crate::css::css_pixels::CssPixels;
-use crate::css::css_string::CssString;
 use crate::css::property_metadata::property_name;
 use crate::css::serialize::{StringUnits, with_fly_string_units};
 use crate::css::style_value::StyleValueData;
@@ -19,7 +18,7 @@ use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
 use crate::layout::node_facts::{self, NodeShape};
 use crate::painting::paint_read::{PaintRead, PaintRow};
 
-const SEPARATOR_COMMA: u8 = 1;
+pub(crate) const SEPARATOR_COMMA: u8 = 1;
 
 fn has_flag(arena: &impl PaintRead, node: NodeSlotId, flag: NodeFlag) -> bool {
     arena.node_flags_if_live(node) & flag as u32 != 0
@@ -75,31 +74,41 @@ pub(crate) fn background_layers_have_image(style: ComputedValuesView<'_>) -> boo
     for_each_comma_item(value, is_abstract_image)
 }
 
-fn fly_string_equals_ascii(string: &CssString, expected: &[u8]) -> bool {
-    with_fly_string_units(string, |units| match units {
-        StringUnits::Ascii(bytes) => bytes == expected,
-        StringUnits::Utf16(units) => units.iter().copied().eq(expected.iter().copied().map(u16::from)),
-    })
+#[inline(always)]
+fn will_change_has_any_property(style: ComputedValuesView<'_>, names: &[&[u8]]) -> bool {
+    let misc = style.misc_interaction();
+    let hints = misc.implicit_will_change.as_slice();
+    let will_change = handle_value(&misc.will_change);
+    if hints.is_empty() && !matches!(will_change, Some(StyleValueData::ValueList { .. })) {
+        return false;
+    }
+    will_change_has_any_property_slow(hints, will_change, names)
 }
 
-fn will_change_has_any_property(style: ComputedValuesView<'_>, names: &[&[u8]]) -> bool {
-    let hints = style.misc_interaction().implicit_will_change.as_slice();
+#[cold]
+fn will_change_has_any_property_slow(hints: &[u16], will_change: Option<&StyleValueData>, names: &[&[u8]]) -> bool {
     if hints
         .iter()
         .any(|&property| names.contains(&property_name(property).as_bytes()))
     {
         return true;
     }
-    let Some(value) = handle_value(&style.misc_interaction().will_change) else {
+    let Some(StyleValueData::ValueList { values, .. }) = will_change else {
         return false;
     };
-    let StyleValueData::ValueList { values, .. } = value else {
-        return false;
-    };
+    // NB: will-change names a property by any of its names, legacy aliases included.
     values.as_slice().iter().any(|item| match item.data() {
-        StyleValueData::CustomIdent { custom_ident } => {
-            names.iter().any(|name| fly_string_equals_ascii(custom_ident, name))
-        }
+        StyleValueData::CustomIdent { custom_ident } => with_fly_string_units(custom_ident, |units| {
+            let property = match units {
+                StringUnits::Ascii(bytes) => crate::css::property_metadata::property_id_from_name(bytes),
+                StringUnits::Utf16(units) => crate::css::property_metadata::property_id_from_name(units),
+            };
+            property.is_some_and(|property| {
+                names
+                    .iter()
+                    .any(|name| crate::css::property_metadata::property_id_from_name(name) == Some(property))
+            })
+        }),
         _ => false,
     })
 }
@@ -127,32 +136,44 @@ pub(crate) fn will_change_promotes_effects_node(style: ComputedValuesView<'_>) -
     will_change_has_any_property(style, &[b"opacity".as_slice(), b"filter".as_slice()])
 }
 
+// https://drafts.fxtf.org/filter-effects-2/#BackdropRoot
+// Whether the element is a Backdrop Root, which the backdrop of a backdrop-filter below it does not read past.
+pub(crate) fn is_backdrop_root(style: ComputedValuesView<'_>) -> bool {
+    let effects = style.effects();
+    let mask = style.mask();
+    filter_has_filters(&effects.filter)
+        || effects.opacity < 1.0
+        || mask_layers_reference_url(mask)
+        || has_css_mask_image(mask)
+        || clip_path_has_value(mask)
+        || filter_has_filters(&effects.backdrop_filter)
+        || effects.mix_blend_mode != crate::css::css_enums::mix_blend_mode::NORMAL
+        || will_change_has_any_property(
+            style,
+            &[
+                b"filter".as_slice(),
+                b"opacity".as_slice(),
+                b"mask".as_slice(),
+                b"mask-image".as_slice(),
+                b"mask-border".as_slice(),
+                b"mask-border-source".as_slice(),
+                b"-webkit-mask-box-image".as_slice(),
+                b"clip-path".as_slice(),
+                b"backdrop-filter".as_slice(),
+                b"mix-blend-mode".as_slice(),
+            ],
+        )
+}
+
 fn filter_has_filters(filter: &ComputedFilter) -> bool {
     filter.operations.length != 0
 }
 
-fn mask_references_url(mask: &MaskValues) -> bool {
+fn mask_layers_reference_url(mask: &MaskValues) -> bool {
     let Some(value) = handle_value(&mask.mask_image) else {
         return false;
     };
-    let mut first = None;
-    for_each_comma_item(value, |item| {
-        first.get_or_insert(matches!(item, StyleValueData::Url { .. }));
-        true
-    });
-    first.unwrap_or(false)
-}
-
-fn mask_image_is_image(mask: &MaskValues) -> bool {
-    let Some(value) = handle_value(&mask.mask_image) else {
-        return false;
-    };
-    let mut first = None;
-    for_each_comma_item(value, |item| {
-        first.get_or_insert(is_abstract_image(item));
-        true
-    });
-    first.unwrap_or(false)
+    for_each_comma_item(value, |item| matches!(item, StyleValueData::Url { .. }))
 }
 
 pub(crate) fn mask_layers_have_image(mask: &MaskValues) -> bool {
@@ -162,6 +183,16 @@ pub(crate) fn mask_layers_have_image(mask: &MaskValues) -> bool {
     for_each_comma_item(value, is_abstract_image)
 }
 
+// https://drafts.csswg.org/css-masking-1/#the-mask-border-source
+pub(crate) fn mask_border_has_image(mask: &MaskValues) -> bool {
+    handle_value(&mask.mask_border_source).is_some_and(StyleValueData::is_image)
+}
+
+/// Whether the box is masked by its mask layers or by its mask border.
+pub(crate) fn has_css_mask_image(mask: &MaskValues) -> bool {
+    mask_layers_have_image(mask) || mask_border_has_image(mask)
+}
+
 pub(crate) fn clip_path_has_value(mask: &MaskValues) -> bool {
     // NB: Besides none, clip-path is a <clip-source>, or a <basic-shape>, a <geometry-box>, or both.
     handle_value(&mask.clip_path).is_some_and(|value| match value {
@@ -169,6 +200,10 @@ pub(crate) fn clip_path_has_value(mask: &MaskValues) -> bool {
         StyleValueData::Keyword { keyword } => *keyword != crate::css::css_enums::keyword::NONE,
         _ => false,
     })
+}
+
+pub(crate) fn clip_path_is_url(mask: &MaskValues) -> bool {
+    matches!(handle_value(&mask.clip_path), Some(StyleValueData::Url { .. }))
 }
 
 fn view_transition_name_has_value(style: ComputedValuesView<'_>) -> bool {
@@ -226,6 +261,22 @@ pub(crate) fn has_paint_containment(arena: &impl PaintRead, node: NodeSlotId, st
 
 pub(crate) fn kind_is_svg_element_box(kind: NodeKind) -> bool {
     node_facts::kind_is_svg_box(kind) || matches!(kind, NodeKind::SVGSVGBox | NodeKind::SVGForeignObjectBox)
+}
+
+/// Whether `node` is clipped by a clip-path as a CSS box is: in its own border box space rather than an SVG user space.
+/// An outermost svg element, one that no SVG box contains, is a CSS box to its clip path.
+pub(crate) fn is_clipped_as_css_box(arena: &impl PaintRead, node: NodeSlotId) -> bool {
+    let Some(kind) = arena.node_kind_if_live(node) else {
+        return false;
+    };
+    if !kind_is_svg_element_box(kind) {
+        return true;
+    }
+    kind == NodeKind::SVGSVGBox
+        && arena
+            .node_parent_if_live(node)
+            .and_then(|parent| arena.node_kind_if_live(parent))
+            .is_none_or(|parent_kind| !kind_is_svg_element_box(parent_kind))
 }
 
 /// The document element's box among `parent`'s children, looking through anonymous wrappers.
@@ -414,6 +465,19 @@ pub(crate) fn any_ancestor_establishes_a_fixed_position_containing_block(
     false
 }
 
+/// Whether a filter, a blend mode, a clip, a clip path, or a mask can change or hide some of what a box paints.
+pub(crate) fn alters_what_it_paints(style: ComputedValuesView<'_>) -> bool {
+    use crate::css::style::style_value_is_none;
+    let effects = style.effects();
+    let mask = style.mask();
+    filter_has_filters(&effects.filter)
+        || effects.mix_blend_mode != crate::css::css_enums::mix_blend_mode::NORMAL
+        || (effects.clip_is_rect && style.is_absolutely_positioned())
+        || !style_value_is_none(mask.clip_path.data())
+        || !style_value_is_none(mask.mask_image.data())
+        || !style_value_is_none(mask.mask_border_source.data())
+}
+
 pub(crate) fn has_css_transform(arena: &impl PaintRead, node: NodeSlotId, style: ComputedValuesView<'_>) -> bool {
     let transform = style.transform();
     let has_transform = !transform.transformations.pointer.is_null()
@@ -494,8 +558,8 @@ fn used_transform_style_is_preserve_3d(arena: &impl PaintRead, node: NodeSlotId)
         || effects.clip_is_rect
         || clip_path_has_value(mask_values)
         || effects.isolation == isolation::ISOLATE
-        || mask_references_url(mask_values)
-        || mask_layers_have_image(mask_values)
+        || mask_layers_reference_url(mask_values)
+        || has_css_mask_image(mask_values)
         || effects.mix_blend_mode != mix_blend_mode::NORMAL
         || filter_has_filters(&effects.backdrop_filter);
     if has_transform_style_grouping_property {
@@ -638,10 +702,60 @@ pub(crate) fn is_text_decoration_propagation_boundary(arena: &impl PaintRead, no
     row.is_out_of_flow() || row.is_atomic_inline()
 }
 
+/// The stack level of every box in the top layer, above any z-index in the root stacking context.
+pub(crate) const TOP_LAYER_STACK_LEVEL: i32 = i32::MAX;
+
 pub(crate) fn z_index(arena: &impl PaintRead, node: NodeSlotId) -> Option<i32> {
+    // https://drafts.csswg.org/css-position-4/#top-layer
+    // The top layer is painted in its own order, above everything else in the root stacking context, so z-index has
+    // no effect on an element or ::backdrop in it.
+    // NB: Every top-layer box takes the highest stack level. Boxes of one stack level paint in tree order, and the top
+    //     layer's boxes follow the root element's box among the viewport's children, in the order they were shown.
+    if is_rendered_in_top_layer(arena, node) {
+        return Some(TOP_LAYER_STACK_LEVEL);
+    }
     let style = arena.node_style_if_live(node)?;
     let box_values = style.box_values();
     box_values.has_z_index.then_some(box_values.z_index)
+}
+
+// NB: The boxes of the top layer, and their ::backdrop boxes, are the children of the viewport after the root element's
+//     box.
+fn is_rendered_in_top_layer(arena: &impl PaintRead, node: NodeSlotId) -> bool {
+    let Some(parent) = arena.node_parent_if_live(node) else {
+        return false;
+    };
+    if arena.node_kind_if_live(parent) != Some(NodeKind::Viewport) {
+        return false;
+    }
+    let Some(document_element_box) = document_element_box_under(arena, parent) else {
+        return true;
+    };
+    // NB: The document element's box may sit in an anonymous wrapper, e.g. with display: table.
+    if arena.is_inclusive_ancestor_of(node, document_element_box) {
+        return false;
+    }
+    // NB: The document element stays in place when it is in the top layer, e.g. as the fullscreen element, so its
+    //     ::backdrop stays below it as well.
+    // NB: The ::backdrop's box may sit in an anonymous wrapper too, e.g. with display: table.
+    let mut generated_box = node;
+    while arena.node_flags_if_live(generated_box) & NodeFlag::Anonymous as u32 != 0
+        && arena.node_generated_for(generated_box) == 0
+    {
+        let Some(child) = arena.node_first_child_if_live(generated_box) else {
+            break;
+        };
+        generated_box = child;
+    }
+    let Some(row) = arena.node(generated_box) else {
+        return false;
+    };
+    if row.generated_for() == crate::layout::node_data::GENERATED_FOR_BACKDROP
+        && row.style_node() == arena.node(document_element_box).and_then(|root| root.style_node())
+    {
+        return false;
+    }
+    true
 }
 
 pub(crate) fn effective_z_index(arena: &impl PaintRead, paintable: NodeSlotId) -> Option<i32> {
@@ -715,6 +829,12 @@ pub(crate) fn establishes_stacking_context(arena: &impl PaintRead, node: NodeSlo
         return true;
     }
 
+    // https://drafts.csswg.org/css-position-4/#top-layer
+    // Each element and ::backdrop in the top layer establishes a stacking context.
+    if is_rendered_in_top_layer(arena, node) {
+        return true;
+    }
+
     let Some(style) = row.style() else {
         return false;
     };
@@ -774,12 +894,16 @@ pub(crate) fn establishes_stacking_context(arena: &impl PaintRead, node: NodeSlo
     }
 
     let mask_values = style.mask();
-    if mask_references_url(mask_values)
+    if mask_layers_reference_url(mask_values)
         || clip_path_has_value(mask_values)
-        || mask_image_is_image(mask_values)
+        || mask_layers_have_image(mask_values)
+        || mask_border_has_image(mask_values)
         || will_change(b"mask")
         || will_change(b"clip-path")
         || will_change(b"mask-image")
+        || will_change(b"mask-border")
+        || will_change(b"mask-border-source")
+        || will_change(b"-webkit-mask-box-image")
     {
         return true;
     }

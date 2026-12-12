@@ -219,6 +219,7 @@ impl Value {
         Self::with_cell_tag(nan_box::ACCESSOR_TAG, accessor)
     }
 
+    #[inline]
     pub fn as_object(self) -> Gc<Object> {
         assert!(self.is_object());
         // SAFETY: The tag says the value holds an object.
@@ -816,6 +817,11 @@ impl Value {
 
     // 7.1.20 ToLength ( argument ), https://tc39.es/ecma262/#sec-tolength
     pub fn to_length(self, vm: &Vm) -> ThrowCompletionOr<u64> {
+        // OPTIMIZATION: Lengths and indices are mostly int32 values, which need no conversion through a double.
+        if self.is_int32() {
+            return Ok(self.as_i32().max(0) as u64);
+        }
+
         // 1. Let len be ? ToIntegerOrInfinity(argument).
         let len = self.to_integer_or_infinity(vm)?;
 
@@ -1438,8 +1444,7 @@ pub fn right_shift(vm: &Vm, lhs: Value, rhs: Value) -> ThrowCompletionOr<Value> 
         // 6.1.6.2.10 BigInt::signedRightShift ( x, y ), https://tc39.es/ecma262/#sec-numeric-types-bigint-signedRightShift
         // 1. Return BigInt::leftShift(x, -y).
         let rhs_negated = -rhs_numeric.as_bigint().big_integer();
-        // NOTE: This passes the original left operand, which converts it with ToNumeric again.
-        return left_shift(vm, lhs, create_bigint_value(vm, rhs_negated));
+        return left_shift(vm, lhs_numeric, create_bigint_value(vm, rhs_negated));
     }
 
     // 5. If Type(lnum) is different from Type(rnum), throw a TypeError exception.
@@ -1691,6 +1696,18 @@ pub fn r#mod(vm: &Vm, lhs: Value, rhs: Value) -> ThrowCompletionOr<Value> {
         // implemented by fmod.
         let n = lhs_numeric.as_f64();
         let d = rhs_numeric.as_f64();
+        // OPTIMIZATION: Positive safe-integer operands are common (e.g. PRNGs, index wrapping) and
+        //               integer remainder is much faster than calling fmod().
+        const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+        if n > 0.0
+            && d > 0.0
+            && n <= MAX_SAFE_INTEGER
+            && d <= MAX_SAFE_INTEGER
+            && (n as i64) as f64 == n
+            && (d as i64) as f64 == d
+        {
+            return Ok(Value::from_f64(((n as i64) % (d as i64)) as f64));
+        }
         return Ok(Value::from_f64(n % d));
     }
     if both_bigint(lhs_numeric, rhs_numeric) {
@@ -1808,8 +1825,7 @@ pub fn instance_of(vm: &Vm, value: Value, target: Value) -> ThrowCompletionOr<Va
     }
 
     // 5. Return ? OrdinaryHasInstance(target, V).
-    // NOTE: This passes target as the instance and V as the constructor.
-    ordinary_has_instance(vm, target, value)
+    ordinary_has_instance(vm, value, target)
 }
 
 // 7.3.22 OrdinaryHasInstance ( C, O ), https://tc39.es/ecma262/#sec-ordinaryhasinstance
@@ -2438,15 +2454,31 @@ pub(crate) struct DecimalDigits {
 
 impl DecimalDigits {
     pub(crate) fn new(mut value: u64) -> Self {
+        /// The two digits of each number below 100.
+        const DIGIT_PAIRS: [[u8; 2]; 100] = {
+            let mut pairs = [[0; 2]; 100];
+            let mut number = 0;
+            while number < 100 {
+                pairs[number] = [b'0' + (number / 10) as u8, b'0' + (number % 10) as u8];
+                number += 1;
+            }
+            pairs
+        };
+
+        // OPTIMIZATION: Two digits are made from each division.
         let mut digits = [0; 21];
         let mut start = digits.len();
-        loop {
+        while value >= 100 {
+            start -= 2;
+            digits[start..start + 2].copy_from_slice(&DIGIT_PAIRS[(value % 100) as usize]);
+            value /= 100;
+        }
+        if value >= 10 {
+            start -= 2;
+            digits[start..start + 2].copy_from_slice(&DIGIT_PAIRS[value as usize]);
+        } else {
             start -= 1;
-            digits[start] = b'0' + (value % 10) as u8;
-            value /= 10;
-            if value == 0 {
-                break;
-            }
+            digits[start] = b'0' + value as u8;
         }
         Self { digits, start }
     }

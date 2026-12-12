@@ -6,6 +6,7 @@
 
 use super::*;
 
+use crate::css::computed_value_views::StyleRecordGroups;
 use crate::css::css_enums::{content_visibility, white_space_collapse};
 use crate::css::style::RecordDemand;
 use crate::css::style::RetainedState;
@@ -22,17 +23,24 @@ use crate::layout::node_data::{
     GENERATED_FOR_MARKER, NodeData, NodeFlag, NodeKind, NodeSlotId, pseudo_kind_of,
 };
 use crate::layout::quote_depth::QuoteDepthCursor;
-use crate::layout::text_chunker::{GraphemeSegmenter, code_point_at, code_unit_length_for_code_point};
+use crate::layout::text_chunker::GraphemeSegmenter;
 use crate::layout::tree_mutation::{HostCalls, OwedHostWork, UnplacedLayoutNode};
 use crate::layout::tree_plan::planner::StaleSubtreeScope;
-use crate::layout::tree_plan::table_fixup::{AnonymousTableBoxKind, display_for_table_fixup, is_tabular_container};
+use crate::layout::tree_plan::table_fixup::{
+    AnonymousTableBoxKind, child_list_change_fixes_table_up_again, display_for_table_fixup, is_tabular_container,
+};
 use crate::layout::tree_update_marks::layout_tree_update_reuse_reason;
 use crate::layout::{ComputedValuesView, FfiDisplay};
 use crate::painting::paint_read::PaintRead;
+use ak::character_types::is_ascii_space;
+use ak::unicode_utils::{code_point_at, code_unit_length_for_code_point};
 
 mod driver;
 mod list_unit;
 mod planned_build;
+
+pub(crate) use driver::PendingBuildChildLists;
+pub(in crate::layout) use driver::pending_build_keeps_boxes_of;
 
 type LayoutNode = NodeSlotId;
 
@@ -43,6 +51,9 @@ pub(crate) struct TreeBuilderState {
     /// reached beyond what such a relayout confines.
     rebuilt_subtree_roots: Vec<LayoutNode>,
     layout_tree_update_escaped_rebuild_roots: bool,
+    /// The new boxes whose subtrees the build built whole, holding no box the tree had: what counters they show is
+    /// resolved again. A rebuilt subtree root of a child list planned again may hold kept boxes, which keep theirs.
+    fresh_subtree_roots: Vec<LayoutNode>,
     /// The boxes of the child lists that gained boxes, each with the boxes that went into it.
     child_lists_that_gained_boxes: Vec<(LayoutNode, Vec<LayoutNode>)>,
     /// The boxes whose `::first-letter` is split out again once the build is over, see
@@ -102,8 +113,16 @@ pub(crate) fn used_display_of_box(kind: NodeKind, flags: u32, display: FfiDispla
     // https://html.spec.whatwg.org/multipage/rendering.html#the-fieldset-and-legend-elements
     // If the computed outer display type is inline, the fieldset is expected to behave as inline-block.
     // Otherwise, it is expected to behave as flow-root. This does not change the computed value.
-    if kind == NodeKind::FieldSetBox && display.is_flow_inside() {
-        return FfiDisplay::outside_and_inside(display.outside, display_inside::FLOW_ROOT, false);
+    // NB: A flex or grid fieldset keeps its display, as its anonymous content box takes that layout. A legacy
+    //     -webkit-box fieldset is not a flex one, which matches other engines.
+    let keeps_display = (display.is_flex_inside() && !display.is_webkit_box_inside()) || display.is_grid_inside();
+    if kind == NodeKind::FieldSetBox && !keeps_display && !display.is_none() {
+        let outside = if display.is_inline_outside() {
+            display_outside::INLINE
+        } else {
+            display_outside::BLOCK
+        };
+        return FfiDisplay::outside_and_inside(outside, display_inside::FLOW_ROOT, false);
     }
     if flags & NodeFlag::IsReplacedElement as u32 == 0 {
         return display;
@@ -367,15 +386,22 @@ fn has_unrendered_flat_tree_ancestor(host: &TreeBuilderHost<'_>, style_node: Opt
     let arena = host.arena();
     let mut ancestor = style_node.and_then(|style_node| arena.flat_tree_parent(style_node));
     while let Some(current) = ancestor {
-        if !arena
-            .published_box_facts(Some(current))
-            .is_some_and(|facts| !facts.display.is_none())
-        {
+        let Some(facts) = arena.published_box_facts(Some(current)) else {
+            return true;
+        };
+        if facts.display.is_none() || skips_contents(facts) {
             return true;
         }
         ancestor = arena.flat_tree_parent(current);
     }
     false
+}
+
+// https://drafts.csswg.org/css-contain-2/#valdef-content-visibility-hidden
+/// Whether a box with `facts` skips its contents, which keeps a top-layer element among them from rendering too.
+pub(crate) fn skips_contents(facts: crate::css::style::PublishedBoxFacts) -> bool {
+    facts.content_visibility == crate::css::css_enums::content_visibility::HIDDEN
+        && crate::css::computed_value_views::containment_applies_to_principal_box(facts.display)
 }
 
 /// A document's layout tree build, which the host sends its render state: builds or updates the
@@ -406,6 +432,13 @@ impl TreeBuildAnswer {
             .iter()
             .any(|report| report.kind == crate::layout::commit::FfiCommitMessageKind::ListItemCounterValueRendered)
     }
+
+    /// Whether the build left the `list-item` counter values of some kept boxes as they were, which a change moved.
+    pub(crate) fn leaves_list_item_counters_stale(&self) -> bool {
+        self.reports
+            .iter()
+            .any(|report| report.kind == crate::layout::commit::FfiCommitMessageKind::ListItemCountersLeftStale)
+    }
 }
 
 impl TreeBuildJob {
@@ -423,8 +456,13 @@ impl TreeBuildJob {
 
     /// Runs the build over the arena of `state`. The host calls the walk owes go into `work`, as the
     /// walk, holding no main thread token, can only queue them; what the host hears of the boxes
-    /// nodes gain and lose must be queued already.
-    pub(crate) fn run(self, state: &mut ArenaHandle, work: &OwedHostWork) -> TreeBuildAnswer {
+    /// nodes gain and lose must be queued already. Answers too the nodes of the new boxes whose subtrees the build built
+    /// whole, see `TreeBuilderState::fresh_subtree_roots`.
+    pub(crate) fn run(
+        self,
+        state: &mut ArenaHandle,
+        work: &OwedHostWork,
+    ) -> (TreeBuildAnswer, Vec<crate::painting::host::FfiNodeIdentity>) {
         let host = &mut TreeBuilderHost {
             arena: state.arena_mut(),
             work,
@@ -520,10 +558,14 @@ impl TreeBuildJob {
                 &created,
             );
         }
-        arena.set_pending_rebuilt_subtree_roots(
-            live_rebuilt_subtree_roots,
-            state.layout_tree_update_escaped_rebuild_roots,
-        );
+        arena.set_pending_rebuilt_subtree_roots(live_rebuilt_subtree_roots);
+        // NB: Table fixup can free a fresh root too.
+        let fresh_dom_roots = state
+            .fresh_subtree_roots
+            .iter()
+            .filter(|&&root| arena.slot_is_live(root) && arena.node_is_dom_backed(root))
+            .map(|&root| crate::painting::hit_test::resolve::row_node_identity(arena, root, false))
+            .collect();
         let viewport = arena.layout_root();
         assert!(!viewport.is_invalid(), "a layout tree build places the viewport");
         state.release_pinned_style_records(arena);
@@ -531,12 +573,13 @@ impl TreeBuildJob {
             viewport,
             needs_another_build_pass: state.asks_for_every_box_again || state.reached_unstyled_element,
         };
-        TreeBuildAnswer {
+        let answer = TreeBuildAnswer {
             outcome,
             reports: state.reports,
             built_scroll_containers,
             rebuilt_whole_tree,
-        }
+        };
+        (answer, fresh_dom_roots)
     }
 }
 
@@ -591,40 +634,6 @@ pub(super) fn list_box_of_entry(arena: &LayoutNodeArena, entry: NodeSlotId) -> N
         parent = arena.data(parent).parent.get();
     }
     parent
-}
-
-/// Notes the entries that the nodes `nodes` had in the child lists of boxes that stay, for the build that plans those
-/// lists again: `nodes` are a node that leaves the document and its shadow-including descendants, in tree order. The
-/// box of a node holds the boxes of its descendants, so a node with a box had one entry, that box. A node without one,
-/// such as a `display: contents` element, had those of its descendants whose list's box goes with none of the nodes.
-pub(crate) fn note_removed_list_entries(arena: &mut LayoutNodeArena, nodes: &[u32]) {
-    let attached_entry = |arena: &LayoutNodeArena, node: StyleNodeID| {
-        let row = arena.bound_row(node);
-        (!row.is_invalid() && !arena.data(row).parent.get().is_invalid()).then(|| arena.list_entry_top_row(row))
-    };
-    let mut nodes = nodes.iter().filter_map(|&node| StyleNodeID::from_raw(node));
-    let Some(removed_node) = nodes.next() else {
-        return;
-    };
-    if let Some(entry) = attached_entry(arena, removed_node) {
-        arena.layout_tree_update_marks_mut().note_removed_entry(entry);
-        return;
-    }
-    let mut removed: Option<HashSet<StyleNodeID>> = None;
-    for node in nodes.clone() {
-        let Some(entry) = attached_entry(arena, node) else {
-            continue;
-        };
-        let removed = removed.get_or_insert_with(|| nodes.clone().chain([removed_node]).collect());
-        let list_box = list_box_of_entry(arena, entry);
-        if arena
-            .dom_node_style_node(list_box)
-            .is_some_and(|owner| removed.contains(&owner))
-        {
-            continue;
-        }
-        arena.layout_tree_update_marks_mut().note_removed_entry(entry);
-    }
 }
 
 /// Detaches what is left of the boxes of the node `node` names as the node leaves the document, while its identity
@@ -821,26 +830,6 @@ pub struct PseudoElementFacts {
     pub marker_position_is_inside: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FfiGeneratedImageKind {
-    /// An `<image>` in the pseudo-element's `content` list.
-    ContentImage,
-    /// A marker box's `list-style-image`.
-    ListStyleImage,
-}
-
-/// The image a generated image box shows.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct FfiGeneratedImage {
-    pub kind: FfiGeneratedImageKind,
-    /// For `ContentImage`: the image's index in the `content` list.
-    pub content_index: usize,
-    /// For `ListStyleImage`: the marker box whose `list-style-image` it is.
-    pub marker: NodeSlotId,
-}
-
 /// Whether the pseudo-element `facts` describe gets a box, and of what sort; a `::marker` whose originating element's box
 /// is a list item box when `has_originating_list_box`.
 pub(crate) fn pseudo_element_decision(
@@ -1027,18 +1016,6 @@ fn create_generated_image(
     image: crate::layout::tree_plan::GeneratedImage,
     style_box: NodeSlotId,
 ) -> NodeSlotId {
-    let image = match image {
-        crate::layout::tree_plan::GeneratedImage::Content(content_index) => FfiGeneratedImage {
-            kind: FfiGeneratedImageKind::ContentImage,
-            content_index: content_index as usize,
-            marker: NodeSlotId::INVALID,
-        },
-        crate::layout::tree_plan::GeneratedImage::ListStyleImage => FfiGeneratedImage {
-            kind: FfiGeneratedImageKind::ListStyleImage,
-            content_index: 0,
-            marker: style_box,
-        },
-    };
     // https://drafts.csswg.org/css-content-3/#content-property
     // For <image>, this is an inline anonymous replaced element.
     let style_box_record = host.arena().node_style_record(style_box);
@@ -1054,14 +1031,8 @@ fn create_generated_image(
     host.arena_mut().stamp_anonymous_box(slot, NodeKind::ImageBox, derived);
     host.arena_mut()
         .set_node_generated_for(slot, generated_for_of(pseudo_element), Some(generator));
-    host.arena_mut().owe_image_resources(
-        slot,
-        OwedImageResources::GeneratedImage {
-            generator,
-            pseudo_element,
-            image,
-        },
-    );
+    host.arena_mut()
+        .owe_image_resources(slot, OwedImageResources::GeneratedImage { generator, image });
     slot
 }
 
@@ -1087,8 +1058,7 @@ impl FirstLetterTarget {
 }
 
 #[derive(Clone, Copy)]
-#[repr(C)]
-pub struct FfiCodePointCategoryFacts {
+pub struct CodePointCategoryFacts {
     pub is_space_separator: bool,
     pub is_punctuation: bool,
     pub is_letter: bool,
@@ -1099,7 +1069,40 @@ pub struct FfiCodePointCategoryFacts {
 }
 
 unsafe extern "C" {
-    pub(crate) safe fn ladybird_layout_code_point_category_facts(code_point: u32) -> FfiCodePointCategoryFacts;
+    safe fn unicode_layout_general_category(code_point: u32) -> u8;
+}
+
+// NB: The values of ICU's UCharCategory, which LibUnicode hands back.
+mod general_category {
+    pub const UPPERCASE_LETTER: u8 = 1;
+    pub const OTHER_LETTER: u8 = 5;
+    pub const DECIMAL_DIGIT_NUMBER: u8 = 9;
+    pub const OTHER_NUMBER: u8 = 11;
+    pub const SPACE_SEPARATOR: u8 = 12;
+    pub const DASH_PUNCTUATION: u8 = 19;
+    pub const START_PUNCTUATION: u8 = 20;
+    pub const OTHER_PUNCTUATION: u8 = 23;
+    pub const MATH_SYMBOL: u8 = 24;
+    pub const OTHER_SYMBOL: u8 = 27;
+    pub const INITIAL_PUNCTUATION: u8 = 28;
+    pub const FINAL_PUNCTUATION: u8 = 29;
+}
+
+pub(crate) fn code_point_category_facts(code_point: u32) -> CodePointCategoryFacts {
+    use general_category::*;
+    let category = unicode_layout_general_category(code_point);
+    CodePointCategoryFacts {
+        is_space_separator: category == SPACE_SEPARATOR,
+        is_punctuation: matches!(
+            category,
+            DASH_PUNCTUATION..=OTHER_PUNCTUATION | INITIAL_PUNCTUATION | FINAL_PUNCTUATION
+        ),
+        is_letter: matches!(category, UPPERCASE_LETTER..=OTHER_LETTER),
+        is_number: matches!(category, DECIMAL_DIGIT_NUMBER..=OTHER_NUMBER),
+        is_symbol: matches!(category, MATH_SYMBOL..=OTHER_SYMBOL),
+        is_open_punctuation: category == START_PUNCTUATION,
+        is_dash_punctuation: category == DASH_PUNCTUATION,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1124,38 +1127,23 @@ pub(crate) fn node_kind_is_node_with_style(kind: NodeKind) -> bool {
     !node_facts::kind_is_text(kind) && !matches!(kind, NodeKind::Unset | NodeKind::Node)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_node_kind_is_replaced_box(kind: NodeKind) -> bool {
-    node_facts::kind_is_replaced_box(kind)
-}
-
 /// Whether a box of `kind`, built for an element whose style was `built_for`, can show the style `style` as it is. A box
 /// whose kind its display decided can't show a display that asks for another kind of box: the layout tree update that
 /// the display change marks replaces it, and until then it keeps the style it was built for.
-///
-/// # Safety
-/// Each of `built_for` and `style` is null or the groups of a style record the caller keeps alive for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_box_can_show_style(
+pub extern "C" fn layout_box_can_show_style(
     kind: NodeKind,
-    built_for: *const std::ffi::c_void,
-    style: *const std::ffi::c_void,
+    built_for: Option<&StyleRecordGroups>,
+    style: Option<&StyleRecordGroups>,
 ) -> bool {
-    use super::node_data::LayoutStyleRef;
-    // SAFETY: Guaranteed by the caller.
-    let (Some(built_for), Some(style)) = (unsafe { LayoutStyleRef::from_raw(built_for) }, unsafe {
-        LayoutStyleRef::from_raw(style)
-    }) else {
+    let (Some(built_for), Some(style)) = (built_for, style) else {
         return true;
     };
-    // SAFETY: Guaranteed by the caller.
-    let (built_for, style) = unsafe { (built_for.view().display(), style.view().display()) };
+    let (built_for, style) = (
+        ComputedValuesView::of_record_groups(built_for).display(),
+        ComputedValuesView::of_record_groups(style).display(),
+    );
     node_kind_for_display(built_for) != Some(kind) || node_kind_for_display(style) == Some(kind)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_node_kind_is_svg_box(kind: NodeKind) -> bool {
-    node_facts::kind_is_svg_box(kind)
 }
 
 fn node_is_inline_outside(host: &TreeBuilderHost<'_>, node: LayoutNode) -> bool {
@@ -1193,12 +1181,6 @@ impl<'a> TreeBuilderHost<'a> {
 
     fn display(&self, node: LayoutNode) -> FfiDisplay {
         self.style(node).map_or_else(FfiDisplay::block, |style| style.display())
-    }
-
-    fn display_before_box_type_transformation(&self, node: LayoutNode) -> FfiDisplay {
-        self.style(node).map_or_else(FfiDisplay::block, |style| {
-            style.display_before_box_type_transformation()
-        })
     }
 
     fn set_children_are_inline(&mut self, node: LayoutNode, children_are_inline: bool) {
@@ -1509,7 +1491,7 @@ pub(crate) fn find_first_letter_in_text(
     text: &[u16],
     preserves_segment_breaks: bool,
     next_grapheme_boundary: impl Fn(usize) -> usize,
-    code_point_facts: impl Fn(u32) -> FfiCodePointCategoryFacts,
+    code_point_facts: impl Fn(u32) -> CodePointCategoryFacts,
 ) -> FirstLetterTarget {
     // NB: Matches the first-letter text pattern: (P (Zs|P)*)? (L|N|S) ((Zs|P-(Ps|Pd))* (P-(Ps|Pd))?)?
 
@@ -1619,7 +1601,7 @@ fn find_first_letter_in_layout_text(host: &TreeBuilderHost<'_>, node: LayoutNode
         &text,
         preserves_segment_breaks,
         |index| segmenter.next_boundary(index, false).unwrap_or(text.len()),
-        |code_point| ladybird_layout_code_point_category_facts(code_point),
+        code_point_category_facts,
     );
     if target.found {
         target.text_layout_node = node;
@@ -1839,7 +1821,10 @@ fn find_first_letter_in_block(host: &mut TreeBuilderHost<'_>, block: LayoutNode)
                 return TraversalDecision::Continue;
             }
             let data = host.data(node);
-            if is_marker_content(data) || node_is_out_of_flow(host, node) {
+            if is_marker_content(data)
+                || node_is_out_of_flow(host, node)
+                || node_facts::kind_is_svg_resource_box(data.kind.get())
+            {
                 return TraversalDecision::SkipChildrenAndContinue;
             }
             if node_facts::kind_is_text(data.kind.get()) {
@@ -1872,7 +1857,10 @@ fn find_first_letter_in_block(host: &mut TreeBuilderHost<'_>, block: LayoutNode)
     while !child.is_invalid() {
         let data = host.data(child);
         let is_anonymous = node_facts::has_flag(data, NodeFlag::Anonymous);
-        if is_marker_content(data) || node_is_out_of_flow(host, child) {
+        if is_marker_content(data)
+            || node_is_out_of_flow(host, child)
+            || node_facts::kind_is_svg_resource_box(data.kind.get())
+        {
             child = host.next_sibling(child);
             continue;
         }
@@ -1925,20 +1913,12 @@ impl crate::layout::tree_plan::table_fixup::TableFixupTree for TreeBuilderHost<'
         node_is_out_of_flow(self, node)
     }
 
-    fn is_absolutely_positioned(&self, node: LayoutNode) -> bool {
-        self.style(node).is_some_and(|style| style.is_absolutely_positioned())
-    }
-
     fn is_inline_outside(&self, node: LayoutNode) -> bool {
         node_is_inline_outside(self, node)
     }
 
     fn display(&self, node: LayoutNode) -> FfiDisplay {
         TreeBuilderHost::display(self, node)
-    }
-
-    fn display_before_box_type_transformation(&self, node: LayoutNode) -> FfiDisplay {
-        TreeBuilderHost::display_before_box_type_transformation(self, node)
     }
 
     fn text_is_white_space(&mut self, text: LayoutNode) -> bool {
@@ -1948,7 +1928,7 @@ impl crate::layout::tree_plan::table_fixup::TableFixupTree for TreeBuilderHost<'
             .expect("text was just refreshed")
             .text
             .iter()
-            .all(|unit| matches!(unit, 0x09..=0x0d | 0x20))
+            .all(|&unit| is_ascii_space(unit))
     }
 
     fn remove(&mut self, nodes: &[LayoutNode]) {
@@ -2094,7 +2074,7 @@ mod tests {
     use crate::css::style::bridge::element_adjustment_fact;
     use crate::layout::node_data::NodeSlotId;
     use crate::layout::tree_builder::{
-        ComputedContentType, ElementLayoutKind, FfiCodePointCategoryFacts, FfiPseudoElement, PseudoElementDecision,
+        CodePointCategoryFacts, ComputedContentType, ElementLayoutKind, FfiPseudoElement, PseudoElementDecision,
         PseudoElementFacts, display_contents_text_needs_style_wrapper, element_layout_kind, find_first_letter_in_text,
         pseudo_element_decision,
     };
@@ -2155,8 +2135,8 @@ mod tests {
             .destroy_shells_and_invoke_callbacks(&main_thread);
     }
 
-    fn code_point_facts(code_point: u32) -> FfiCodePointCategoryFacts {
-        FfiCodePointCategoryFacts {
+    fn code_point_facts(code_point: u32) -> CodePointCategoryFacts {
+        CodePointCategoryFacts {
             is_space_separator: code_point == b' ' as u32,
             is_punctuation: matches!(code_point, 0x21 | 0x22 | 0x27..=0x2f | 0x3a | 0x3b | 0x3f | 0x40),
             is_letter: matches!(code_point, 0x41..=0x5a | 0x61..=0x7a),

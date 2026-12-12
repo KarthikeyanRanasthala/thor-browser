@@ -12,6 +12,7 @@
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/WebContentClient.h>
 
 namespace WebView {
@@ -96,6 +97,14 @@ CanonicalBrowsingContext::BrowsingContextAndDocument CanonicalBrowsingContext::c
     //     topLevelCreationURL, and topLevelOrigin.
     window->set_up_a_window_environment_settings_object(move(environment_id), move(top_level_creation_url));
 
+    // https://w3c.github.io/ServiceWorker/#control-and-use-window-client
+    // When a window client is created in the process of a browsing context creation:
+    // If the browsing context's initial active document's origin is an opaque origin, the window client's active
+    // service worker is set to null. Otherwise, it is set to the creator document's service worker client's active
+    // service worker.
+    if (creator && !origin.is_opaque())
+        (void)ServiceWorkerRegistry::client_inherits_active_service_worker(window->relevant_settings_object().id(), creator->relevant_global_object().relevant_settings_object().id());
+
     // 15. Let document be a new Document, with:
     //     origin: origin
     //     browsing context: browsingContext
@@ -104,6 +113,11 @@ CanonicalBrowsingContext::BrowsingContextAndDocument CanonicalBrowsingContext::c
     //     is initial about:blank: true
     auto document = CanonicalDocument::create(document_id, URL::about_blank(), origin, browsing_context, window, sandbox_flags, CanonicalDocument::IsInitialAboutBlank::Yes);
     document->set_permissions_policy(move(permissions_policy));
+
+    // 16. Let iframeReferrerPolicy be the result of determining the iframe element referrer policy given embedder.
+    // NB: The process holding embedder reports that policy with its container state.
+    if (embedder.has_value())
+        document->set_iframe_referrer_policy(embedder->iframe_referrer_policy);
 
     // 19. If creator is non-null:
     //     2. Set document's policy container to a clone of creator's policy container.
@@ -132,7 +146,7 @@ CanonicalBrowsingContext::BrowsingContextAndDocument CanonicalBrowsingContext::c
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-browsing-context
 // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-browsing-context-group-and-document
-CanonicalBrowsingContext::BrowsingContextAndDocument CanonicalBrowsingContext::create_a_new_top_level_browsing_context_and_document(Web::HTML::CrossProcessId document_id, Optional<URL::Origin> given_origin)
+CanonicalBrowsingContext::BrowsingContextAndDocument CanonicalBrowsingContext::create_a_new_top_level_browsing_context_and_document(Web::HTML::CrossProcessId document_id, Optional<URL::Origin> given_origin, Optional<Web::HTML::EnvironmentId> environment_id)
 {
     // NB: A group is kept alive by the browsing contexts in its browsing context set, so creating a new browsing context
     //     group and document is folded in here, where the browsing context holding the group is returned.
@@ -144,7 +158,7 @@ CanonicalBrowsingContext::BrowsingContextAndDocument CanonicalBrowsingContext::c
     CanonicalBrowsingContextGroup::append_to_user_agent_browsing_context_group_set(*group);
 
     // 3. Let browsingContext and document be the result of creating a new browsing context and document with null, null, and group.
-    auto browsing_context_and_document = create_a_new_browsing_context_and_document(nullptr, {}, *group, document_id, {}, move(given_origin));
+    auto browsing_context_and_document = create_a_new_browsing_context_and_document(nullptr, {}, *group, document_id, move(environment_id), move(given_origin));
 
     // 4. Append browsingContext to group.
     group->append(*browsing_context_and_document.browsing_context);

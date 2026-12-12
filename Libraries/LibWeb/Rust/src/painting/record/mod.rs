@@ -12,6 +12,7 @@ pub mod async_scroll_metadata;
 pub(crate) mod change_ticks;
 pub(crate) mod frame_inputs;
 pub mod hit_test_items;
+pub(crate) mod image_draw_scales;
 pub(crate) mod ink_bounds;
 pub(crate) mod inputs;
 pub(crate) mod order_tree;
@@ -32,9 +33,9 @@ use crate::css::css_pixels::CssPixelRect;
 use crate::layout::node_data::{NodeFlag, NodeSlotId};
 use crate::painting::border_radii::BorderRadii;
 use crate::painting::display_list::builder::{PendingInlineClip, RecordedDisplayList};
-use crate::painting::display_list::commands::{ContextRef, SpatialNodeIndex};
+use crate::painting::display_list::commands::{ContextRef, SpatialNodeIndex, VISUAL_VIEWPORT_NODE_INDEX};
 use crate::painting::display_list::device_pixels::DevicePixelConverter;
-use crate::painting::display_list::recorder::DisplayListRecorder;
+use crate::painting::display_list::recorder::{DisplayListRecorder, ImageBlend};
 use crate::painting::paintable_data::{InlineBoxPieceRecord, PaintableData};
 use crate::painting::record::frame_inputs::FrameInputs;
 use crate::painting::record::svg_resources::SvgResourceWalk;
@@ -55,6 +56,10 @@ pub struct RecordingOutput {
     pub(crate) root_background_canvas_rect: CssPixelRect,
     /// The name of the chunk the canvas was recorded into, outside the walked scopes, or none where it drew nothing.
     pub(crate) prologue_id: Option<crate::painting::display_list::chunks::ChunkId>,
+    pub(crate) find_in_page_current_match_bounces: bool,
+    pub(crate) find_in_page_dim_opacity: f32,
+    /// Whether the recording drew the inspector's overlays.
+    pub(crate) has_inspector_overlays: bool,
     pub root_group_color: libgfx_rust::Color,
     /// The rows' hit-test items stamp of the frame the recording recorded: hit testing walks its rows, which place
     /// other items in a frame with another stamp or another visual context tree.
@@ -78,6 +83,9 @@ pub struct RecordingOutput {
     // reflects. None where no producer read one.
     pub(crate) accumulated_scales: Option<u64>,
     pub(crate) capture_log: Option<trace::CaptureLog>,
+    /// How large the display list draws the images that the host decodes at the size their draws need, one for each
+    /// image.
+    pub(crate) image_draw_scales: Arc<[image_draw_scales::ImageDrawScale]>,
     /// The SVG images the recording draws, which the host rendered, and the ids of their records.
     pub(crate) vector_image_ids_by_request: Vec<(vector_images::VectorImageRenderRequest, u64)>,
     /// What the display list draws besides its tape.
@@ -137,6 +145,8 @@ pub struct PaintRecorder<'a, O: Observer> {
     // Set while a run records a placeholder for the records of an SVG image, which its chunk holds until the
     // publication of the recording finishes it.
     run_draws_vector_image_placeholders: bool,
+    // The run's draws of images that the host decodes at the size their draws need, which its chunk keeps.
+    run_image_draws: Vec<image_draw_scales::ImageDraw>,
     // Set while a producer records output that must record again every frame.
     live_producer: bool,
     // Set while a producer records output that depends on whether the window is focused.
@@ -170,6 +180,7 @@ pub(crate) struct BasePaintFacts {
     pub has_fixed_background: bool,
     pub has_scroll_offset_dependent_background: bool,
     pub paints_column_rules: bool,
+    pub paints_gap_decorations: bool,
     pub paint_phase_mask: u8,
 }
 
@@ -226,6 +237,43 @@ impl<O: Observer> PaintRecorder<'_, O> {
         self.resources.note_image_frame(frame)
     }
 
+    /// Notes that the recording draws `frame` so that `image_source_size` of its image's own pixels cover `device_size`
+    /// of the current space, where the host decodes the image at the size its draws need.
+    pub(crate) fn note_image_draw(
+        &mut self,
+        frame: &libgfx_rust::image_frame::ImageFrameHandle,
+        image_source_size: (f32, f32),
+        device_size: (f32, f32),
+        image_rendering: u8,
+    ) {
+        let Some(image_id) = frame.image_id() else {
+            return;
+        };
+        if image_source_size.0 <= 0.0 || image_source_size.1 <= 0.0 {
+            return;
+        }
+        // An SVG mask, pattern or clip path is rastered at a scale the recording does not follow, and pixels drawn
+        // without smoothing show each of the image's own: both need the image at its full size, an infinite scale that
+        // no transform changes, so such a draw is noted in the root space.
+        let draw = if self.svg_resource_walk.is_some() || !paint::background::image_rendering_smooths(image_rendering) {
+            image_draw_scales::ImageDraw {
+                image_id,
+                space: VISUAL_VIEWPORT_NODE_INDEX,
+                scale: image_draw_scales::INFINITE_SCALE,
+            }
+        } else {
+            image_draw_scales::ImageDraw {
+                image_id,
+                space: self.recorder.accumulated_visual_context().spatial,
+                scale: libgfx_rust::FloatSize {
+                    width: device_size.0 / image_source_size.0,
+                    height: device_size.1 / image_source_size.1,
+                },
+            }
+        };
+        self.run_image_draws.push(draw);
+    }
+
     /// The color scheme an SVG image the box `owner` draws renders in: the box's own where it or its document opts into
     /// `light` or `dark`, and otherwise the preferred one.
     pub(crate) fn vector_image_color_scheme(&self, owner: crate::layout::node_data::NodeSlotId) -> u8 {
@@ -247,10 +295,9 @@ impl<O: Observer> PaintRecorder<'_, O> {
             .unwrap_or(self.inputs.image_fallback_color_scheme)
     }
 
-    /// The force-dark settings an SVG image the recording draws renders its content with: the recorder's own, so the
-    /// image darkens along with the page around it, and stays as authored in a mask, where force dark is suspended.
-    pub(crate) fn vector_image_force_dark(&self) -> Option<crate::painting::force_dark::ForceDarkSettings> {
-        self.recorder.force_dark_settings()
+    /// Whether the SVG images the recording draws are classified for force dark: in a mask, force dark is suspended.
+    pub(crate) fn vector_image_classifies_for_force_dark(&self) -> bool {
+        self.recorder.force_dark_settings().is_some()
     }
 
     /// The placeholder a command that paints the SVG image of `request` names until publication patches in the id of
@@ -269,11 +316,26 @@ impl<O: Observer> PaintRecorder<'_, O> {
         content_identity: u64,
         has_active_view_box: bool,
         dest_rect: libgfx_rust::FloatRect,
-        accumulated_scale: libgfx_rust::FloatSize,
-        compositing_and_blending_operator: libgfx_rust::CompositingAndBlendingOperator,
+        blend: ImageBlend,
     ) {
         use libgfx_rust::CompositingAndBlendingOperator;
-        let geometry = vector_images::vector_image_render_geometry(dest_rect, accumulated_scale, has_active_view_box);
+        // NB: The destination is in device pixels, and the accumulated scale doesn't include the device pixel ratio.
+        let device_scale = self.inputs.device_pixels_per_css_pixel as f32;
+        let accumulated_scale = self.accumulated_2d_scale_at(self.recorder.accumulated_visual_context().spatial);
+        let geometry = vector_images::vector_image_render_geometry(
+            libgfx_rust::FloatRect::new(
+                0.0,
+                0.0,
+                dest_rect.width / device_scale,
+                dest_rect.height / device_scale,
+            ),
+            libgfx_rust::FloatSize {
+                width: accumulated_scale.width * device_scale,
+                height: accumulated_scale.height * device_scale,
+            },
+            has_active_view_box,
+            device_scale,
+        );
         let display_list_id = self.vector_image_placeholder(vector_images::VectorImageRenderRequest::new(
             source,
             geometry.css_width,
@@ -281,9 +343,9 @@ impl<O: Observer> PaintRecorder<'_, O> {
             geometry.raster_scale,
             content_identity,
             self.vector_image_color_scheme(source.owner()),
-            self.vector_image_force_dark(),
+            self.vector_image_classifies_for_force_dark(),
         ));
-        if compositing_and_blending_operator != CompositingAndBlendingOperator::Normal {
+        if blend.operator != CompositingAndBlendingOperator::Normal {
             let dest_device_rect = libgfx_rust::enclosing_int_rect(dest_rect);
             if dest_device_rect.is_empty() {
                 return;
@@ -307,7 +369,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
                     height: dest_device_rect.height as f32,
                 },
                 libgfx_rust::ScalingMode::Bilinear,
-                compositing_and_blending_operator,
+                blend,
                 crate::painting::display_list::commands::Repeat { x: false, y: false },
             );
             return;
@@ -384,7 +446,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
         &mut self,
         node: crate::layout::node_data::NodeSlotId,
         highlight: HighlightPseudoElement,
-    ) -> Arc<paint::text::SelectionStyleAnswer> {
+    ) -> Option<Arc<paint::text::SelectionStyleAnswer>> {
         let key = node.index;
         let is_current = highlight == HighlightPseudoElement::SearchTextCurrent;
         let cached = if is_current {
@@ -399,8 +461,15 @@ impl<O: Observer> PaintRecorder<'_, O> {
         let committed = self
             .first_non_anonymous_ancestor_row(node)
             .and_then(|element_row| self.committed_highlight_pseudo_style(highlight, node, element_row));
-        let answer =
-            Self::highlight_style_answer(committed, || self.default_search_text_style(style_source, highlight));
+        // While find-in-page dims the page, a match other than the current one is a highlight only where a style makes
+        // it one.
+        let answer = if committed.is_none() && !is_current && self.inputs.dims_page_for_find_in_page {
+            None
+        } else {
+            Some(Self::highlight_style_answer(committed, || {
+                self.default_search_text_style(style_source, highlight)
+            }))
+        };
         let cache = if is_current {
             &mut self.scratch.search_text_current_style_cache
         } else {
@@ -549,26 +618,28 @@ impl<O: Observer> PaintRecorder<'_, O> {
         style_source: crate::layout::node_data::NodeSlotId,
         highlight: HighlightPseudoElement,
     ) -> paint::text::SelectionStyleAnswer {
-        if highlight == HighlightPseudoElement::SearchTextCurrent {
+        let is_current = highlight == HighlightPseudoElement::SearchTextCurrent;
+        let dims_page = self.inputs.dims_page_for_find_in_page;
+        let facts = if dims_page && !is_current {
+            Default::default()
+        } else if is_current && !self.paint_state.search_text.current_match_is_painted_over_dim {
             let background_color = self.default_selection_background(style_source, true);
-            return paint::text::SelectionStyleAnswer {
-                facts: crate::painting::host::FfiSelectionStyleFacts {
-                    background_color,
-                    wash_color: background_color,
-                    ..Default::default()
-                },
-                shadows: Vec::new(),
-                decoration_metrics: None,
-            };
-        }
-        let background_color = libgfx_rust::Color::from_rgb(255, 255, 0);
-        paint::text::SelectionStyleAnswer {
-            facts: crate::painting::host::FfiSelectionStyleFacts {
+            crate::painting::host::FfiSelectionStyleFacts {
+                background_color,
+                wash_color: background_color,
+                ..Default::default()
+            }
+        } else {
+            let background_color = libgfx_rust::Color::from_rgb(255, 255, 0);
+            crate::painting::host::FfiSelectionStyleFacts {
                 background_color,
                 text_color: Some(libgfx_rust::Color::from_rgb(0, 0, 0)).into(),
                 wash_color: background_color,
                 ..Default::default()
-            },
+            }
+        };
+        paint::text::SelectionStyleAnswer {
+            facts,
             shadows: Vec::new(),
             decoration_metrics: None,
         }
@@ -671,6 +742,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
                     paintable,
                 ),
             paints_column_rules: paint::column_rule::has_visible_column_rule(style),
+            paints_gap_decorations: paint::gap_decorations::has_visible_gap_decorations(style),
             paint_phase_mask: 0,
         };
         facts.paint_phase_mask = paint::paint_phase_mask(self, paintable, style, &facts);
@@ -741,7 +813,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
         if self.svg_resource_walk.is_some() {
             let transform = self
                 .recorder
-                .ambient_inline_transform()
+                .accumulated_inline_transform()
                 .unwrap_or_else(libgfx_rust::AffineTransform::identity);
             return libgfx_rust::FloatSize {
                 width: transform.x_scale(),
@@ -772,11 +844,13 @@ impl<O: Observer> PaintRecorder<'_, O> {
             tile_surface_size_bits: [tile_surface_rect.width.to_bits(), tile_surface_rect.height.to_bits()],
             force_dark: self.recorder.force_dark_settings().is_some(),
         };
-        if let Some((records, draws_vector_image_placeholders)) = self.scratch.pattern_tile_records.get(&key) {
-            self.run_draws_vector_image_placeholders |= *draws_vector_image_placeholders;
-            return records.clone();
+        if let Some(tile) = self.scratch.pattern_tile_records.get(&key) {
+            self.run_draws_vector_image_placeholders |= tile.draws_vector_image_placeholders;
+            self.run_image_draws.extend_from_slice(&tile.image_draws);
+            return tile.records.clone();
         }
         let run_draws_vector_image_placeholders = std::mem::take(&mut self.run_draws_vector_image_placeholders);
+        let run_image_draws = std::mem::take(&mut self.run_image_draws);
         let detached = self.recorder.begin_detached_records();
         // Pattern tiles exclude the root's own transform: patternTransform reaches the replay-side
         // tile shader instead, so the tiling grid repeats under it rather than the content scaling
@@ -785,11 +859,14 @@ impl<O: Observer> PaintRecorder<'_, O> {
             this.walk_svg_resource(pattern, root_transform, false, false, tile_surface_rect);
         });
         let records = Arc::new(self.recorder.finish_detached_records(detached));
-        let tile_draws_vector_image_placeholders = self.run_draws_vector_image_placeholders;
+        let tile = scratch::PatternTileRecords {
+            records: records.clone(),
+            draws_vector_image_placeholders: self.run_draws_vector_image_placeholders,
+            image_draws: self.run_image_draws.clone(),
+        };
         self.run_draws_vector_image_placeholders |= run_draws_vector_image_placeholders;
-        self.scratch
-            .pattern_tile_records
-            .insert(key, (records.clone(), tile_draws_vector_image_placeholders));
+        self.run_image_draws.extend(run_image_draws);
+        self.scratch.pattern_tile_records.insert(key, tile);
         records
     }
 }

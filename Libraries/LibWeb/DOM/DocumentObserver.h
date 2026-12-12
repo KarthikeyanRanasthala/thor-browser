@@ -9,7 +9,6 @@
 #include <LibGC/Cell.h>
 #include <LibGC/Function.h>
 #include <LibGC/Ptr.h>
-#include <LibJS/Forward.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/DocumentReadyState.h>
@@ -52,7 +51,6 @@ private:
     explicit DocumentObserver(Document&);
 
     virtual void visit_edges(GC::Cell::Visitor&) override;
-    virtual void finalize() override;
 
     GC::Ref<Document> m_document;
     GC::Ptr<GC::Function<void()>> m_document_became_active;

@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/AssertionFailure.h>
+#include <AK/StackUnwinder.h>
 #include <LibCore/CrashHandler.h>
+#include <LibCore/CrashHandlerPlatform.h>
 #include <LibCore/System.h>
 #if defined(AK_OS_MACOS)
 #    include <LibCore/CrashReportDataMacOS.h>
@@ -24,62 +25,61 @@ namespace Core {
 
 using namespace CrashReportData;
 
-// Immutable after handler installation. Unknown/JIT/late-loaded code is reported
-// as unavailable, never as an arbitrary address that could contain page data.
-static Array<Image, 2048> s_images;
-static size_t s_image_count;
-static BinaryID s_executable;
+// Unknown/JIT code, and code loaded since the last collection, is reported as unavailable, never as an arbitrary
+// address that could contain page data.
+struct ImageList {
+    Array<Image, 2048> images;
+    size_t count { 0 };
+};
+// A refresh fills the list that is not published, so a crash meanwhile still reads a complete one.
+static Array<ImageList, 2> s_image_lists;
+static ImageList const* s_published_image_list;
+static bool s_refreshing_images;
 static int s_report_fd = -1;
 #if defined(AK_OS_LINUX)
 static int s_memory_fd = -1;
 #endif
-static int s_crashing;
-static int s_assertion_state;
-static Assertion s_assertion;
-static int s_backtrace_state;
-static u32 s_backtrace_frame_count;
-static u32 s_backtrace_generation;
-static thread_local bool s_owns_assertion;
-static thread_local u32 s_captured_backtrace_generation;
-static thread_local bool s_writing_backtrace;
 alignas(16) static Array<u8, 64 * 1024> s_signal_stack;
 
 #if defined(AK_OS_MACOS)
-static void collect_images()
+static void collect_images(ImageList& list)
 {
-    for (u32 i = 0; i < _dyld_image_count() && s_image_count < s_images.size(); ++i) {
+    list.count = 0;
+    for (u32 i = 0; i < _dyld_image_count() && list.count < list.images.size(); i++) {
         auto image = image_at_index(i);
-        if (i == 0)
-            s_executable = image.binary;
+        if (i == 0 && !s_published_image_list)
+            CrashHandler::set_executable(image.binary);
         if (image.end > image.start)
-            s_images[s_image_count++] = image;
+            list.images[list.count++] = image;
     }
 }
 
 #else
-static int collect_image(dl_phdr_info* info, size_t, void*)
+static int collect_image(dl_phdr_info* info, size_t, void* data)
 {
-    if (s_image_count >= s_images.size())
+    auto& list = *static_cast<ImageList*>(data);
+    if (list.count >= list.images.size())
         return 1;
     auto image = image_from_phdr_info(*info);
-    if (s_image_count == 0)
-        s_executable = image.binary;
+    if (list.count == 0 && !s_published_image_list)
+        CrashHandler::set_executable(image.binary);
     if (image.end > image.start)
-        s_images[s_image_count++] = image;
+        list.images[list.count++] = image;
     return 0;
 }
 
-static void collect_images()
+static void collect_images(ImageList& list)
 {
-    dl_iterate_phdr(collect_image, nullptr);
+    list.count = 0;
+    dl_iterate_phdr(collect_image, &list);
 }
 #endif
 
-static bool write_record(void const* data, size_t size, off_t offset)
+bool CrashHandler::write_record(void const* data, size_t size, u64 offset)
 {
     auto const* bytes = static_cast<u8 const*>(data);
     while (size) {
-        auto written = pwrite(s_report_fd, bytes, size, offset);
+        auto written = pwrite(s_report_fd, bytes, size, static_cast<off_t>(offset));
         if (written < 0 && errno == EINTR)
             continue;
         if (written <= 0)
@@ -91,50 +91,25 @@ static bool write_record(void const* data, size_t size, off_t offset)
     return true;
 }
 
-static void capture_assertion(AK::AssertionFailureKind kind, char const* message)
+static bool read_stack_frame(void*, FlatPtr address, FlatPtr* frame)
 {
-    s_owns_assertion = false;
-    // Keep the first fatal assertion, including when reporting recursively fails.
-    int expected = 0;
-    if (!__atomic_compare_exchange_n(&s_assertion_state, &expected, 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-        return;
-
-    s_owns_assertion = true;
-    s_assertion = sanitize_assertion(kind, message);
-
-    // Persist before stderr formatting and symbolization, which may themselves
-    // crash or fail. Publish the immutable record to the signal handler last.
-    ReportHeader header;
-    header.executable = s_executable;
-    header.assertion = s_assertion;
-    write_record(&header, sizeof(header), 0);
-    __atomic_store_n(&s_assertion_state, 2, __ATOMIC_RELEASE);
-}
-
-static bool read_stack_frame(FlatPtr address, FlatPtr (&frame)[2])
-{
+    constexpr size_t frame_size = 2 * sizeof(FlatPtr);
 #if defined(AK_OS_MACOS)
     mach_vm_size_t size = 0;
-    return mach_vm_read_overwrite(mach_task_self(), address, sizeof(frame), reinterpret_cast<mach_vm_address_t>(frame), &size) == KERN_SUCCESS && size == sizeof(frame);
+    return mach_vm_read_overwrite(mach_task_self(), address, frame_size, reinterpret_cast<mach_vm_address_t>(frame), &size) == KERN_SUCCESS && size == frame_size;
 #else
-    return pread(s_memory_fd, frame, sizeof(frame), address) == sizeof(frame);
+    return pread(s_memory_fd, frame, frame_size, address) == static_cast<ssize_t>(frame_size);
 #endif
 }
 
-#if defined(AK_OS_MACOS) && ARCH(AARCH64)
-static FlatPtr strip_return_address(FlatPtr address)
-{
-    register FlatPtr link_register asm("x30") = address;
-    asm("xpaclri" : "+r"(link_register));
-    return link_register;
-}
-#endif
-
-static ReportFrame frame_for_address(FlatPtr address)
+ReportFrame CrashHandler::frame_for_address(FlatPtr address)
 {
     ReportFrame frame;
-    for (size_t i = 0; i < s_image_count; ++i) {
-        auto const& image = s_images[i];
+    auto const* list = __atomic_load_n(&s_published_image_list, __ATOMIC_ACQUIRE);
+    if (!list)
+        return frame;
+    for (size_t i = 0; i < list->count; ++i) {
+        auto const& image = list->images[i];
         if (address >= image.start && address < image.end) {
             frame.binary = image.binary;
             frame.address = address - image.relocation;
@@ -144,45 +119,78 @@ static ReportFrame frame_for_address(FlatPtr address)
     return frame;
 }
 
-static void capture_assertion_backtrace(ReadonlySpan<AK::AssertionBacktraceFrame> frames)
+struct WrittenFrames {
+    size_t count { 0 };
+    bool has_binary_identity { false };
+};
+
+// The walk has nothing to check the step to the outermost caller against, whose frame pointer is 0, so a report leaves
+// that caller out.
+static bool move_to_caller_with_frame_pointer(AK::StackFrameWalk& walk)
 {
-    // Without an assertion of its own, a thread captures the backtrace of a Rust panic that may still turn out to be
-    // caught. That backtrace stays provisional (state 3) and gives way to any later one.
-    bool provisional = !s_owns_assertion;
-    if (frames.is_empty() || (provisional && !AK::current_rust_panic_message()))
-        return;
-    int expected = 0;
-    if (!__atomic_compare_exchange_n(&s_backtrace_state, &expected, 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-        expected = 3;
-        if (!__atomic_compare_exchange_n(&s_backtrace_state, &expected, 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-            return;
-    }
-    s_writing_backtrace = true;
-    auto count = min(frames.size(), maximum_frames);
-    for (size_t i = 0; i < count; ++i) {
-        auto frame = frame_for_address(frames[i].address);
-        if (frame.binary.size)
-            describe_backtrace_frame(frame, frames[i]);
-        if (!write_record(&frame, sizeof(frame), sizeof(ReportHeader) + i * sizeof(frame))) {
-            __atomic_store_n(&s_backtrace_state, 0, __ATOMIC_RELEASE);
-            s_writing_backtrace = false;
-            return;
-        }
-    }
-    s_backtrace_frame_count = count;
-    if (provisional) {
-        s_captured_backtrace_generation = __atomic_add_fetch(&s_backtrace_generation, 1, __ATOMIC_RELAXED);
-        __atomic_store_n(&s_backtrace_state, 3, __ATOMIC_RELEASE);
-        s_writing_backtrace = false;
-        return;
-    }
-    write_record(&s_backtrace_frame_count, sizeof(s_backtrace_frame_count), offsetof(ReportHeader, frame_count));
-    // Only publish a complete trace. Signal capture remains available if resolution fails.
-    __atomic_store_n(&s_backtrace_state, 2, __ATOMIC_RELEASE);
-    s_writing_backtrace = false;
+    return walk.move_to_caller() && walk.frame_pointer();
 }
 
-static u32 capture_native_stack(void* context)
+// Writes the frames that a walk finds, from the one it is at on, as the report's frames from `count` on.
+static WrittenFrames write_frames_of_walk(AK::StackFrameWalk& walk, size_t count)
+{
+    WrittenFrames written { count };
+    while (written.count < maximum_frames && walk.program_counter()) {
+        auto frame = CrashHandler::frame_for_address(walk.program_counter());
+        if (!CrashHandler::write_record(&frame, sizeof(frame), sizeof(ReportHeader) + written.count * sizeof(frame)))
+            break;
+        written.has_binary_identity |= frame.binary.size != 0;
+        ++written.count;
+        if (!move_to_caller_with_frame_pointer(walk))
+            break;
+    }
+    return written;
+}
+
+// Continues a backtrace that lost its way at generated code with a walk's frames, and returns the report's frame count.
+size_t CrashHandler::continue_backtrace_past_generated_code(ReadonlySpan<AK::AssertionBacktraceFrame> frames)
+{
+    // The walk starts in this function's own frame, a few frames below the one the backtrace starts at.
+    AK::StackFrameWalk walk { reinterpret_cast<FlatPtr>(&continue_backtrace_past_generated_code), reinterpret_cast<FlatPtr>(__builtin_frame_address(0)), read_stack_frame, nullptr };
+    constexpr size_t maximum_frames_below_backtrace = 16;
+    for (size_t i = 0; walk.program_counter() != frames[0].address; ++i) {
+        if (i == maximum_frames_below_backtrace || !move_to_caller_with_frame_pointer(walk) || !walk.program_counter())
+            return frames.size();
+    }
+
+    // Keep the frames of the backtrace for as long as the walk finds them too.
+    size_t count = 0;
+    auto left_frame_of_walker = false;
+    auto left_frame_in_no_image = false;
+    auto left_first_frame_on_another_stack = false;
+    for (;;) {
+        // Inline entries precede their enclosing physical frame, and have its address.
+        auto physical_frame = count;
+        while (physical_frame < frames.size() && frames[physical_frame].is_inline)
+            ++physical_frame;
+        auto backtrace_ended = physical_frame == frames.size();
+        if (backtrace_ended || frames[physical_frame].address != walk.program_counter()) {
+            // A backtrace that goes on from a frame in no image had unwind information for it, as it has for a library
+            // that was loaded after the images were listed. One that ends at the first frame on another stack stopped at
+            // the switch of stacks, as macOS's does.
+            auto backtrace_lost_its_way = left_frame_of_walker || ((left_frame_in_no_image || left_first_frame_on_another_stack) && backtrace_ended);
+            if (!backtrace_lost_its_way || !walk.program_counter())
+                return frames.size();
+            break;
+        }
+        count = physical_frame + 1;
+
+        left_frame_in_no_image = frame_for_address(walk.program_counter()).binary.size == 0;
+        left_first_frame_on_another_stack = walk.moved_to_another_stack();
+        if (!move_to_caller_with_frame_pointer(walk))
+            return frames.size();
+        left_frame_of_walker = walk.left_frame_of_walker();
+    }
+
+    return write_frames_of_walk(walk, count).count;
+}
+
+u32 CrashHandler::capture_native_stack(void* context)
 {
     FlatPtr program_counter = 0;
     FlatPtr frame_pointer = 0;
@@ -216,33 +224,8 @@ static u32 capture_native_stack(void* context)
     (void)context;
 #endif
 
-    // On RISC-V, the frame pointer points just past the saved frame pointer and return address.
-    constexpr FlatPtr saved_frame_offset = ARCH(RISCV64) ? 2 * sizeof(FlatPtr) : 0;
-
-    u32 frame_count = 0;
-    [[maybe_unused]] bool has_binary_identity = false;
-    for (; frame_count < maximum_frames && program_counter;) {
-        auto frame = frame_for_address(program_counter);
-        if (!write_record(&frame, sizeof(frame), sizeof(ReportHeader) + frame_count * sizeof(frame)))
-            break;
-        has_binary_identity |= frame.binary.size != 0;
-        ++frame_count;
-        FlatPtr saved_frame[2];
-        if (!frame_pointer || frame_pointer % alignof(FlatPtr) || !read_stack_frame(frame_pointer - saved_frame_offset, saved_frame))
-            break;
-        // Stacks grow downwards on the supported architectures. Bound both the
-        // depth and each step, and stop at corrupt/cyclic frame chains.
-        if (saved_frame[0] <= frame_pointer || saved_frame[0] - frame_pointer > 8 * 1024 * 1024)
-            break;
-        frame_pointer = saved_frame[0];
-        program_counter = saved_frame[1];
-#if defined(AK_OS_MACOS) && ARCH(AARCH64)
-        // Return addresses in system libraries may be pointer-authenticated.
-        program_counter = strip_return_address(program_counter);
-#endif
-        if (program_counter)
-            --program_counter; // Attribute return addresses to their call sites.
-    }
+    AK::StackFrameWalk walk { program_counter, frame_pointer, read_stack_frame, nullptr };
+    [[maybe_unused]] auto [frame_count, has_binary_identity] = write_frames_of_walk(walk, 0);
 
 #if defined(AK_OS_LINUX)
     // Without a usable frame chain, retain bounded candidate code addresses from the stack.
@@ -274,38 +257,10 @@ static u32 capture_native_stack(void* context)
 // moment can't replace it.
 [[noreturn]] static void handle_fatal_signal_with_reason(int signal, siginfo_t* info, void* context, char const* sandbox_violation)
 {
-    if (__atomic_exchange_n(&s_crashing, 1, __ATOMIC_RELAXED))
+    if (!CrashHandler::begin_crash())
         _exit(128 + signal);
 
-    ReportHeader header { report_magic, signal, info ? info->si_code : 0, s_executable, {} };
-    // NB: A completed assertion comes first, since the frames below are its backtrace when it has one.
-    if (__atomic_load_n(&s_assertion_state, __ATOMIC_ACQUIRE) == 2)
-        header.assertion = s_assertion;
-    else if (sandbox_violation)
-        header.assertion = sanitize_sandbox_violation(sandbox_violation);
-    else if (auto const* message = AK::current_rust_panic_message())
-        header.assertion = sanitize_assertion(AK::AssertionFailureKind::RustPanic, message);
-    // Persist the reason first, even if unwinding is impossible or interrupted.
-    write_record(&header, sizeof(header), 0);
-
-    // Claim the backtrace, so that no capture on another thread replaces its frames while this handler reads them or
-    // writes its own. A provisional backtrace only describes this crash if this thread captured it and is still
-    // panicking. While another thread writes a backtrace, leave the frames out instead of writing over them; if this
-    // thread crashed while writing one, nothing else writes, so capture the native stack.
-    auto backtrace_state = __atomic_load_n(&s_backtrace_state, __ATOMIC_ACQUIRE);
-    while (backtrace_state == 0 || backtrace_state == 3) {
-        if (__atomic_compare_exchange_n(&s_backtrace_state, &backtrace_state, 2, false, __ATOMIC_ACQ_REL,
-                __ATOMIC_ACQUIRE))
-            break;
-    }
-    auto owns_provisional_backtrace = backtrace_state == 3 && AK::current_rust_panic_message()
-        && s_captured_backtrace_generation == __atomic_load_n(&s_backtrace_generation, __ATOMIC_RELAXED);
-    u32 frame_count = 0;
-    if (backtrace_state == 2 || owns_provisional_backtrace)
-        frame_count = s_backtrace_frame_count;
-    else if (backtrace_state != 1 || s_writing_backtrace)
-        frame_count = capture_native_stack(context);
-    write_record(&frame_count, sizeof(frame_count), offsetof(ReportHeader, frame_count));
+    CrashHandler::record_crash(signal, info ? info->si_code : 0, context, sandbox_violation);
 
     // Preserve signal termination and the operating system's crash handling.
     struct sigaction action {};
@@ -338,6 +293,11 @@ NO_SANITIZE_ADDRESS void CrashHandler::handle_sandbox_violation(siginfo_t* info,
     handle_fatal_signal_with_reason(SIGSYS, info, context, description);
 }
 
+ErrorOr<void> CrashHandler::initialize(Handle const& report)
+{
+    return initialize(report.fd());
+}
+
 ErrorOr<void> CrashHandler::initialize(int fd)
 {
     TRY(Core::System::set_close_on_exec(fd, true));
@@ -348,12 +308,15 @@ ErrorOr<void> CrashHandler::initialize(int fd)
     if (s_memory_fd < 0)
         return Error::from_errno(errno);
 #endif
-    collect_images();
-    // Resolve the memory-read and file-write entry points before a crash can
+    collect_images(s_image_lists[0]);
+    __atomic_store_n(&s_published_image_list, &s_image_lists[0], __ATOMIC_RELEASE);
+    // Resolve the memory-read, frame-walk and file-write entry points before a crash can
     // encounter lazy binding while the dynamic loader's locks are held.
     FlatPtr frame[2] {};
-    if (!read_stack_frame(reinterpret_cast<FlatPtr>(&frame), frame))
+    if (!read_stack_frame(nullptr, reinterpret_cast<FlatPtr>(&frame), frame))
         return Error::from_string_literal("Could not prepare crash stack capture");
+    AK::StackFrameWalk walk { 0, reinterpret_cast<FlatPtr>(__builtin_frame_address(0)), read_stack_frame, nullptr };
+    (void)walk.move_to_caller();
     if (pwrite(fd, frame, 0, 0) < 0)
         return Error::from_errno(errno);
     // Alternate stacks are per-thread. This protects main-thread stack overflow;
@@ -366,14 +329,33 @@ ErrorOr<void> CrashHandler::initialize(int fd)
     struct sigaction action {};
     action.sa_sigaction = CrashHandler::handle_fatal_signal;
     sigfillset(&action.sa_mask);
+#if defined(AK_OS_LINUX)
+    // A system call that the sandbox traps raises SIGSYS, and the kernel kills a process for a trap that arrives while
+    // SIGSYS is blocked. musl's sigaction() for SIGABRT, which the handler makes, blocks signals with one.
+    sigdelset(&action.sa_mask, SIGSYS);
+#endif
     action.sa_flags = SA_SIGINFO | SA_ONSTACK;
     for (int signal : { SIGSEGV, SIGBUS, SIGFPE, SIGABRT, SIGILL, SIGTRAP }) {
         if (sigaction(signal, &action, nullptr) < 0)
             return Error::from_errno(errno);
     }
-    AK::set_assertion_failure_callback(capture_assertion);
-    AK::set_assertion_backtrace_callback(capture_assertion_backtrace);
+    CrashHandler::install_assertion_callbacks();
     return {};
+}
+
+void CrashHandler::refresh_loaded_images()
+{
+    auto const* published = __atomic_load_n(&s_published_image_list, __ATOMIC_ACQUIRE);
+    if (!published)
+        return;
+    VERIFY(!__atomic_exchange_n(&s_refreshing_images, true, __ATOMIC_ACQUIRE));
+    // A crash in progress may still be reading the unpublished list, if it loaded that before the last refresh.
+    if (!CrashHandler::crash_has_begun()) {
+        auto& list = published == &s_image_lists[0] ? s_image_lists[1] : s_image_lists[0];
+        collect_images(list);
+        __atomic_store_n(&s_published_image_list, &list, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&s_refreshing_images, false, __ATOMIC_RELEASE);
 }
 
 }

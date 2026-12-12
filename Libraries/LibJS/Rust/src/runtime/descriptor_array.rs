@@ -5,7 +5,6 @@
  */
 
 use core::cell::RefCell;
-use core::hash::BuildHasher;
 use core::ops::ControlFlow;
 
 use crate::gc::class::{GcCell, define_cell};
@@ -42,7 +41,8 @@ impl Entry {
 }
 
 /// The properties of the shapes along a chain of transitions, which share one array. A shape sees the entries whose
-/// enum index is below its property count. Entries are sorted by key hash, and the enum indices keep insertion order.
+/// enum index is below its property count. Entries are sorted by key representation, and the enum indices keep
+/// insertion order.
 #[repr(C)]
 pub struct DescriptorArray {
     header: CellHeader,
@@ -54,8 +54,9 @@ define_cell!(DescriptorArray, Other);
 
 // SAFETY: The keys of the entries are the only cells a descriptor array reaches.
 unsafe impl Trace for DescriptorArray {
-    fn trace(&self, visitor: &mut Visitor) {
-        for entry in self.entries.borrow().iter() {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        // SAFETY: Nothing writes the entries while a collection traces them.
+        for entry in unsafe { self.entries.borrow_for_trace() } {
             entry.property_key.trace(visitor);
         }
     }
@@ -63,30 +64,23 @@ unsafe impl Trace for DescriptorArray {
 
 pub const MAX_DESCRIPTOR_COUNT: u32 = u16::MAX as u32 + 1;
 
-fn property_key_hash(property_key: &PropertyKey) -> u32 {
-    foldhash::fast::FixedState::default().hash_one(property_key) as u32
-}
-
 fn find(entries: &[Entry], property_key: &PropertyKey, descriptor_count: u32) -> Option<usize> {
-    let is_match =
-        |entry: &Entry| u32::from(entry.enum_index) < descriptor_count && entry.property_key == *property_key;
-
+    let target = property_key.raw_bits();
     if entries.len() <= 16 {
-        return entries.iter().position(is_match);
+        return entries.iter().position(|entry| {
+            entry.property_key.raw_bits() == target && u32::from(entry.enum_index) < descriptor_count
+        });
     }
 
-    let hash = property_key_hash(property_key);
-    let low = entries.partition_point(|entry| property_key_hash(&entry.property_key) < hash);
-    entries[low..]
-        .iter()
-        .take_while(|entry| property_key_hash(&entry.property_key) == hash)
-        .position(is_match)
-        .map(|index| low + index)
+    let index = entries
+        .binary_search_by_key(&target, |entry| entry.property_key.raw_bits())
+        .ok()?;
+    (u32::from(entries[index].enum_index) < descriptor_count).then_some(index)
 }
 
 fn find_insertion_index(entries: &[Entry], property_key: &PropertyKey) -> usize {
-    let hash = property_key_hash(property_key);
-    entries.partition_point(|entry| property_key_hash(&entry.property_key) <= hash)
+    let target = property_key.raw_bits();
+    entries.partition_point(|entry| entry.property_key.raw_bits() < target)
 }
 
 fn set_entry(
@@ -140,24 +134,49 @@ impl DescriptorArray {
 
     /// The first `descriptor_count` properties of `other`, in its insertion order.
     pub fn create_copy(vm: &Vm, other: &DescriptorArray, descriptor_count: u32) -> Gc<DescriptorArray> {
-        assert!(descriptor_count <= MAX_DESCRIPTOR_COUNT);
-        vm.heap().allocate(|defer_gc| {
-            let mut entries = Vec::with_capacity(descriptor_count as usize);
-            let mut entry_indices_by_enum_index = Vec::with_capacity(descriptor_count as usize);
+        Self::create_from_properties(vm, descriptor_count, |add| {
             other.for_each_in_insertion_order(
                 |property_key, metadata| {
-                    let enum_index = entries.len() as u32;
-                    set_entry(
-                        &mut entries,
-                        &mut entry_indices_by_enum_index,
-                        property_key,
-                        metadata,
-                        enum_index,
-                    );
+                    add(property_key, metadata);
                     ControlFlow::Continue(())
                 },
                 descriptor_count,
             );
+        })
+    }
+
+    /// An array of the properties that `for_each_property` calls its argument with, in insertion order, which are at
+    /// most `capacity` properties with distinct keys.
+    ///
+    /// OPTIMIZATION: The entries are sorted once, rather than each put where it belongs among those before it, which
+    /// takes time quadratic in the property count.
+    pub fn create_from_properties(
+        vm: &Vm,
+        capacity: u32,
+        for_each_property: impl FnOnce(&mut dyn FnMut(&PropertyKey, PropertyMetadata)),
+    ) -> Gc<DescriptorArray> {
+        assert!(capacity <= MAX_DESCRIPTOR_COUNT);
+        vm.heap().allocate(|defer_gc| {
+            let mut entries = Vec::with_capacity(capacity as usize);
+            for_each_property(&mut |property_key, metadata| {
+                assert!(entries.len() < MAX_DESCRIPTOR_COUNT as usize);
+                entries.push(Entry {
+                    property_key: property_key.clone(),
+                    offset: metadata.offset,
+                    attributes: u16::from(metadata.attributes.bits()),
+                    enum_index: entries.len() as u16,
+                });
+            });
+            entries.sort_unstable_by_key(|entry| entry.property_key.raw_bits());
+            debug_assert!(
+                entries
+                    .windows(2)
+                    .all(|pair| pair[0].property_key.raw_bits() != pair[1].property_key.raw_bits())
+            );
+            let mut entry_indices_by_enum_index = vec![0; entries.len()];
+            for (entry_index, entry) in entries.iter().enumerate() {
+                entry_indices_by_enum_index[usize::from(entry.enum_index)] = entry_index as u32;
+            }
             Self::from_parts(defer_gc, entries, entry_indices_by_enum_index)
         })
     }
@@ -172,11 +191,11 @@ impl DescriptorArray {
         Some(entries[index].metadata())
     }
 
-    /// The key and the attributes of the property with the given enum index.
-    pub fn property_at_enum_index(&self, enum_index: u32) -> (PropertyKey, PropertyAttributes) {
+    /// The key and the metadata of the property with the given enum index.
+    pub fn property_at_enum_index(&self, enum_index: u32) -> (PropertyKey, PropertyMetadata) {
         let entries = self.entries.borrow();
         let entry = &entries[self.entry_indices_by_enum_index.borrow()[enum_index as usize] as usize];
-        (entry.property_key.clone(), entry.metadata().attributes)
+        (entry.property_key.clone(), entry.metadata())
     }
 
     /// Whether the property with the given enum index has the key and the attributes.

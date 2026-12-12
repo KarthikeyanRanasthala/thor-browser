@@ -11,11 +11,16 @@ use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Object, Realm, Trace, Utf16View, Value, Vm, utf16_formatted};
+use libjs_rust::api::{Gc, Object, Realm, Trace, Utf16View, Vm, utf16_formatted};
 
+use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::global_object::relevant_global_object;
-use crate::bindings::interface::{Ref, Wrappable, allocate, cell_from_abi, cell_into_abi, implementation_if_wrapper};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::interface::{
+    Interface, InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, implementation_if_wrapper,
+};
+use crate::bindings::world::{self, BrandedCallContext};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::html::global_event_handlers::is_event_handler_content_attribute;
 use crate::trusted_types::require_trusted_types_for_directive::should_trusted_type_policy_creation_be_blocked_by_content_security_policy;
 use crate::trusted_types::trusted_html::TrustedHTML;
@@ -32,7 +37,6 @@ const XLINK_NAMESPACE: &str = "http://www.w3.org/1999/xlink";
 
 /// https://w3c.github.io/trusted-types/dist/spec/#trustedtypepolicyfactory
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct TrustedTypePolicyFactory {
     realm: Gc<Realm>,
 
@@ -74,7 +78,7 @@ impl TrustedTypePolicyFactory {
     // https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicyfactory-getattributetype
     pub(crate) fn get_attribute_type(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         tag_name: Utf16String,
         attribute: Utf16String,
         element_ns: Option<Utf16String>,
@@ -117,7 +121,7 @@ impl TrustedTypePolicyFactory {
     // https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicyfactory-getpropertytype
     pub(crate) fn get_property_type(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         tag_name: Utf16String,
         property: Utf16String,
         element_ns: Option<Utf16String>,
@@ -175,7 +179,7 @@ impl TrustedTypePolicyFactory {
     // https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicyfactory-createpolicy
     pub(crate) fn create_policy(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         policy_name: Utf16String,
         policy_options: TrustedTypePolicyOptions,
     ) -> WebIdlResult<Ref<TrustedTypePolicy>> {
@@ -188,25 +192,25 @@ impl TrustedTypePolicyFactory {
     }
 
     // https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicyfactory-ishtml
-    pub(crate) fn is_html(&self, _: &mut CallContext, value: Value) -> WebIdlResult<bool> {
+    pub(crate) fn is_html(&self, _: &mut BrandedCallContext<'_>, value: world::Value<'_>) -> WebIdlResult<bool> {
         // 1. Returns true if value is an instance of TrustedHTML and has an associated data value set, false otherwise.
-        Ok(value.is_object() && implementation_if_wrapper::<TrustedHTML>(value.as_object()).is_some())
+        Ok(is_wrapper_of::<TrustedHTML>(value))
     }
 
     // https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicyfactory-isscript
-    pub(crate) fn is_script(&self, _: &mut CallContext, value: Value) -> WebIdlResult<bool> {
+    pub(crate) fn is_script(&self, _: &mut BrandedCallContext<'_>, value: world::Value<'_>) -> WebIdlResult<bool> {
         // 1. Returns true if value is an instance of TrustedScript and has an associated data value set, false otherwise.
-        Ok(value.is_object() && implementation_if_wrapper::<TrustedScript>(value.as_object()).is_some())
+        Ok(is_wrapper_of::<TrustedScript>(value))
     }
 
     // https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicyfactory-isscripturl
-    pub(crate) fn is_script_url(&self, _: &mut CallContext, value: Value) -> WebIdlResult<bool> {
+    pub(crate) fn is_script_url(&self, _: &mut BrandedCallContext<'_>, value: world::Value<'_>) -> WebIdlResult<bool> {
         // 1. Returns true if value is an instance of TrustedScriptURL and has an associated data value set, false otherwise.
-        Ok(value.is_object() && implementation_if_wrapper::<TrustedScriptURL>(value.as_object()).is_some())
+        Ok(is_wrapper_of::<TrustedScriptURL>(value))
     }
 
     // https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicyfactory-emptyhtml
-    pub(crate) fn empty_html(&self, cx: &mut CallContext) -> WebIdlResult<Ref<TrustedHTML>> {
+    pub(crate) fn empty_html(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<TrustedHTML>> {
         if let Some(empty_html) = self.empty_html.get() {
             return Ok(empty_html);
         }
@@ -216,7 +220,7 @@ impl TrustedTypePolicyFactory {
     }
 
     // https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicyfactory-emptyscript
-    pub(crate) fn empty_script(&self, cx: &mut CallContext) -> WebIdlResult<Ref<TrustedScript>> {
+    pub(crate) fn empty_script(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<TrustedScript>> {
         if let Some(empty_script) = self.empty_script.get() {
             return Ok(empty_script);
         }
@@ -226,14 +230,14 @@ impl TrustedTypePolicyFactory {
     }
 
     // https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicyfactory-defaultpolicy
-    pub(crate) fn default_policy(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<TrustedTypePolicy>>> {
+    pub(crate) fn default_policy(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<TrustedTypePolicy>>> {
         Ok(self.default_policy.get())
     }
 
     // https://w3c.github.io/trusted-types/dist/spec/#create-trusted-type-policy-algorithm
     fn create_a_trusted_type_policy(
         &self,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         policy_name: Utf16String,
         options: TrustedTypePolicyOptions,
         global: Gc<Object>,
@@ -280,6 +284,12 @@ impl TrustedTypePolicyFactory {
         // 9. Return policy.
         Ok(policy)
     }
+}
+
+/// NB: Whether the value is a platform object of the interface, which is the case in any wrapper world.
+fn is_wrapper_of<T: Interface>(value: world::Value<'_>) -> bool {
+    let value = value.raw();
+    value.is_object() && implementation_if_wrapper::<T>(value.as_object()).is_some()
 }
 
 pub(crate) struct TrustedTypeData {
@@ -373,32 +383,23 @@ pub(crate) fn get_trusted_type_data_for_attribute(
     })
 }
 
-/// A new TrustedTypePolicyFactory for the global object of the realm.
-///
-/// # Safety
-///
-/// `vm` must be the live VM, and `realm` the live realm of a Window or a WorkerGlobalScope.
+/// A new TrustedTypePolicyFactory for the global object of the settings object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_trusted_types_create_trusted_type_policy_factory(
-    vm: *mut c_void,
-    realm: *mut c_void,
+pub extern "C" fn web_rust_trusted_types_create_trusted_type_policy_factory(
+    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
 ) -> *mut c_void {
-    // SAFETY: The caller passes the live VM and a live realm.
-    let (vm, realm) = unsafe { crate::bindings::interface::realm_arguments(vm, realm) };
+    let vm = settings_object.vm();
+    let realm = CppEnvironmentSettingsObject::from_lent(settings_object).realm();
     cell_into_abi(TrustedTypePolicyFactory::create(vm, realm))
 }
 
 /// The factory's default policy, or null.
-///
-/// # Safety
-///
-/// `factory` must be the live cell of a TrustedTypePolicyFactory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_trusted_types_trusted_type_policy_factory_default_policy(
-    factory: *mut c_void,
+pub extern "C" fn web_rust_trusted_types_trusted_type_policy_factory_default_policy(
+    factory: &InterfaceCell,
 ) -> *mut c_void {
-    // SAFETY: The caller passes a live cell.
-    unsafe { cell_from_abi::<TrustedTypePolicyFactory>(factory) }
+    factory
+        .object::<TrustedTypePolicyFactory>()
         .default_policy_value()
         .map_or(core::ptr::null_mut(), cell_into_abi)
 }

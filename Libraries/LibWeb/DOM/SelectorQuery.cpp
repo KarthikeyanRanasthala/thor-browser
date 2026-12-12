@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
 #include <AK/Array.h>
 #include <AK/QuickSort.h>
 #include <LibGC/RootVector.h>
@@ -12,6 +13,7 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ParentNode.h>
+#include <LibWeb/DOM/RootedNodeList.h>
 #include <LibWeb/DOM/SelectorQuery.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/StaticNodeList.h>
@@ -102,7 +104,7 @@ CSS::SelectorFFI::DomSelectorProgram const& SelectorQuery::program(Document cons
     for (auto const& selector : m_selectors)
         selectors.unchecked_append(&selector->rust_selector());
     m_program_is_for_html_document = document.is_html_document();
-    m_program = CSS::SelectorFFI::rust_dom_selector_program_create(selectors.data(), selectors.size(), m_program_is_for_html_document ? Namespace::HTML.raw_identity() : 0);
+    m_program = CSS::SelectorFFI::rust_dom_selector_program_create(selectors.span(), m_program_is_for_html_document ? Namespace::HTML.raw_identity() : 0);
     return *m_program;
 }
 
@@ -112,19 +114,9 @@ namespace {
 
 // Every node crosses to the DOM matcher as a Node pointer, and an element is downcast from one where the matcher asks
 // about an element.
-Node const& node_from_ffi(void const* node)
+Element const& element_from_ffi(Node const* element)
 {
-    return *static_cast<Node const*>(node);
-}
-
-Element const& element_from_ffi(void const* element)
-{
-    return static_cast<Element const&>(node_from_ffi(element));
-}
-
-void const* node_to_ffi(Node const* node)
-{
-    return node;
+    return static_cast<Element const&>(*element);
 }
 
 CSS::SelectorFFI::FfiUtf16View utf16_view_to_ffi(Utf16View view)
@@ -139,135 +131,25 @@ CSS::SelectorFFI::FfiUtf16View utf16_view_to_ffi(Utf16View view)
 static_assert(sizeof(Utf16FlyString) == sizeof(uintptr_t));
 
 constexpr CSS::SelectorFFI::FfiDomSelectorCallbacks dom_selector_callbacks {
-    .element = [](void const* pointer, uintptr_t const* names, size_t name_count, CSS::SelectorFFI::DomAttribute* attributes, size_t capacity, CSS::SelectorFFI::FfiDomElement* facts) {
-        auto const& element = element_from_ffi(pointer);
-        auto const& namespace_uri = element.namespace_uri();
-        auto const& classes = element.class_names();
-        size_t attribute_count = 0;
-        if (name_count > 0) {
-            ReadonlySpan<uintptr_t> wanted_names { names, name_count };
-            for (auto const& attribute : element.attribute_list()) {
-                auto local_name = attribute.name.local_name().raw_identity();
-                if (!wanted_names.contains_slow(local_name))
-                    continue;
-                if (attribute_count < capacity) {
-                    auto const& attribute_namespace = attribute.name.namespace_();
-                    attributes[attribute_count] = {
-                        .local_name = local_name,
-                        .namespace_uri = attribute_namespace.has_value() && !attribute_namespace->is_empty() ? attribute_namespace->raw_identity() : 0,
-                        .value = utf16_view_to_ffi(attribute.value),
-                    };
-                }
-                ++attribute_count;
-            }
-        }
-        *facts = {
-            .local_name = element.local_name().raw_identity(),
-            .namespace_uri = namespace_uri.has_value() && !namespace_uri->is_empty() ? namespace_uri->raw_identity() : 0,
-            .id = element.id().has_value() ? element.id()->raw_identity() : 0,
-            .classes = reinterpret_cast<uintptr_t const*>(classes.data()),
-            .class_count = classes.size(),
-            .attribute_count = attribute_count,
-        }; },
-    .same_type = [](void const* element, void const* other) {
-        auto const& a = element_from_ffi(element);
-        auto const& b = element_from_ffi(other);
-        return a.local_name() == b.local_name() && a.namespace_uri() == b.namespace_uri(); },
-    .parent = [](void const* pointer) -> void const* {
-        // The node is an element or a shadow root, and a shadow root has no parent here.
-        auto const& node = node_from_ffi(pointer);
-        if (!node.is_element())
-            return nullptr;
-        auto const* parent = node.parent();
-        if (!parent || !(parent->is_element() || is<ShadowRoot>(*parent)))
-            return nullptr;
-        return node_to_ffi(parent);
-    },
-    .previous_element_sibling = [](void const* element) { return node_to_ffi(element_from_ffi(element).previous_element_sibling()); },
-    .next_element_sibling = [](void const* element) { return node_to_ffi(element_from_ffi(element).next_element_sibling()); },
-    .first_element_child = [](void const* node) { return node_to_ffi(node_from_ffi(node).first_child_of_type<Element>()); },
-    .first_element_sibling = [](void const* pointer) {
-        auto const& node = node_from_ffi(pointer);
-        auto const* parent = node.parent();
-        return node_to_ffi(parent ? parent->first_child_of_type<Element>() : &node); },
-    .child_index = [](void const* element, CSS::SelectorFFI::FfiChildIndex which) {
-        using enum CSS::SelectorFFI::FfiChildIndex;
-        using enum Element::ChildIndexAmong;
-        auto const& subject = element_from_ffi(element);
-        switch (which) {
-        case FromStart:
-            return subject.child_index(Siblings);
-        case FromEnd:
-            return subject.child_index_from_end(Siblings);
-        case OfTypeFromStart:
-            return subject.child_index(SiblingsOfType);
-        case OfTypeFromEnd:
-            return subject.child_index_from_end(SiblingsOfType);
-        }
-        VERIFY_NOT_REACHED(); },
-    .next_element_in_subtree = [](void const* node, void const* root, uintptr_t local_name, uintptr_t class_name, u64 names) -> void const* {
-        auto const& stay_within = node_from_ffi(root);
-        auto const* next = node_from_ffi(node).next_in_pre_order(&stay_within);
-        while (next) {
-            auto const* element = as_if<Element>(*next);
-            if (element && (element->subtree_name_filter() & names) != names) {
-                // No element of this subtree has every name, so skip past it.
-                while (next != &stay_within && !next->next_sibling())
-                    next = next->parent();
-                next = next == &stay_within ? nullptr : next->next_sibling();
-                continue;
-            }
-            if (element && (!local_name || element->local_name().raw_identity() == local_name)
-                && (!class_name || any_of(element->class_names(), [&](auto const& name) { return name.raw_identity() == class_name; })))
-                return node_to_ffi(element);
-            next = next->next_in_pre_order(&stay_within);
-        }
-        return nullptr;
-    },
+    .synchronize_style_attribute = [](Node const* element) { element_from_ffi(element).synchronize_all_attributes(); },
     .name_filter_bit = [](uintptr_t local_name) { return Element::name_filter_bit(Utf16FlyString::from_raw(local_name)); },
-    .tree_name_filter = [](void const* node) -> u64 {
-        // The filter of a document's one element child holds every name of the document's tree.
-        auto const& root = node_from_ffi(node).root();
-        if (auto const* document = as_if<Document>(root)) {
-            auto const* document_element = document->document_element();
-            return document_element ? document_element->subtree_name_filter() : 0;
-        }
-        if (auto const* element = as_if<Element>(root))
-            return element->subtree_name_filter();
-        return NumericLimits<u64>::max();
-    },
-    .shadow_root = [](void const* element) { return node_to_ffi(element_from_ffi(element).shadow_root().ptr()); },
-    .host = [](void const* shadow_root) { return node_to_ffi(static_cast<ShadowRoot const&>(node_from_ffi(shadow_root)).host()); },
-    .id_or_class_equals_ignoring_ascii_case = [](void const* pointer, bool is_class, uintptr_t name_identity) {
-        auto const& element = element_from_ffi(pointer);
-        auto name = Utf16FlyString::from_raw(name_identity);
-        if (!is_class)
-            return element.id().has_value() && element.id()->equals_ignoring_ascii_case(name);
-        return any_of(element.class_names(), [&](auto const& class_name) { return class_name.equals_ignoring_ascii_case(name); }); },
-    .matches_state = [](void const* element, u8 state) { return SelectorMatching::element_matches_state(element_from_ffi(element), pseudo_classes_by_state_fact[state]); },
-    .language = [](void const* element) -> CSS::SelectorFFI::FfiUtf16View {
+    .matches_state = [](Node const* element, u8 state) { return SelectorMatching::element_matches_state(element_from_ffi(element), pseudo_classes_by_state_fact[state]); },
+    .language = [](Node const* element) -> CSS::SelectorFFI::FfiUtf16View {
         auto language = element_from_ffi(element).lang_view();
         if (!language.has_value())
             return {};
         return utf16_view_to_ffi(*language);
     },
-    .directionality = [](void const* element) -> size_t {
+    .directionality = [](Node const* element) -> size_t {
         auto const& directionality = element_from_ffi(element).directionality() == Element::Directionality::Rtl ? "rtl"_utf16_fly_string : "ltr"_utf16_fly_string;
         return directionality.raw_identity(); },
-    .heading_level = [](void const* element) -> u32 {
+    .heading_level = [](Node const* element) -> u32 {
         auto const* heading = as_if<HTML::HTMLHeadingElement>(element_from_ffi(element));
-        return heading ? heading->heading_level() : 0;
+        return heading ? heading->computed_heading_level() : 0;
     },
-    .has_custom_state = [](void const* element, uintptr_t state) {
+    .has_custom_state = [](Node const* element, size_t state) {
         auto states = element_from_ffi(element).custom_state_set();
         return states && states->has_state(Utf16FlyString::from_raw(state)); },
-    .is_empty = [](void const* pointer) {
-        // An element is never its own child, so ignoring itself ignores nothing.
-        auto const& element = element_from_ffi(pointer);
-        return SelectorMatching::element_is_empty_ignoring_child(element, element); },
-    .is_document_element = [](void const* element) {
-        auto const* parent = element_from_ffi(element).parent();
-        return parent && parent->is_document(); },
 };
 
 // A selector query as the DOM matcher takes it, made in the context of the tree `node` is in and scoped to `scope`.
@@ -286,20 +168,20 @@ public:
         m_query = {
             .program = &program,
             .callbacks = &dom_selector_callbacks,
-            .scope = node_to_ffi(scope_element ? scope_element : document.document_element()),
-            .shadow_root = node_to_ffi(as_if<ShadowRoot>(node.root())),
+            .scope = scope_element ? scope_element : document.document_element(),
+            .shadow_root = as_if<ShadowRoot>(node.root()),
             .ids_and_classes_ignore_case = document.in_quirks_mode(),
         };
     }
 
     bool matches(Element const& element) const
     {
-        return CSS::SelectorFFI::rust_dom_selector_query_matches(&m_query, node_to_ffi(&element));
+        return CSS::SelectorFFI::rust_dom_selector_query_matches(&m_query, &element);
     }
 
     GC::Ptr<Element const> closest(Element const& element) const
     {
-        auto const* found = CSS::SelectorFFI::rust_dom_selector_query_closest(&m_query, node_to_ffi(&element));
+        auto const* found = CSS::SelectorFFI::rust_dom_selector_query_closest(&m_query, &element);
         return found ? &element_from_ffi(found) : nullptr;
     }
 
@@ -313,10 +195,10 @@ public:
         return result;
     }
 
-    void collect(ParentNode& root, Vector<GC::RawPtr<Element>>& elements) const
+    void collect(ParentNode& root, GC::RootVector<GC::Ref<Node>>& nodes) const
     {
         for_each_match(root, [&](Element& element) {
-            elements.append(element);
+            nodes.append(element);
             return false;
         });
     }
@@ -337,8 +219,10 @@ private:
         }
         auto const& tree_root = root.root();
         auto const* shadow_root = as_if<ShadowRoot>(tree_root);
-        auto const& element_by_id = shadow_root ? shadow_root->element_by_id() : document.element_by_id();
-        auto elements = element_by_id.elements_with_id(Utf16FlyString::from_raw(lookup.id));
+        Node const& scope_root = shadow_root ? static_cast<Node const&>(*shadow_root) : document;
+        // NB: libweb_rust keeps the map, see Rust/src/dom/id_map.rs. Most ids name one element, which comes without a list.
+        size_t element_count = 0;
+        GC::Ptr<Node> only_element = const_cast<Node*>(RustFFI::rust_dom_element_with_id(&scope_root, lookup.id, &element_count));
         auto is_under_root = [&](Node const& node) {
             return &tree_root == &root ? &node != &root : node.is_descendant_of(root);
         };
@@ -346,9 +230,16 @@ private:
         if (lookup.kind == Subject) {
             // Only the elements with the id can match.
             GC::RootVector<GC::Ref<Element>, 1> candidates;
-            for (auto const& element : elements) {
-                if (element && is_under_root(*element))
-                    candidates.append(*element);
+            if (element_count == 1) {
+                if (is_under_root(*only_element))
+                    candidates.append(static_cast<Element&>(*only_element));
+            } else if (element_count > 1) {
+                RootedNodeList elements;
+                elements_with_id(scope_root, Utf16FlyString::from_raw(lookup.id).view(), InTreeOrder::No, elements);
+                for (auto const& element : elements.nodes()) {
+                    if (is_under_root(*element))
+                        candidates.append(static_cast<Element&>(*element));
+                }
             }
             if (candidates.size() > 1)
                 quick_sort(candidates, [](auto const& a, auto const& b) { return a->is_before(*b); });
@@ -360,15 +251,15 @@ private:
         }
 
         // No element without the id holds a match.
-        if (elements.is_empty())
+        if (element_count == 0)
             return;
         // NB: The subtrees of several elements with the id can nest, which only a walk of the whole tree visits once.
-        if (elements.size() > 1 || !elements[0]) {
+        if (element_count > 1) {
             for_each_in_subtree(root, callback);
             return;
         }
         // Every match is under the element with the id, or under its parent past a sibling combinator.
-        Node* search_root = elements[0].ptr().ptr();
+        Node* search_root = only_element.ptr();
         if (lookup.kind == AncestorsParent)
             search_root = search_root->parent();
         if (!search_root || !(search_root == &root || is_under_root(*search_root))) {
@@ -381,7 +272,7 @@ private:
     template<typename Callback>
     void for_each_in_subtree(ParentNode& root, Callback callback) const
     {
-        CSS::SelectorFFI::rust_dom_selector_query_subtree(&m_query, node_to_ffi(&root), &callback, [](void* context, void const* element) {
+        CSS::SelectorFFI::rust_dom_selector_query_subtree(&m_query, &root, &callback, [](void* context, Node const* element) {
             return (*static_cast<Callback*>(context))(const_cast<Element&>(element_from_ffi(element)));
         });
     }
@@ -414,7 +305,7 @@ GC::Ptr<Element> SelectorQuery::query_first(ParentNode& root) const
     auto& document = root.document();
     if (m_is_result_cacheable) {
         if (auto const* cached_elements = document.query_selector_result_cache().get(root, *this, QuerySelectorResultCache::ResultType::FirstOnly))
-            return cached_elements->is_empty() ? nullptr : cached_elements->first().ptr();
+            return cached_elements->is_empty() ? nullptr : &cached_elements->first();
     }
 
     // FIXME: This should be shadow-including. https://drafts.csswg.org/selectors-4/#match-a-selector-against-a-tree
@@ -425,22 +316,23 @@ GC::Ptr<Element> SelectorQuery::query_first(ParentNode& root) const
         result = DomSelectorQuery { program(document), root, root }.first(root);
 
     if (m_is_result_cacheable) {
-        Vector<GC::RawPtr<Element>> elements;
-        if (result)
-            elements.append(*result);
-        document.query_selector_result_cache().set(root, *this, QuerySelectorResultCache::ResultType::FirstOnly, move(elements));
+        auto& cache = document.query_selector_result_cache();
+        if (result) {
+            GC::Ref<Node> node = *result;
+            cache.set(root, *this, QuerySelectorResultCache::ResultType::FirstOnly, { &node, 1 });
+        } else {
+            cache.set(root, *this, QuerySelectorResultCache::ResultType::FirstOnly, {});
+        }
     }
     return result;
 }
 
-static GC::Ref<NodeList> create_node_list(Vector<GC::RawPtr<Element>> const& elements)
+static GC::Ref<NodeList> create_node_list(GC::WeakVector<Element> const& elements)
 {
-    // The elements are descendants of a live query root, which keeps them alive until the list
-    // owns them; rooting each of them here would cost a heap registration per element.
-    Vector<GC::RawRef<Node>> nodes;
+    GC::RootVector<GC::Ref<Node>> nodes;
     nodes.ensure_capacity(elements.size());
-    for (auto const& element : elements)
-        nodes.unchecked_append(static_cast<Node&>(*element));
+    for (auto& element : elements)
+        nodes.unchecked_append(element);
     return StaticNodeList::create(move(nodes));
 }
 
@@ -449,7 +341,7 @@ static GC::Ref<NodeList> create_node_list(Vector<GC::RawPtr<Element>> const& ele
 GC::Ref<NodeList> SelectorQuery::query_all(ParentNode& root) const
 {
     if (!root.first_element_child())
-        return create_node_list({});
+        return StaticNodeList::create(ReadonlySpan<GC::Ref<Node>> {});
 
     auto& document = root.document();
     if (m_is_result_cacheable) {
@@ -458,25 +350,31 @@ GC::Ref<NodeList> SelectorQuery::query_all(ParentNode& root) const
     }
 
     // FIXME: This should be shadow-including. https://drafts.csswg.org/selectors-4/#match-a-selector-against-a-tree
-    Vector<GC::RawPtr<Element>> elements;
+    GC::RootVector<GC::Ref<Node>> nodes;
     if (m_matches_every_element) {
         root.for_each_in_subtree_of_type<Element>([&](auto& element) {
-            elements.append(element);
+            nodes.append(element);
             return TraversalDecision::Continue;
         });
     } else {
-        DomSelectorQuery { program(document), root, root }.collect(root, elements);
+        DomSelectorQuery { program(document), root, root }.collect(root, nodes);
     }
 
-    auto node_list = create_node_list(elements);
     if (m_is_result_cacheable)
-        document.query_selector_result_cache().set(root, *this, QuerySelectorResultCache::ResultType::All, move(elements));
-    return node_list;
+        document.query_selector_result_cache().set(root, *this, QuerySelectorResultCache::ResultType::All, nodes);
+    return StaticNodeList::create(move(nodes));
 }
 
-Vector<GC::RawPtr<Element>> const* QuerySelectorResultCache::get(ParentNode const& root, SelectorQuery const& query, ResultType result_type)
+GC_DEFINE_ALLOCATOR(QuerySelectorResultCache);
+
+QuerySelectorResultCache::QuerySelectorResultCache()
+    : GC::WeakContainer(heap())
 {
-    auto it = m_entries.find(Key { &root, &query });
+}
+
+GC::WeakVector<Element> const* QuerySelectorResultCache::get(ParentNode const& root, SelectorQuery const& query, ResultType result_type)
+{
+    auto it = m_entries.find(Key { reinterpret_cast<FlatPtr>(&root), &query });
     if (it == m_entries.end())
         return nullptr;
 
@@ -493,22 +391,26 @@ Vector<GC::RawPtr<Element>> const* QuerySelectorResultCache::get(ParentNode cons
     return &entry.elements;
 }
 
-void QuerySelectorResultCache::set(ParentNode const& root, SelectorQuery const& query, ResultType result_type, Vector<GC::RawPtr<Element>> elements)
+void QuerySelectorResultCache::set(ParentNode const& root, SelectorQuery const& query, ResultType result_type, ReadonlySpan<GC::Ref<Node>> nodes)
 {
     static constexpr size_t MAX_QUERY_SELECTOR_RESULT_CACHE_SIZE = 64;
 
-    auto key = Key { &root, &query };
+    auto key = Key { reinterpret_cast<FlatPtr>(&root), &query };
     if (!m_entries.contains(key) && m_entries.size() >= MAX_QUERY_SELECTOR_RESULT_CACHE_SIZE)
         m_entries.remove(m_entries.begin());
 
-    m_entries.set(key, Entry { root, query, root.dom_tree_version(), root.character_data_version(), result_type, move(elements) });
+    Entry entry { root, query, root.dom_tree_version(), root.character_data_version(), result_type, {} };
+    entry.elements.ensure_capacity(nodes.size());
+    for (auto node : nodes)
+        entry.elements.append(static_cast<Element&>(*node));
+    m_entries.set(key, move(entry));
 }
 
-void QuerySelectorResultCache::visit_edges(GC::Cell::Visitor&)
+void QuerySelectorResultCache::remove_dead_cells(Badge<GC::Heap>)
 {
-    // Entries intentionally contain only weak or raw GC pointers, so the cache does not keep query roots or matched
-    // elements alive.
-    (void)m_entries;
+    m_entries.remove_all_matching([&](Key const&, Entry& entry) {
+        return entry.elements.remove_dead_cells(heap());
+    });
 }
 
 }

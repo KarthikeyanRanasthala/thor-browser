@@ -11,7 +11,9 @@
 #include <LibIPC/Transport.h>
 #include <LibIPC/TransportHandle.h>
 
-#if !defined(AK_OS_WINDOWS)
+#if defined(AK_OS_WINDOWS)
+#    include <LibIPC/HandleBroker.h>
+#else
 #    include <sys/socket.h>
 #endif
 
@@ -57,7 +59,7 @@ ErrorOr<NonnullOwnPtr<Transport>> TransportHandle::create_transport() const
 {
     VERIFY(MACH_PORT_VALID(m_receive_right.port()));
     VERIFY(m_send_right.port() != MACH_PORT_NULL);
-    return make<Transport>(move(m_receive_right), move(m_send_right));
+    return Transport::create(move(m_receive_right), move(m_send_right));
 }
 
 ErrorOr<TransportHandlePair> TransportHandle::create_pair()
@@ -68,8 +70,8 @@ ErrorOr<TransportHandlePair> TransportHandle::create_pair()
     auto port_b_send_right = TRY(port_b_receive_right.insert_right(Core::MachPort::MessageRight::MakeSend));
 
     // Either end may be written to before the other has constructed its transport.
-    TransportMachPort::raise_receive_queue_limit(port_a_receive_right);
-    TransportMachPort::raise_receive_queue_limit(port_b_receive_right);
+    Transport::raise_receive_queue_limit(port_a_receive_right);
+    Transport::raise_receive_queue_limit(port_b_receive_right);
 
     return TransportHandlePair {
         TransportHandle { move(port_a_receive_right), move(port_b_send_right) },
@@ -133,7 +135,12 @@ TransportHandle::TransportHandle(File file, ByteBuffer unprocessed_bytes, Vector
 ErrorOr<NonnullOwnPtr<Transport>> TransportHandle::create_transport() const
 {
 #    if defined(AK_OS_WINDOWS)
-    return Transport::adopt_fd(m_file.take_fd());
+    auto attachment = m_file.take_attachment();
+    if (attachment.is_socket())
+        return Transport::adopt_socket(attachment.release_socket(), move(m_unprocessed_bytes), move(m_unprocessed_attachments));
+    if (!m_unprocessed_attachments.is_empty())
+        return Error::from_string_literal("Transport: A Windows transport hands over no attachments");
+    return Transport::adopt_pipe(attachment.release_handle(), move(m_unprocessed_bytes));
 #    else
     return Transport::adopt_fd(m_file.take_fd(), move(m_unprocessed_bytes), move(m_unprocessed_attachments));
 #    endif
@@ -142,12 +149,12 @@ ErrorOr<NonnullOwnPtr<Transport>> TransportHandle::create_transport() const
 ErrorOr<TransportHandlePair> TransportHandle::create_pair()
 {
 #    if defined(AK_OS_WINDOWS)
-    auto handles = TRY(Core::System::duplex_pipe());
-    return TransportHandlePair { TransportHandle { File::adopt_fd(handles[0]) }, TransportHandle { File::adopt_fd(handles[1]) } };
+    // NB: A pipe has a name while it is made, which a process in a sandbox may not give anything, so the broker makes it.
+    auto ends = TRY(HandleBroker::the().make_pipe(HandleBroker::Pipe::Duplex));
+    return TransportHandlePair { TransportHandle { File::adopt_handle(move(ends[0])) }, TransportHandle { File::adopt_handle(move(ends[1])) } };
 #    else
-    int fds[2] {};
-    TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0, fds));
-    return TransportHandlePair { TransportHandle { File::adopt_fd(fds[0]) }, TransportHandle { File::adopt_fd(fds[1]) } };
+    auto sockets = TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    return TransportHandlePair { TransportHandle { File::adopt_socket(move(sockets[0])) }, TransportHandle { File::adopt_socket(move(sockets[1])) } };
 #    endif
 }
 

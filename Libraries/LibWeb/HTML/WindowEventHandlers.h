@@ -6,9 +6,6 @@
 
 #pragma once
 
-#include <AK/Forward.h>
-#include <LibWeb/Forward.h>
-
 #define ENUMERATE_WINDOW_EVENT_HANDLERS(E)                             \
     E(onafterprint, HTML::EventNames::afterprint)                      \
     E(onbeforeprint, HTML::EventNames::beforeprint)                    \
@@ -30,22 +27,3 @@
     E(onstorage, HTML::EventNames::storage)                            \
     E(onunhandledrejection, HTML::EventNames::unhandledrejection)      \
     E(onunload, HTML::EventNames::unload)
-
-namespace Web::HTML {
-
-class WindowEventHandlers {
-public:
-    virtual ~WindowEventHandlers();
-
-#undef __ENUMERATE
-#define __ENUMERATE(attribute_name, event_name)       \
-    void set_##attribute_name(WebIDL::CallbackType*); \
-    WebIDL::CallbackType* attribute_name();
-    ENUMERATE_WINDOW_EVENT_HANDLERS(__ENUMERATE)
-#undef __ENUMERATE
-
-protected:
-    virtual GC::Ptr<DOM::EventTarget> window_event_handlers_to_event_target() = 0;
-};
-
-}

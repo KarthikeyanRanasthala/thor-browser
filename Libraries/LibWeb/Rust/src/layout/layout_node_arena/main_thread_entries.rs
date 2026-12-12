@@ -69,6 +69,26 @@ mod tests {
     }
 }
 
+/// A live row, as its layout node where the host holds one, or as what the shell factory makes one from.
+enum LiveRow {
+    Shell(*mut c_void),
+    Facts(super::super::host_tables::ShellFacts),
+}
+
+/// The row, if it is live.
+fn live_row(host: &DocumentHost, read: &crate::render_state::BegunRead, id: NodeSlotId) -> Option<LiveRow> {
+    if let Some(shell) = host.held_shell(id) {
+        return Some(LiveRow::Shell(shell));
+    }
+    if let Some(identities) = host.known_row_identities() {
+        return identities.shell_facts(id).map(LiveRow::Facts);
+    }
+    read_arena(host, read, id, |arena, id| {
+        let kind = arena.node_kind_if_live(id)?;
+        (kind != NodeKind::Unset).then_some(LiveRow::Facts(super::super::host_tables::ShellFacts { id, kind }))
+    })
+}
+
 /// The row's layout node, which the host's shell factory makes the first time it is asked for, or null for a row that
 /// is not live.
 #[unsafe(no_mangle)]
@@ -77,21 +97,20 @@ pub extern "C" fn render_state_node_shell_if_live(
     read: &crate::render_state::BegunRead,
     id: NodeSlotId,
 ) -> *mut c_void {
-    if let Some(shell) = host.held_shell(id) {
-        return shell;
+    match live_row(host, read, id) {
+        Some(LiveRow::Shell(shell)) => shell,
+        Some(LiveRow::Facts(facts)) => host.host_tables().shell_of(facts),
+        None => std::ptr::null_mut(),
     }
-    if let Some(identities) = host.known_row_identities() {
-        return identities
-            .shell_facts(id)
-            .map_or(std::ptr::null_mut(), |facts| host.host_tables().shell_of(facts));
-    }
-    let facts = {
-        read_arena(host, read, id, |arena, id| {
-            let kind = arena.node_kind_if_live(id)?;
-            (kind != NodeKind::Unset).then_some(super::super::host_tables::ShellFacts { id, kind })
-        })
-    };
-    facts.map_or(std::ptr::null_mut(), |facts| host.host_tables().shell_of(facts))
+}
+
+/// Whether the row is live, as [`render_state_node_shell_if_live`] finds it. It makes no layout node.
+pub(crate) fn render_state_node_is_live(
+    host: &DocumentHost,
+    read: &crate::render_state::BegunRead,
+    id: NodeSlotId,
+) -> bool {
+    live_row(host, read, id).is_some()
 }
 
 /// The row takes the derived style record `record` its layout node made.
@@ -162,47 +181,6 @@ pub extern "C" fn render_state_refresh_first_letter_styles(host: &DocumentHost) 
 pub unsafe extern "C" fn render_state_propagate_root_styles_to_viewport(host: &DocumentHost) {
     // SAFETY: Guaranteed by the caller.
     unsafe { write_and_pay(host, node_read(), LayoutWrite::PropagateRootStylesToViewport) };
-}
-
-/// Gives the image box `slot` the image provider it owns, which the arena destroys with the row.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `provider` a live provider the caller hands
-/// over.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn document_host_set_owned_image_provider(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-    provider: *mut c_void,
-) {
-    host.host_tables().set_owned_image_provider(slot, provider);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_owned_image_provider(host: &DocumentHost, slot: NodeSlotId) -> *mut c_void {
-    host.host_tables().owned_image_provider(slot)
-}
-
-/// Gives `slot` the image observer set `observers`, or none for null, and hands the caller the set
-/// it held, or null.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `observers` null or a live set the caller
-/// hands over.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn document_host_replace_image_observers(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-    observers: *mut c_void,
-) -> *mut c_void {
-    host.host_tables().replace_image_observers(slot, observers)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_image_observers(host: &DocumentHost, slot: NodeSlotId) -> *mut c_void {
-    host.host_tables().image_observers(slot)
 }
 
 /// Has the render state of `host`'s document make `write`, pays what the write owes the host, and answers whether the

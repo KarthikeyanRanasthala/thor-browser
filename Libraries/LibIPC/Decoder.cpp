@@ -13,6 +13,7 @@
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
 #include <LibCore/AnonymousBuffer.h>
+#include <LibIPC/BufferCopiedOnReceipt.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/File.h>
 #include <LibURL/Parser.h>
@@ -109,6 +110,13 @@ ErrorOr<UnixDateTime> decode(Decoder& decoder)
 }
 
 template<>
+ErrorOr<MonotonicTime> decode(Decoder& decoder)
+{
+    auto nanoseconds = TRY(decoder.decode<i64>());
+    return MonotonicTime {} + AK::Duration::from_nanoseconds(nanoseconds);
+}
+
+template<>
 ErrorOr<IPv4Address> decode(Decoder& decoder)
 {
     auto ipv4 = TRY(decoder.decode<u32>());
@@ -199,9 +207,24 @@ ErrorOr<Core::AnonymousBuffer> decode(Decoder& decoder)
 
     // The size is the sender's claim. Touching a mapping past the end of the file it maps raises SIGBUS, so a sender that
     // claims more than it sent could crash us whenever we got to that part of the buffer.
-    auto buffer = TRY(Core::AnonymousBuffer::create_from_anon_fd(anon_file.take_fd(), size));
+    auto buffer = TRY(Core::AnonymousBuffer::create_from_handle(anon_file.take_handle(), size));
     TRY(buffer.validate_backing_size());
     return buffer;
+}
+
+template<>
+ErrorOr<BufferCopiedOnReceipt> decode(Decoder& decoder)
+{
+    auto shared_buffer = TRY(decoder.decode<Core::AnonymousBuffer>());
+    if (!shared_buffer.is_valid())
+        return BufferCopiedOnReceipt {};
+    // A buffer the receiver cannot copy fails its one request, not the whole connection.
+    if (shared_buffer.size() > BufferCopiedOnReceipt::MAX_SIZE)
+        return BufferCopiedOnReceipt {};
+    auto copy = shared_buffer.snapshot();
+    if (copy.is_error())
+        return BufferCopiedOnReceipt {};
+    return BufferCopiedOnReceipt { copy.release_value() };
 }
 
 }

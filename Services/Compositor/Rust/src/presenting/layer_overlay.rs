@@ -11,9 +11,9 @@
 //! compositor layers window.
 
 use crate::overlays::{
-    CompositorLayersOverlayState, OverlayLabel, OverlayLabelShaper, OverlayRecorder, OverlayRecords,
+    CompositorLayersOverlayState, OverlayLabel, OverlayLabelShaper, OverlayRecorder, OverlayRecords, font_family_name,
 };
-use libcompositing_rust::display_list::layers::{LayerIdentity, SpaceToFrame};
+use libcompositing_rust::display_list::layers::{LayerIdentity, LayerIndex, SpaceToFrame};
 use libcompositing_rust::display_list::tiles::TileCoord;
 use libcompositing_rust::ipc_types::{
     Compositing_CompositorLayerDescription as CompositorLayerDescription,
@@ -24,9 +24,11 @@ use libcompositing_rust::ipc_types::{
 };
 use libcompositing_rust::time::{Duration, MonotonicTime};
 use libgfx_rust::{Color, FloatPoint, IntPoint, IntRect, IntSize};
+use libipc_rust::wire::Utf8String;
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub const RASTER_HIGHLIGHT_FADE_DURATION: Duration = Duration::from_milliseconds(500);
 const MAXIMUM_CACHED_LABEL_COUNT: usize = 4096;
@@ -55,7 +57,7 @@ pub enum RasterCause {
     NewlyShown,
     /// The tile held pixels of other content.
     ContentHashChanged,
-    /// The frame made every tile stale, or rastering the tile failed before.
+    /// Rastering the tile failed before.
     HeldPixelsInvalidated,
     /// The tile held less of its cell than the frame shows.
     HeldLessThanNeeded,
@@ -147,22 +149,15 @@ impl std::fmt::Display for MediaPresentation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaintedLayerPresentation {
     ShownByWindowServer,
+    InPrecompositedEffect,
     HeldByFrame { why: String },
-}
-
-impl std::fmt::Display for PaintedLayerPresentation {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            PaintedLayerPresentation::ShownByWindowServer => formatter.write_str("shown by the window server"),
-            PaintedLayerPresentation::HeldByFrame { why } => write!(formatter, "held by the frame: {why}"),
-        }
-    }
 }
 
 /// What a frame did to bring the tiles of its layers up to date.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameWorkCounts {
     pub tiles_rastered: u64,
+    pub tile_surfaces_made: u64,
     pub shown_tiles_of_one_color: u64,
     pub tiles_covered_by_opaque_tiles_above: u64,
     pub cells_binned: u64,
@@ -227,8 +222,11 @@ pub enum NamedVisualContextNode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelLayer {
     pub identity: LayerIdentity,
+    pub layer_index: LayerIndex,
     /// What the display list dump calls the layer.
     pub name: Rc<str>,
+    pub name_without_index_and_raster_space: Rc<str>,
+    pub raster_space: Rc<str>,
     /// The nodes of the visual context tree that the name mentions, in the order it does, each once.
     pub nodes_named: Rc<[NamedVisualContextNode]>,
     /// Whether the frames leave the layer out, as the compositor layers window hides it.
@@ -266,6 +264,23 @@ impl ModelLayer {
         }
     }
 
+    /// None for a layer the window server shows.
+    fn why_window_server_does_not_show_it(&self) -> Option<String> {
+        match &self.content {
+            ModelLayerContent::Painted { presentation, .. } => match presentation {
+                PaintedLayerPresentation::ShownByWindowServer => None,
+                PaintedLayerPresentation::InPrecompositedEffect => {
+                    Some("it is inside a precomposited effect, whose surface the window server shows".into())
+                }
+                PaintedLayerPresentation::HeldByFrame { why } => Some(why.clone()),
+            },
+            ModelLayerContent::Media { presentation, .. } => match presentation {
+                MediaPresentation::ShownByWindowServer => None,
+                MediaPresentation::Replayed { why } => Some(why.clone()),
+            },
+        }
+    }
+
     /// What of the layer's outline the frame shows.
     fn shown_bounds_in_frame(&self, viewport_rect: IntRect) -> IntRect {
         self.rect_in_frame(self.bounds_in_layer_space())
@@ -281,7 +296,7 @@ pub struct LayerOverlayModel {
     pub layers: Vec<ModelLayer>,
     pub why_list_is_one_layer: Option<String>,
     /// The layer stack's lines of composited effects, media without layers and effects reading only their own layer.
-    pub notes_of_layer_stack: Rc<[String]>,
+    pub notes_of_layer_stack: Arc<[String]>,
     pub work_counts_of_frame: FrameWorkCounts,
     /// The structural epoch of the visual context tree whose nodes the layers name.
     pub visual_context_tree_structural_epoch: u64,
@@ -409,7 +424,7 @@ fn memory_size_text(bytes: u64) -> String {
 impl LayerOverlayModel {
     fn details_of_layer(layer: &ModelLayer) -> String {
         match &layer.content {
-            ModelLayerContent::Painted { tiles, presentation } => {
+            ModelLayerContent::Painted { tiles, .. } => {
                 let held_tile_count = tiles.iter().filter(|tile| tile.held_part_of_cell.is_some()).count() as u64;
                 let one_color_tile_count = tiles.iter().filter(|tile| tile.is_one_color).count();
                 let bytes_held_by_tile_surfaces: u64 = tiles
@@ -418,21 +433,26 @@ impl LayerOverlayModel {
                     .filter_map(|tile| tile.held_part_of_cell)
                     .map(|held_part| held_part.width.max(0) as u64 * held_part.height.max(0) as u64 * BYTES_PER_PIXEL)
                     .sum();
+                let of_which_one_color = match one_color_tile_count {
+                    0 => String::new(),
+                    count => format!(" ({count} of one color)"),
+                };
                 format!(
-                    "{} ({one_color_tile_count} of one color), {}, {presentation}",
+                    "{}{of_which_one_color}, {}",
                     count_with_noun(held_tile_count, "tile", "tiles"),
                     memory_size_text(bytes_held_by_tile_surfaces)
                 )
             }
-            ModelLayerContent::Media { presentation, .. } => presentation.to_string(),
+            ModelLayerContent::Media { .. } => "no tiles".into(),
         }
     }
 
     fn summary_of_last_frame(&self) -> String {
         let counts = self.work_counts_of_frame;
         format!(
-            "last frame: {} rastered, {} of one color, {} covered, {} binned, {} placed, {}",
+            "last frame: {} rastered, {} made, {} of one color, {} covered, {} binned, {} placed, {}",
             count_with_noun(counts.tiles_rastered, "tile", "tiles"),
+            count_with_noun(counts.tile_surfaces_made, "surface", "surfaces"),
             counts.shown_tiles_of_one_color,
             counts.tiles_covered_by_opaque_tiles_above,
             count_with_noun(counts.cells_binned, "tile", "tiles"),
@@ -461,6 +481,8 @@ impl LayerOverlayModel {
     pub fn description_for_layers_window(&self) -> CompositorLayersDescription {
         let rgb_of_color =
             |color: Color| u32::from(color.red()) << 16 | u32::from(color.green()) << 8 | u32::from(color.blue());
+        let listed_name =
+            |name: &str| -> Utf8String { name[..name.floor_char_boundary(MAXIMUM_LISTED_LAYER_NAME_LENGTH)].into() };
         let mut notes: Vec<String> = Vec::new();
         if let Some(why) = &self.why_list_is_one_layer {
             notes.push(format!("single layer: {why}"));
@@ -486,8 +508,11 @@ impl LayerOverlayModel {
                 .into_iter()
                 .map(|layer| CompositorLayerDescription {
                     id: id_of_layer(&layer.identity),
-                    name: layer.name[..layer.name.floor_char_boundary(MAXIMUM_LISTED_LAYER_NAME_LENGTH)].into(),
+                    index: layer.layer_index.0 as u32,
+                    name: listed_name(&layer.name_without_index_and_raster_space),
+                    raster_space: listed_name(&layer.raster_space),
                     details: Self::details_of_layer(layer).into(),
+                    why_window_server_does_not_show_it: layer.why_window_server_does_not_show_it().map(Into::into),
                     rgb_of_outline: rgb_of_color(layer.color()),
                     hidden: layer.hidden,
                     visible_rect_in_viewport: layer.shown_bounds_in_frame(self.viewport_rect),
@@ -587,7 +612,7 @@ struct RasterHistoryOfTile {
 
 #[derive(Default)]
 struct ShapedLabelCache {
-    font_family: Option<String>,
+    font_family: Option<Utf8String>,
     device_pixel_ratio: f64,
     label_by_text: HashMap<String, Option<OverlayLabel>>,
 }
@@ -596,23 +621,30 @@ impl ShapedLabelCache {
     fn shape_labels_not_cached_yet(
         &mut self,
         texts: &[String],
-        font_family: Option<&str>,
+        font_family: Option<&Utf8String>,
         device_pixel_ratio: f64,
         shaper: &dyn OverlayLabelShaper,
     ) {
-        if self.font_family.as_deref() != font_family
+        if self.font_family.as_ref() != font_family
             || self.device_pixel_ratio != device_pixel_ratio
             || self.label_by_text.len() > MAXIMUM_CACHED_LABEL_COUNT
         {
             self.label_by_text.clear();
-            self.font_family = font_family.map(str::to_owned);
+            self.font_family = font_family.cloned();
             self.device_pixel_ratio = device_pixel_ratio;
         }
+        let mut name_of_font_family = None;
         for text in texts {
             if self.label_by_text.contains_key(text) {
                 continue;
             }
-            let label = shaper.shape_overlay_label(font_family, LABEL_FONT_SIZE_IN_POINTS, device_pixel_ratio, text);
+            let font_family = name_of_font_family.get_or_insert_with(|| font_family_name(font_family));
+            let label = shaper.shape_overlay_label(
+                font_family.as_deref(),
+                LABEL_FONT_SIZE_IN_POINTS,
+                device_pixel_ratio,
+                text,
+            );
             self.label_by_text.insert(text.clone(), label);
         }
     }
@@ -861,7 +893,7 @@ impl LayerOverlay {
         );
         self.shaped_labels.shape_labels_not_cached_yet(
             &label_texts,
-            self.state_from_ui.font_family.as_deref(),
+            self.state_from_ui.font_family.as_ref(),
             device_pixel_ratio,
             shaper,
         );
@@ -1229,20 +1261,22 @@ impl LayerOverlaySwitch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libcompositing_rust::display_list::layers::PlacementNodeIdentity;
+    use libcompositing_rust::display_list::layers::CompositingIdentity;
 
     fn painted_layer_identity(node: u64) -> LayerIdentity {
         LayerIdentity::Painted {
-            node: PlacementNodeIdentity(node),
-            band_ordinal_in_node: 0,
-            above_barrier: None,
+            placement: CompositingIdentity(node),
+            ordinal: 0,
         }
     }
 
     fn painted_layer_holding(identity: LayerIdentity, held_coords: &[TileCoord]) -> ModelLayer {
         ModelLayer {
             identity,
+            layer_index: LayerIndex(0),
             name: "painted layer".into(),
+            name_without_index_and_raster_space: "painted layer".into(),
+            raster_space: "viewport".into(),
             nodes_named: Rc::default(),
             hidden: false,
             space_to_frame: SpaceToFrame::Offset(IntPoint::default()),
@@ -1264,7 +1298,7 @@ mod tests {
         }
     }
 
-    // A plan from another process can have many more layers than the window lists.
+    // A plan can have many more layers than the window lists.
     #[test]
     fn only_the_layers_the_window_lists_show_their_names() {
         let layer_count = MAXIMUM_LISTED_LAYER_COUNT + 100;
@@ -1284,7 +1318,7 @@ mod tests {
             viewport_rect: IntRect::new(0, 0, 800, 600),
             layers,
             why_list_is_one_layer: None,
-            notes_of_layer_stack: Rc::default(),
+            notes_of_layer_stack: Arc::default(),
             work_counts_of_frame: FrameWorkCounts::default(),
             visual_context_tree_structural_epoch: 0,
             raster_counts_since_reset: RasterCountsByCause::default(),
@@ -1409,7 +1443,8 @@ mod tests {
             viewport_rect: IntRect::new(0, 0, 800, 600),
             layers: (0..layer_count)
                 .map(|index| ModelLayer {
-                    name: long_name.as_str().into(),
+                    name_without_index_and_raster_space: long_name.as_str().into(),
+                    raster_space: long_name.as_str().into(),
                     content: ModelLayerContent::Media {
                         reach: IntRect::new(0, 0, 10, 10),
                         presentation: MediaPresentation::ShownByWindowServer,
@@ -1417,7 +1452,7 @@ mod tests {
                     ..painted_layer_holding(painted_layer_identity(index as u64), &[])
                 })
                 .collect(),
-            notes_of_layer_stack: Rc::from(["a note of the plan".to_owned()]),
+            notes_of_layer_stack: Arc::from(["a note of the plan".to_owned()]),
             ..model_of(Vec::new())
         };
         let notes_of = |description: &CompositorLayersDescription| -> Vec<String> {
@@ -1445,8 +1480,10 @@ mod tests {
             ["not listed: 3 layers above these", "a note of the plan"]
         );
         assert!(some_unlisted.layers.iter().all(|layer| {
-            let name = layer.name.as_str().unwrap();
-            name.len() == MAXIMUM_LISTED_LAYER_NAME_LENGTH - 1 && long_name.starts_with(name)
+            [&layer.name, &layer.raster_space].into_iter().all(|name| {
+                let name = name.as_str().unwrap();
+                name.len() == MAXIMUM_LISTED_LAYER_NAME_LENGTH - 1 && long_name.starts_with(name)
+            })
         }));
 
         // A layer hidden in the window stays listed where layers below it push it past those listed.

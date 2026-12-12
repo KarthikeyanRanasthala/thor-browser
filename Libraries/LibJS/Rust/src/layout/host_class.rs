@@ -104,7 +104,6 @@ pub const JS_HOST_CLASS_IMMUTABLE_PROTOTYPE: u32 = 1 << 5;
 pub const JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE: u32 = 1 << 6;
 pub const JS_HOST_CLASS_NOT_ELIGIBLE_FOR_OWN_PROPERTY_ENUMERATION_FAST_PATH: u32 = 1 << 7;
 pub const JS_HOST_CLASS_HAS_CONSTRUCTOR: u32 = 1 << 8;
-pub const JS_HOST_CLASS_SHARES_ALLOCATOR_WITH_PARENT: u32 = 1 << 9;
 pub const JS_HOST_CLASS_NOT_CACHEABLE_FOR_INDEXED_PROPERTY_ABSENCE: u32 = 1 << 10;
 pub const JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS: u32 = 1 << 11;
 
@@ -149,7 +148,6 @@ pub struct JSHostObjectHooks {
     pub own_property_keys: Option<unsafe extern "C" fn(object: *mut JSObject, keys: *mut JSValueSink) -> JSCompletion>,
     pub is_cacheable_for_inherited_property: Option<unsafe extern "C" fn(object: *mut JSObject) -> bool>,
     pub error_data: Option<unsafe extern "C" fn(object: *mut JSObject) -> *mut c_void>,
-    pub finalize: Option<unsafe extern "C" fn(object: *mut JSObject)>,
     pub get_indexed_value: Option<unsafe extern "C" fn(object: *mut JSObject, index: u32) -> JSCompletion>,
     pub preserve_identity: Option<unsafe extern "C" fn(object: *mut JSObject)>,
 }

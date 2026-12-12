@@ -18,7 +18,7 @@ use core::ffi::c_void;
 use core::ops::Deref;
 use core::ptr::NonNull;
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::embedding::abi_types::{
     JSRealm, cell_from_abi, completion_into_abi, object_into_abi, optional_cell_from_abi, property_key_from_abi,
@@ -179,6 +179,17 @@ impl HostArray {
         let array = allocate_object_in(vm, allocator, |_| array);
         array.initialize(vm, realm);
         array
+    }
+
+    /// The [[DefineOwnProperty]] of an Array exotic object, for hooks that add to it rather than replace it.
+    pub fn array_define_own_property(
+        &self,
+        vm: &Vm,
+        key: &PropertyKey,
+        descriptor: &mut PropertyDescriptor,
+        precomputed_get_own_property: Option<&Option<PropertyDescriptor>>,
+    ) -> ThrowCompletionOr<bool> {
+        (ARRAY_OBJECT_METHODS.internal_define_own_property)(self, vm, key, descriptor, precomputed_get_own_property)
     }
 
     /// The [[Set]] of an Array exotic object, for hooks that add to it rather than replace it.

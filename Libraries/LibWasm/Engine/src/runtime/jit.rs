@@ -219,7 +219,7 @@ unsafe fn rethrow_in_interpreter(
         if super::helpers::unwind(context, store, exception, frame, pc) {
             return 1;
         }
-        store.pending_trap = Some(Trap::UncaughtException(exception));
+        store.roots.pending_trap = Some(Trap::UncaughtException(exception));
         0
     }
 }
@@ -426,6 +426,23 @@ pub unsafe fn redirect_fault(_context: *mut libc::c_void) -> bool {
     false
 }
 
+/// Whether the code at `address` runs in a frame with a compiled function's header, as compiled functions and the stubs
+/// do. Async-signal-safe.
+#[cfg(wasm_interpreter)]
+pub fn runs_in_compiled_frame(address: usize) -> bool {
+    if !CODE_RANGES.contains(address) {
+        return false;
+    }
+    // The entry trampoline keeps the frame record where native code does (see `stubs_aarch64.rs`).
+    #[cfg(target_arch = "aarch64")]
+    if let Some(stubs) = native::STUBS.get().and_then(Option::as_ref)
+        && (stubs.entry..stubs.entry_end).contains(&(address as u64))
+    {
+        return false;
+    }
+    true
+}
+
 /// Appends a line for code at `address` to the process's perf map.
 #[cfg(wasm_interpreter)]
 fn write_perf_map_entry(address: u64, size: usize, name: &str) {
@@ -463,7 +480,9 @@ pub struct CallShape {
 }
 
 /// Where compiled code passes one value: its type, its place, the slot of its home (or of its place among the
-/// results), the slots it takes, and for a register, its position among the registers of its class.
+/// results), the slots it takes, and for a register, its position among the registers of its class. For the runtime
+/// adapter (see `call_from_native()`), also whether the value is in the adapter's save area, the slot it is at there
+/// or in the memory it is in otherwise, and the bits of a slot that are the value's (see `slot_bits()`).
 #[derive(Clone, Copy)]
 struct ValueShape {
     ty: libwasm_jit::ir::Type,
@@ -471,6 +490,9 @@ struct ValueShape {
     home: usize,
     slots: usize,
     register: usize,
+    in_save_area: bool,
+    adapter_slot: usize,
+    slot_mask: u64,
 }
 
 impl CallShape {
@@ -488,12 +510,22 @@ impl CallShape {
                     if let convention::Place::Register(_) = place {
                         *counter += 1;
                     }
+                    let adapter_slot = match place {
+                        convention::Place::Register(_) if ty.uses_xmm() => {
+                            convention::GPR_ARGUMENTS.len() + 2 * register
+                        }
+                        convention::Place::Register(_) => register,
+                        convention::Place::Memory(slot) => slot as usize,
+                    };
                     ValueShape {
                         ty,
                         place,
                         home: convention::home_slot(types, index) as usize,
                         slots: ty.slots() as usize,
                         register,
+                        in_save_area: matches!(place, convention::Place::Register(_)),
+                        adapter_slot,
+                        slot_mask: slot_bits(ty, u64::MAX),
                     }
                 })
                 .collect()
@@ -579,7 +611,6 @@ unsafe fn call_compiled(context: *mut ExecutionContext) -> u64 {
 /// header, `arguments[1]` the adapter's save area, and `arguments[2]` the adapter's frame, above which the home
 /// slots of the arguments are. Returns 0 with the results in place, or a trap code, with the trap in the store.
 unsafe fn call_from_native(context: *mut ExecutionContext) -> u64 {
-    use libwasm_jit::convention::Place;
     unsafe {
         let [header, save_area, frame, ..] = (*context).arguments;
         let function = &*(header as *const FunctionInstance);
@@ -587,37 +618,39 @@ unsafe fn call_from_native(context: *mut ExecutionContext) -> u64 {
         let save_area = save_area as *mut u64;
         let frame = frame as *mut u64;
         // Where a value is in the adapter's save area, or in the home slots above its frame.
-        let location = |value: &ValueShape| match value.place {
-            Place::Register(_) if value.ty.uses_xmm() => {
-                save_area.add(libwasm_jit::convention::GPR_ARGUMENTS.len() + 2 * value.register)
-            }
-            Place::Register(_) => save_area.add(value.register),
-            Place::Memory(slot) => frame.add(slot as usize),
+        let location = |value: &ValueShape| {
+            let base = if value.in_save_area { save_area } else { frame };
+            base.add(value.adapter_slot)
         };
         let store = store_of(context);
         let address = FunctionAddress::from_ptr(function);
         let parameter_slots = function.header.param_slots as usize;
         let result_slots = function.header.result_slots as usize;
-        // NB: On the stack where they fit; this frame is never skipped, since traps come back as results here.
+        // On the stack where they fit, and in large images of the stack where they do not. No trap skips this frame,
+        // since traps come back as results here, but a call that is suspended may never come back to it (see
+        // `Store::finish_host_call()`), so it owns nothing.
         const SMALL: usize = 32;
         let (mut small_arguments, mut small_results) = ([0u64; SMALL], [0u64; SMALL]);
-        let (mut large_arguments, mut large_results) = (Vec::new(), Vec::new());
         let arguments: &mut [u64] = if parameter_slots <= SMALL {
             &mut small_arguments[..parameter_slots]
         } else {
-            large_arguments.resize(parameter_slots, 0);
-            &mut large_arguments
+            ak::slice_from_raw_parts_mut(native::take_large_image(parameter_slots), parameter_slots)
         };
         let results: &mut [u64] = if result_slots <= SMALL {
             &mut small_results[..result_slots]
         } else {
-            large_results.resize(result_slots, 0);
-            &mut large_results
+            ak::slice_from_raw_parts_mut(native::take_large_image(result_slots), result_slots)
         };
+        let large_images = usize::from(parameter_slots > SMALL) + usize::from(result_slots > SMALL);
         // The operand stack grows down, so the first value is in the highest slots.
         for param in &shape.params {
             let source = location(param);
             let start = parameter_slots - param.home - param.slots;
+            // OPTIMIZATION: Only a vector has more than one slot, and one slot needs no loop.
+            if param.slots == 1 {
+                arguments[start] = *source & param.slot_mask;
+                continue;
+            }
             for slot in 0..param.slots {
                 arguments[start + slot] = slot_bits(param.ty, *source.add(slot));
             }
@@ -629,10 +662,13 @@ unsafe fn call_from_native(context: *mut ExecutionContext) -> u64 {
             //     it in that code's place, so that functions that tail call each other across the tiers do not keep
             //     a native frame per call.
             if native::defer_tail_call(store, address, frame as u64, arguments) {
+                native::give_back_large_images(large_images);
                 return 0;
             }
             store.invoke_slots(address, arguments, results)
         };
+        // The results stay where they are until the next call takes an image, which is after they are read below.
+        native::give_back_large_images(large_images);
         match outcome {
             Ok(()) => {}
             Err(Trap::UncaughtException(exception)) => {
@@ -642,7 +678,7 @@ unsafe fn call_from_native(context: *mut ExecutionContext) -> u64 {
             }
             Err(trap) => {
                 let code = trap.code();
-                store.pending_trap = Some(trap);
+                store.roots.pending_trap = Some(trap);
                 return u64::from(code);
             }
         }
@@ -652,14 +688,13 @@ unsafe fn call_from_native(context: *mut ExecutionContext) -> u64 {
             std::ptr::null_mut()
         };
         for result in &shape.results {
-            let destination = match result.place {
-                Place::Register(_) if result.ty.uses_xmm() => {
-                    save_area.add(libwasm_jit::convention::GPR_ARGUMENTS.len() + 2 * result.register)
-                }
-                Place::Register(_) => save_area.add(result.register),
-                Place::Memory(slot) => area.add(slot as usize),
-            };
+            let base = if result.in_save_area { save_area } else { area };
+            let destination = base.add(result.adapter_slot);
             let start = result_slots - result.home - result.slots;
+            if result.slots == 1 {
+                *destination = results[start] & result.slot_mask;
+                continue;
+            }
             for slot in 0..result.slots {
                 *destination.add(slot) = slot_bits(result.ty, results[start + slot]);
             }
@@ -685,6 +720,8 @@ mod native {
     pub struct Stubs {
         pub trap_exit: u64,
         pub entry: u64,
+        #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+        pub entry_end: u64,
         /// Where the entry trampoline's call of compiled code returns to.
         pub entry_return: u64,
         pub adapter: u64,
@@ -769,6 +806,7 @@ mod native {
         Some(Stubs {
             trap_exit,
             entry,
+            entry_end: entry + trampoline.len() as u64,
             entry_return: entry + return_offset as u64,
             adapter,
             runtime,
@@ -924,7 +962,7 @@ mod native {
                 // NB: The pages may hold code that is installed already, which must not stop being executable. The
                 //     change back can only fail for lack of kernel memory, when the process cannot go on anyway.
                 if !ak::windows_code_memory::make_executable(region, length) {
-                    eprintln!(
+                    ak::warnln!(
                         "LibWasm JIT: making compiled code executable again failed: {}",
                         std::io::Error::last_os_error()
                     );
@@ -944,7 +982,7 @@ mod native {
                 // NB: The pages may hold code that is installed already, which must not stop being executable. The
                 //     change back can only fail for lack of kernel memory, when the process cannot go on anyway.
                 if libc::mprotect(region.cast(), length, libc::PROT_READ | libc::PROT_EXEC) != 0 {
-                    eprintln!(
+                    ak::warnln!(
                         "LibWasm JIT: making compiled code executable again failed: {}",
                         std::io::Error::last_os_error()
                     );
@@ -995,7 +1033,7 @@ mod native {
 
         #[test]
         fn traps_inside_one_entry_free_their_large_images() {
-            use crate::runtime::{ExternValue, FunctionAddress, Store, Value};
+            use crate::runtime::{ExternValue, FunctionAddress, MarkedValues, Store, Value};
             use std::cell::Cell;
             use std::rc::Rc;
             if !crate::runtime::jit::enabled() {
@@ -1019,7 +1057,7 @@ mod native {
                     for _ in 0..1_000_000 {
                         assert!(store.invoke(wide, &arguments).is_err());
                     }
-                    Ok(Vec::new())
+                    Ok(MarkedValues::default())
                 }),
             );
             let instance = store
@@ -1044,7 +1082,7 @@ mod native {
 
         #[test]
         fn tail_calls_across_tiers_keep_the_stack_bounded() {
-            use crate::runtime::{ExternValue, Store, Value};
+            use crate::runtime::{ExternValue, MarkedValues, Store, Value};
             if !crate::runtime::jit::enabled() {
                 return;
             }
@@ -1064,13 +1102,16 @@ mod native {
                 super::CompileState::Compiled
             );
             unsafe { odd.get_mut() }.header.tier_up_budget = u32::MAX;
-            assert_eq!(store.invoke(even, &[Value::I64(1_000_000)]), Ok(vec![Value::I64(44)]));
+            assert_eq!(
+                store.invoke(even, &[Value::I64(1_000_000)]),
+                Ok(MarkedValues::without_references(&[Value::I64(44)]))
+            );
             assert_ne!(unsafe { odd.get() }.header.kind, crate::abi::FUNCTION_KIND_COMPILED);
         }
 
         #[test]
         fn tail_calls_from_compiled_code_pass_more_arguments_to_the_interpreter() {
-            use crate::runtime::{ExternValue, Store, Value};
+            use crate::runtime::{ExternValue, MarkedValues, Store, Value};
             if !crate::runtime::jit::enabled() {
                 return;
             }
@@ -1088,12 +1129,15 @@ mod native {
                 super::CompileState::Compiled
             );
             unsafe { many.get_mut() }.header.tier_up_budget = u32::MAX;
-            assert_eq!(store.invoke(few, &[Value::I64(5)]), Ok(vec![Value::I64(5039)]));
+            assert_eq!(
+                store.invoke(few, &[Value::I64(5)]),
+                Ok(MarkedValues::without_references(&[Value::I64(5039)]))
+            );
         }
 
         #[test]
         fn frames_continued_compiled_at_a_loop_tail_call_the_interpreter() {
-            use crate::runtime::{ExternValue, FunctionKind, Store, Value};
+            use crate::runtime::{ExternValue, FunctionKind, MarkedValues, Store, Value};
             if !crate::runtime::jit::enabled() {
                 return;
             }
@@ -1116,12 +1160,15 @@ mod native {
             let key = jit.key(module, *index, Some(body.code.start));
             assert_eq!(jit.compile(key, super::Compile::Now), super::CompileState::Compiled);
             unsafe { loops.get_mut() }.header.tier_up_budget = crate::abi::TIER_UP_CALL_COST;
-            assert_eq!(store.invoke(loops, &[Value::I64(3)]), Ok(vec![Value::I64(6039)]));
+            assert_eq!(
+                store.invoke(loops, &[Value::I64(3)]),
+                Ok(MarkedValues::without_references(&[Value::I64(6039)]))
+            );
         }
 
         #[test]
         fn interpreted_handlers_catch_exceptions_of_compiled_callees_that_called_the_host() {
-            use crate::runtime::{ExternValue, Store, Value};
+            use crate::runtime::{ExternValue, MarkedValues, Store, Value};
             use std::rc::Rc;
             if !crate::runtime::jit::enabled() {
                 return;
@@ -1134,7 +1181,7 @@ mod native {
                     params: Vec::new(),
                     results: Vec::new(),
                 },
-                Rc::new(|_: &mut Store, _: &[Value]| Ok(Vec::new())),
+                Rc::new(|_: &mut Store, _: &[Value]| Ok(MarkedValues::default())),
             );
             let instance = store
                 .instantiate(module, &[ExternValue::Function(host)])
@@ -1151,7 +1198,10 @@ mod native {
                 super::CompileState::Compiled
             );
             unsafe { catches.get_mut() }.header.tier_up_budget = u32::MAX;
-            assert_eq!(store.invoke(catches, &[]), Ok(vec![Value::I32(42)]));
+            assert_eq!(
+                store.invoke(catches, &[]),
+                Ok(MarkedValues::without_references(&[Value::I32(42)]))
+            );
         }
 
         #[test]
@@ -1691,10 +1741,45 @@ mod native {
 
     /// The images of calls whose image does not fit on the stack, one per call in progress, and how many calls use one.
     /// A trap skips the calls between it and the innermost interpreter entry, which leaves their images counted until
-    /// that entry returns and releases them (see `super::release_large_images()`).
-    struct LargeImages {
+    /// that entry returns and releases them (see `super::release_large_images()`). The values of a call from compiled
+    /// code into the runtime that do not fit on the stack are in images too.
+    #[derive(Default)]
+    pub struct LargeImages {
         buffers: Vec<Box<[u64]>>,
         in_use: usize,
+    }
+
+    /// Takes an image of at least `slots` words for a call, which gives it back once it is done with it, after any
+    /// image taken later.
+    pub fn take_large_image(slots: usize) -> *mut u64 {
+        LARGE_IMAGES.with(|images| {
+            let mut images = images.borrow_mut();
+            let index = images.in_use;
+            images.in_use += 1;
+            if images.buffers.len() <= index {
+                images.buffers.push(Box::new([]));
+            }
+            if images.buffers[index].len() < slots {
+                images.buffers[index] = vec![0; slots].into_boxed_slice();
+            }
+            images.buffers[index].as_mut_ptr()
+        })
+    }
+
+    /// Gives back the `count` images that were taken last.
+    pub fn give_back_large_images(count: usize) {
+        // Most calls take none, and those do not pay for the access to a thread-local.
+        if count == 0 {
+            return;
+        }
+        LARGE_IMAGES.with(|images| images.borrow_mut().in_use -= count);
+    }
+
+    #[cfg(all(test, wasm_suspendable_calls))]
+    impl LargeImages {
+        pub fn in_use(&self) -> usize {
+            self.in_use
+        }
     }
 
     thread_local! {
@@ -1712,6 +1797,14 @@ mod native {
 
     pub fn release_large_images(in_use: usize) {
         LARGE_IMAGES.with(|images| images.borrow_mut().in_use = in_use);
+    }
+
+    /// Makes `images` the thread's large call images, and leaves the ones that were in their place. The calls in
+    /// progress on each native stack use images of their own, since those of one stack end in any order with those
+    /// of another.
+    #[cfg(wasm_suspendable_calls)]
+    pub fn swap_large_images(images: &mut LargeImages) {
+        LARGE_IMAGES.with(|current| std::mem::swap(&mut *current.borrow_mut(), images));
     }
 
     #[cfg(test)]
@@ -1757,18 +1850,7 @@ mod native {
             let mut small_image = [std::mem::MaybeUninit::<u64>::uninit(); SMALL_IMAGE];
             let large = shape.image_slots > SMALL_IMAGE;
             let image = if large {
-                LARGE_IMAGES.with(|images| {
-                    let mut images = images.borrow_mut();
-                    let index = images.in_use;
-                    images.in_use += 1;
-                    if images.buffers.len() <= index {
-                        images.buffers.push(Box::new([]));
-                    }
-                    if images.buffers[index].len() < shape.image_slots {
-                        images.buffers[index] = vec![0; shape.image_slots].into_boxed_slice();
-                    }
-                    images.buffers[index].as_mut_ptr()
-                })
+                take_large_image(shape.image_slots)
             } else {
                 // Initialize only the part the trampoline copies, including any alignment padding.
                 let image = small_image.as_mut_ptr().cast::<u64>();
@@ -1799,9 +1881,7 @@ mod native {
             #[cfg(all(target_arch = "x86_64", windows))]
             let trampoline: extern "sysv64" fn(*mut NativeCall) = std::mem::transmute(stubs().entry as usize);
             trampoline(&raw mut call);
-            if large {
-                LARGE_IMAGES.with(|images| images.borrow_mut().in_use -= 1);
-            }
+            give_back_large_images(usize::from(large));
             let context = (*header_data.instance).context;
             if (*context).exception != 0 {
                 return Ran::Threw(std::mem::take(&mut (*context).exception));
@@ -1992,6 +2072,18 @@ mod native {
     }
 
     pub fn release_large_images(_in_use: usize) {}
+
+    pub fn take_large_image(_slots: usize) -> *mut u64 {
+        unreachable!("the JIT is off where it has no code generator")
+    }
+
+    pub fn give_back_large_images(_count: usize) {
+        unreachable!("the JIT is off where it has no code generator")
+    }
 }
 
 pub use native::StoreJit;
+#[cfg(all(test, wasm_suspendable_calls))]
+pub(crate) use native::{Compile, CompileState, compile_function};
+#[cfg(wasm_suspendable_calls)]
+pub(crate) use native::{LargeImages, swap_large_images};

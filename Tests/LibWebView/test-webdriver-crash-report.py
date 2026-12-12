@@ -9,7 +9,9 @@ import importlib
 import os
 import re
 import shlex
+import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -20,6 +22,8 @@ webdriver_helpers = importlib.import_module("test-webdriver-delete-session")
 
 
 def crash_helper(webdriver_pid, process_name):
+    if os.name == "nt":
+        raise NotImplementedError("Crashing a helper from outside is not implemented on Windows")
     rows = subprocess.check_output(["ps", "-axo", "pid=,ppid=,command="], text=True).splitlines()
     children = {}
     for row in rows:
@@ -43,8 +47,24 @@ def crash_helper(webdriver_pid, process_name):
     os.kill(targets[0], signal.SIGSEGV)
 
 
+def remove_directory_once_released(path):
+    deadline = time.monotonic() + webdriver_helpers.EVENT_TIMEOUT_SECONDS
+    while os.path.exists(path):
+        for directory, _, names in os.walk(path):
+            for name in names:
+                os.chmod(os.path.join(directory, name), stat.S_IWRITE)
+        try:
+            shutil.rmtree(path)
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+
+
 def run_test(webdriver_binary, process_name):
-    with tempfile.TemporaryDirectory(prefix="ladybird-crash-report-") as temporary:
+    with tempfile.TemporaryDirectory(
+        prefix="ladybird-crash-report-", ignore_cleanup_errors=os.name == "nt"
+    ) as temporary:
         environment = os.environ.copy()
         for variable, directory in (
             ("XDG_DATA_HOME", "data"),
@@ -72,13 +92,13 @@ def run_test(webdriver_binary, process_name):
                 {"url": "data:text/html,<title>PRIVATE_CRASH_TITLE</title>PRIVATE_CRASH_CONTENT"},
             )
             assert status == 200, body
-            if process_name == "WebContent":
+            if process_name == "ladybird-render":
                 status, _, body = webdriver_helpers.request(
                     port, "POST", f"/session/{session}/ladybird/crash-current-page", {}
                 )
                 assert status == 200, body
             else:
-                if process_name == "ImageDecoder":
+                if process_name == "ladybird-image":
                     # A process gets its decoder when it first has an image to decode.
                     status, payload, body = webdriver_helpers.request(
                         port,
@@ -96,7 +116,7 @@ def run_test(webdriver_binary, process_name):
                         },
                     )
                     assert status == 200 and payload == {"value": None}, body
-                elif process_name == "Compositor":
+                elif process_name == "ladybird-gpu":
                     webdriver_helpers.wait_for_compositor(port, session)
                 crash_helper(webdriver.pid, process_name)
             directory = profile / "data/CrashReports"
@@ -116,10 +136,15 @@ def run_test(webdriver_binary, process_name):
             ), reports[0].name
             assert f"Process: {process_name}\n" in text, text
             assert re.search(r"^Crashed at: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", text, re.MULTILINE), text
-            captured_signal = re.search(r"^Captured signal: (.+)$", text, re.MULTILINE)
-            assert captured_signal is not None, text
-            assert f"Termination signal: {captured_signal.group(1)}\n" in text, text
-            if process_name == "WebContent":
+            if os.name == "nt":
+                captured_exception = re.search(r"^Captured exception: (.+)$", text, re.MULTILINE)
+                assert captured_exception is not None, text
+                assert f"Termination exception: {captured_exception.group(1)}\n" in text, text
+            else:
+                captured_signal = re.search(r"^Captured signal: (.+)$", text, re.MULTILINE)
+                assert captured_signal is not None, text
+                assert f"Termination signal: {captured_signal.group(1)}\n" in text, text
+            if process_name == "ladybird-render":
                 assert "Verification failed: false at Services/WebContent/WebDriverConnection.cpp:" in text, text
             else:
                 assert "Verification failed:" not in text and "Assertion failed:" not in text, text
@@ -134,8 +159,11 @@ def run_test(webdriver_binary, process_name):
             assert re.search(r"^#\d+ [0-9a-f]{16,64} 0x[0-9a-f]+", text, re.MULTILINE), text
             assert "PRIVATE_CRASH" not in text, text
             assert temporary not in text and str(Path.home()) not in text, text
-            assert reports[0].stat().st_mode & 0o777 == 0o400
-            assert directory.stat().st_mode & 0o777 == 0o700
+            if os.name == "nt":
+                assert not reports[0].stat().st_mode & stat.S_IWRITE
+            else:
+                assert reports[0].stat().st_mode & 0o777 == 0o400
+                assert directory.stat().st_mode & 0o777 == 0o700
             webdriver_helpers.request(port, "DELETE", f"/session/{session}")
         finally:
             webdriver.terminate()
@@ -144,6 +172,8 @@ def run_test(webdriver_binary, process_name):
             except subprocess.TimeoutExpired:
                 webdriver.kill()
                 webdriver.wait()
+    if os.name == "nt":
+        remove_directory_once_released(temporary)
 
 
 if __name__ == "__main__":
@@ -151,8 +181,8 @@ if __name__ == "__main__":
     parser.add_argument("webdriver_binary")
     parser.add_argument(
         "--process",
-        default="WebContent",
-        choices=["WebContent", "RequestServer", "ImageDecoder", "Compositor"],
+        default="ladybird-render",
+        choices=["ladybird-render", "ladybird-net", "ladybird-image", "ladybird-gpu"],
     )
     args = parser.parse_args()
     run_test(args.webdriver_binary, args.process)

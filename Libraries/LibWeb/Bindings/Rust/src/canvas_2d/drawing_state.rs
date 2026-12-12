@@ -12,7 +12,9 @@ use ak::Utf16String;
 use libgfx_rust::{AffineTransform, CapStyle, Color, CompositingAndBlendingOperator, JoinStyle};
 use libjs_rust::api::{Trace, Visitor};
 
-use super::canvas::{ResolvedFont, StyleValue};
+use libweb_rust::canvas_values::{CanvasFilterEntry, CanvasStyleValue};
+
+use super::canvas::ResolvedFont;
 use crate::bindings::interface::Ref;
 use crate::html::canvas_gradient::CanvasGradient;
 use crate::html::canvas_pattern::CanvasPattern;
@@ -71,7 +73,7 @@ impl FillOrStrokeStyle {
 
 // SAFETY: Visits the gradient or the pattern, the cells that a style holds.
 unsafe impl Trace for FillOrStrokeStyle {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         match self {
             Self::Color(_) => {}
             Self::Gradient(gradient) => gradient.trace(visitor),
@@ -83,7 +85,7 @@ unsafe impl Trace for FillOrStrokeStyle {
 /// The letter spacing or the word spacing of a context, a CSS <length> as the context was given it.
 #[derive(Clone)]
 pub(crate) struct Spacing {
-    pub(crate) length: StyleValue,
+    pub(crate) length: CanvasStyleValue,
     pub(crate) serialized: Utf16String,
 }
 
@@ -99,6 +101,8 @@ pub(crate) struct DrawingState {
     pub(crate) shadow_color: CanvasColor,
     /// The serialized filter graph of the current filter, which the states share.
     pub(crate) filter: Option<Rc<[u8]>>,
+    /// The ordered operations of a filter containing references, resolved again for every draw.
+    pub(crate) filter_operations: Option<Rc<[CanvasFilterEntry]>>,
     /// The value of the filter attribute, unless it is "none".
     pub(crate) filter_string: Option<Utf16String>,
     pub(crate) line_width: f32,
@@ -139,6 +143,7 @@ impl Default for DrawingState {
             shadow_blur: 0.0,
             shadow_color: CanvasColor::invariant(Color::TRANSPARENT),
             filter: None,
+            filter_operations: None,
             filter_string: None,
             line_width: 1.0,
             line_cap: CanvasLineCap::Butt,
@@ -167,7 +172,7 @@ impl Default for DrawingState {
 
 // SAFETY: Visits the fill and the stroke style, the cells that a drawing state holds.
 unsafe impl Trace for DrawingState {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.fill_style.trace(visitor);
         self.stroke_style.trace(visitor);
     }

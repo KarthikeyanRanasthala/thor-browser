@@ -80,34 +80,46 @@ public:
     void forget_fonts(ReadonlySpan<u64> font_ids);
     // Drops everything made from these image frames, which are no longer drawn.
     void forget_image_frames(ReadonlySpan<u64> image_frame_ids);
+    // Drops the images made from the image frames, which are made again from the frames when they are next drawn.
+    void forget_images_of_image_frames();
     // Drops the image made from the frame of a video sink that is no longer drawn.
     void forget_video_sink(Media::VideoSinkHandle);
     // Drops the rasters of every SVG image but these, which are the ones that the display list of the context draws.
     void forget_vector_images_other_than(ReadonlySpan<u64> drawn_vector_image_ids);
 
-    sk_sp<SkImage> image_for_image_frame(Gfx::DecodedImageFrame const&, Compositing::ImageFrameResourceId, RefPtr<Gfx::SkiaBackendContext> const&);
+    enum class ImageRendition {
+        Primary,
+        GainMap,
+    };
+    sk_sp<SkImage> image_for_image_frame(Gfx::DecodedImageFrame const&, Compositing::ImageFrameResourceId, RefPtr<Gfx::SkiaBackendContext> const&, ImageRendition = ImageRendition::Primary);
     // The image of the frame that the video sink shows. The image can be larger than the frame, whose visible size is
     // the part of it to draw.
     sk_sp<SkImage> image_for_video_sink(Media::VideoSinkHandle, Media::VideoFrame const&, RefPtr<Gfx::SkiaBackendContext> const&, Gfx::IntSize& visible_size);
-    sk_sp<SkImage> repeated_tile_raster(u64 tile_key, Gfx::IntSize, RefPtr<Gfx::SkiaBackendContext> const&) const;
+    sk_sp<SkImage> repeated_tile_raster(u64 tile_key, Gfx::IntSize, RefPtr<Gfx::SkiaBackendContext> const&);
     void add_repeated_tile_raster(u64 tile_key, Gfx::IntSize, RefPtr<Gfx::SkiaBackendContext> const&, sk_sp<SkImage>);
-    sk_sp<SkImage> vector_image_raster(Compositing::DisplayListResourceId, RefPtr<Gfx::SkiaBackendContext> const&, Gfx::IntRect visible_rect_in_recorded_space, Gfx::IntRect& raster_rect_in_recorded_space);
-    bool has_rasterized_vector_image(Compositing::DisplayListResourceId) const;
+    // The rasters of an SVG image are made at a raster scale, a power of two of the size its records were recorded at.
+    // Their rects are in the pixels of the image at that scale.
+    sk_sp<SkImage> vector_image_raster(Compositing::DisplayListResourceId, int raster_scale, RefPtr<Gfx::SkiaBackendContext> const&, Gfx::IntRect visible_rect_in_raster_pixels, Gfx::IntRect& raster_rect_in_raster_pixels);
+    bool has_rasterized_vector_image(Compositing::DisplayListResourceId, int raster_scale) const;
     // Makes room for a raster of the image, which then counts against the budget until it is finished, and answers false
     // where the rasters in use leave no room for it.
-    bool reserve_vector_image_raster(Compositing::DisplayListResourceId, RefPtr<Gfx::SkiaBackendContext> const&, Gfx::IntRect rect_in_recorded_space);
+    bool reserve_vector_image_raster(Compositing::DisplayListResourceId, RefPtr<Gfx::SkiaBackendContext> const&, Gfx::IntRect rect_in_raster_pixels);
     // Keeps the raster that was reserved, unless it could not be made.
-    sk_sp<SkImage> finish_vector_image_raster(Compositing::DisplayListResourceId, RefPtr<Gfx::SkiaBackendContext> const&, Gfx::IntRect rect_in_recorded_space, sk_sp<SkImage>);
+    sk_sp<SkImage> finish_vector_image_raster(Compositing::DisplayListResourceId, int raster_scale, RefPtr<Gfx::SkiaBackendContext> const&, Gfx::IntRect rect_in_raster_pixels, sk_sp<SkImage>);
     sk_sp<SkTextBlob> text_blob(Gfx::Font const&, Compositing::FontResourceId, float scale, ReadonlySpan<Compositing::DisplayListGlyph>, u8 font_smoothing, bool uses_lcd_text = false);
 
     sk_sp<SkImageFilter> layer_image_filter(Compositing::ReplayLayer const&, Function<sk_sp<SkImageFilter>()> const& create);
     sk_sp<SkImageFilter> backdrop_image_filter(Compositing::ReplayLayer const&, Optional<Gfx::FloatRect> blur_edge, bool limited_to_region, Function<sk_sp<SkImageFilter>()> const& create);
+    // Drops the filters of every layer but these, which are the ones whose effects the visual context tree of the
+    // context holds.
+    void keep_only_layer_filters(ReadonlySpan<u64> drawn_layer_filter_cache_keys);
 
     // The Skia path for a path that stays the same for as long as it has this identity. Keeping one Skia path lets
     // the caches that are keyed on it work.
     SkPath clip_path(u64 path_identity, Gfx::PathData const&);
-    // Drops the clip paths and layer filters that were not used since the last call.
-    void drop_what_was_not_used_since_last_frame();
+    // Drops the Skia paths of every path but these, which are the ones that the clips of the visual context tree of
+    // the context clip to.
+    void keep_only_clip_paths(ReadonlySpan<u64> drawn_path_identities);
 
 private:
     struct ImageFrameImage;
@@ -125,13 +137,15 @@ private:
     HashMap<u64, NonnullOwnPtr<VideoSinkImage>> m_video_sink_images;
     HashMap<u64, NonnullOwnPtr<RepeatedTileRaster>> m_repeated_tile_rasters;
     size_t m_repeated_tile_raster_bytes { 0 };
+    MonotonicTime m_repeated_tile_raster_cache_sweep_time { MonotonicTime::now() };
     HashMap<u64, NonnullOwnPtr<VectorImageRasters>> m_vector_image_rasters;
+    size_t m_vector_image_raster_cache_bytes { 0 };
     size_t m_vector_image_raster_cache_reserved_bytes { 0 };
+    MonotonicTime m_vector_image_raster_cache_sweep_time { MonotonicTime::now() };
     HashMap<TextBlobCacheKey, NonnullOwnPtr<TextBlob>> m_text_blobs;
     size_t m_text_blob_cache_bytes { 0 };
     MonotonicTime m_text_blob_cache_sweep_time { MonotonicTime::now() };
     HashMap<u64, NonnullOwnPtr<ClipPath>> m_clip_paths;
-    HashMap<u64, NonnullOwnPtr<ClipPath>> m_clip_paths_from_last_frame;
 };
 
 }

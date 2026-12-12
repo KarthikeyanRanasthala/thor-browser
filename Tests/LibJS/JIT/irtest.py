@@ -89,8 +89,9 @@ def parse_test(path: Path) -> Tuple[str, List[Section]]:
     return options, sections
 
 
-def requires_inline_allocation(path: Path) -> bool:
-    return re.search(r"^//\s*REQUIRES:\s*inline-allocation\s*$", path.read_text(), re.MULTILINE) is not None
+def requires(path: Path, requirement: str) -> bool:
+    pattern = rf"^//\s*REQUIRES:\s*{re.escape(requirement)}\s*$"
+    return re.search(pattern, path.read_text(), re.MULTILINE) is not None
 
 
 def has_inline_allocation(build: Path) -> bool:
@@ -259,7 +260,7 @@ def main() -> int:
     skipped = 0
     inline_allocation = has_inline_allocation(arguments.build)
     for path in tests:
-        if not inline_allocation and requires_inline_allocation(path):
+        if not inline_allocation and requires(path, "inline-allocation"):
             print(f"SKIP {path.relative_to(SOURCE_DIR)}: JIT code of this build cannot allocate cells")
             skipped += 1
             continue

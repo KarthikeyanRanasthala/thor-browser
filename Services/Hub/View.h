@@ -21,7 +21,7 @@ public:
         double device_pixel_ratio { 1.0 };
         double maximum_frames_per_second { 60.0 };
         Optional<u64> display_id;
-        bool screen_shows_high_dynamic_range { false };
+        Optional<float> high_dynamic_range_headroom;
         Core::AnonymousBuffer system_theme;
         Optional<ScreenRects> screen_rects;
         Optional<u64> owner_view_id;
@@ -29,11 +29,12 @@ public:
         // The view of a tab can open others and ask the user about things, unlike that of a Picture-in-Picture window.
         bool is_tab { true };
         bool scales_frames_to_fit { false };
+        bool is_extension_popup { false };
     };
 
     explicit View(InitialState);
 
-    void initialize(Optional<WebView::CanonicalTraversable&>);
+    ErrorOr<void> initialize(Optional<WebView::CanonicalTraversable&>);
     InitialState initial_state_for_related_view() const;
 
     ViewState current_state() const;
@@ -43,6 +44,8 @@ public:
 
     void did_get_answer(u64 answer_id, bool answer);
     void did_get_permission_answer(u64 answer_id, Web::Permissions::PromptOutcome);
+    void did_get_passkey_choice(u64 answer_id, Optional<u32> index);
+    void did_get_pin(u64 answer_id, Optional<String> pin);
 
     Gfx::IntSize screen_size() const;
 
@@ -52,7 +55,9 @@ public:
     void set_wants_frame_notifications(bool wants_frame_notifications) { m_wants_frame_notifications = wants_frame_notifications; }
     void did_install_backing_stores_in_ui();
 
-    using ViewImplementation::microphone_authorizer;
+    // Whether the view is that of a tab, rather than of a window that is part of one.
+    bool is_tab() const { return m_is_tab; }
+
     using ViewImplementation::rect_fitting_frame;
     using ViewImplementation::set_page_background_color_to_system_canvas;
 
@@ -96,7 +101,11 @@ private:
 
     // What the view waits to hear from the user, through the UI.
     HashMap<u64, Function<void(bool)>> m_pending_answers;
+    // The answer that the prompt for the touch of a security key gives when the user cancels it.
+    Optional<u64> m_security_key_prompt_answer_id;
     HashMap<u64, WebView::PermissionPromptCallback> m_pending_permission_answers;
+    HashMap<u64, WebView::PasskeyChoiceCallback> m_pending_passkey_choices;
+    HashMap<u64, Function<void(Optional<String>)>> m_pending_pins;
     u64 m_next_answer_id { 1 };
 };
 

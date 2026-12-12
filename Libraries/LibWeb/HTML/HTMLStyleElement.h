@@ -16,12 +16,9 @@ class HTMLStyleElement final
     : public HTMLElement
     , public DOM::StyleElementBase {
     WEB_WRAPPABLE(HTMLStyleElement, HTMLElement);
-    GC_DECLARE_ALLOCATOR(HTMLStyleElement);
 
 public:
     virtual ~HTMLStyleElement() override;
-
-    GC::Ref<DOM::DOMTokenList> blocking();
 
     virtual void children_changed(ChildrenChangedMetadata const&) override;
     virtual void inserted() override;
@@ -33,12 +30,9 @@ public:
     virtual bool is_implicitly_potentially_render_blocking() const override;
 
 private:
-    HTMLStyleElement(DOM::Document&, DOM::QualifiedName);
-
-    GC::Ptr<DOM::DOMTokenList> m_blocking;
+    explicit HTMLStyleElement(DOM::RustMadePrefix);
 
     // ^DOM::Node
-    virtual bool is_html_style_element() const override { return true; }
 
     // ^DOM::StyleElementBase
     virtual Element& as_element() override { return *this; }
@@ -47,12 +41,5 @@ private:
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void adopted_from(DOM::Document&) override;
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<HTML::HTMLStyleElement>() const { return is_html_style_element(); }
 
 }

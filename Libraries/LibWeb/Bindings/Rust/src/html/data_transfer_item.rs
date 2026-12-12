@@ -11,18 +11,19 @@
 use core::cell::{self, Cell};
 
 use ak::Utf16String;
-use libjs_rust::api::{PrimitiveString, Trace, Value, Vm};
+use libjs_rust::api::{Trace, Vm};
 
-use super::data_transfer::{DataTransfer, DragDataStore, PROTECTED};
+use super::data_transfer::DataTransfer;
+use super::drag_data_store::{DragDataStore, Mode};
+use crate::bindings::WebIdlResult;
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::conversions::CppInterface;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::promise::{TaskSource, queue_a_task};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::entries_api::file_system_entry::AnyFileSystemEntry;
 use crate::file_api::file::File;
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct DataTransferItem {
     data_transfer: Ref<DataTransfer>,
     index: Cell<Option<usize>>,
@@ -48,7 +49,7 @@ impl DataTransferItem {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransferitem-kind
-    pub(crate) fn kind(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn kind(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // The kind attribute must return the empty string if the DataTransferItem object is in the disabled mode; otherwise
         // it must return the string given in the cell from the second column of the following table from the row whose cell
         // in the first column contains the drag data item kind of the item represented by the DataTransferItem object:
@@ -65,7 +66,7 @@ impl DataTransferItem {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransferitem-type
-    pub(crate) fn r#type(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn r#type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // The type attribute must return the empty string if the DataTransferItem object is in the disabled mode; otherwise
         // it must return the drag data item type string of the item represented by the DataTransferItem object.
         let Some((store, index)) = self.store_and_index() else {
@@ -76,7 +77,11 @@ impl DataTransferItem {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransferitem-getasstring
-    pub(crate) fn get_as_string(&self, cx: &mut CallContext, callback: Option<CallbackFunction>) -> WebIdlResult<()> {
+    pub(crate) fn get_as_string(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        callback: Option<CallbackFunction>,
+    ) -> WebIdlResult<()> {
         // 1. If the callback is null, return.
         let Some(callback) = callback else {
             return Ok(());
@@ -84,7 +89,10 @@ impl DataTransferItem {
 
         // 2. If the DataTransferItem object is not in the read/write mode or the read-only mode, return. The callback is
         //    never invoked.
-        let Some((store, index)) = self.store_and_index().filter(|(store, _)| store.mode() != PROTECTED) else {
+        let Some((store, index)) = self
+            .store_and_index()
+            .filter(|(store, _)| store.mode() != Mode::Protected)
+        else {
             return Ok(());
         };
 
@@ -101,19 +109,21 @@ impl DataTransferItem {
             TaskSource::Unspecified,
             (callback, data),
             |vm, (callback, data)| {
-                let data = Value::from_string(PrimitiveString::create(vm, data));
                 // AD-HOC: The spec gives no exception behavior, which WebIDL requires for this callback.
                 //         Report exceptions.
-                callback.invoke_and_report(&[data]);
+                callback.invoke_and_report(vm, (), (data,));
             },
         );
         Ok(())
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransferitem-getasfile
-    pub(crate) fn get_as_file(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<File>>> {
+    pub(crate) fn get_as_file(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<File>>> {
         // 1. If the DataTransferItem object is not in the read/write mode or the read-only mode, then return null.
-        let Some((store, index)) = self.store_and_index().filter(|(store, _)| store.mode() != PROTECTED) else {
+        let Some((store, index)) = self
+            .store_and_index()
+            .filter(|(store, _)| store.mode() != Mode::Protected)
+        else {
             return Ok(None);
         };
 
@@ -124,15 +134,18 @@ impl DataTransferItem {
         }
 
         // 3. Return a new File object representing the actual data of the item represented by the DataTransferItem object.
-        Ok(Some(store.create_file(index)))
+        Ok(Some(store.create_file(cx.vm(), index)))
     }
 
     // https://wicg.github.io/entries-api/#dom-datatransferitem-webkitgetasentry
-    pub(crate) fn webkit_get_as_entry(&self, cx: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
+    pub(crate) fn webkit_get_as_entry(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<AnyFileSystemEntry>> {
         // 1. Let store be this's DataTransfer object’s drag data store.
 
         // 2. If store’s drag data store mode is not read/write mode or read-only mode, return null and abort these steps
-        let Some((store, index)) = self.store_and_index().filter(|(store, _)| store.mode() != PROTECTED) else {
+        let Some((store, index)) = self
+            .store_and_index()
+            .filter(|(store, _)| store.mode() != Mode::Protected)
+        else {
             return Ok(None);
         };
 
@@ -145,6 +158,6 @@ impl DataTransferItem {
         }
 
         // 5. Return a new FileSystemEntry object representing the entry.
-        Ok(Some(store.create_file_entry(index, cx.realm())))
+        Ok(Some(store.create_file_entry(cx.vm(), index, cx.realm())))
     }
 }

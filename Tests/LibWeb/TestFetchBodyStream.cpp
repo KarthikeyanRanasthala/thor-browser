@@ -9,23 +9,27 @@
 #include <AK/Time.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Timer.h>
+#include <LibFetch/Fetch/Engine/EngineEvent.h>
+#include <LibFetch/Fetch/Engine/FetchBodyDeliveryGate.h>
+#include <LibFetch/Fetch/Engine/FetchByteChannel.h>
+#include <LibFetch/Fetch/Engine/FetchEngineRecord.h>
+#include <LibFetch/Fetch/Engine/WholeBodyTransport.h>
+#include <LibFetch/Fetch/Fetching/NetworkBodyPump.h>
+#include <LibFetch/Fetch/Infrastructure/FetchParams.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibJS/Runtime/TypedArray.h>
 #include <LibTest/TestCase.h>
-#include <LibWeb/Fetch/Engine/EngineEvent.h>
-#include <LibWeb/Fetch/Engine/FetchBodyDeliveryGate.h>
-#include <LibWeb/Fetch/Engine/FetchByteChannel.h>
-#include <LibWeb/Fetch/Engine/FetchEngineRecord.h>
-#include <LibWeb/Fetch/Engine/WholeBodyTransport.h>
 #include <LibWeb/Fetch/Fetching/BodyStreamPullSource.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
+#include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
-#include <LibWeb/Fetch/Infrastructure/FetchParams.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Responses.h>
+#include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
-#include <LibWeb/Loader/LoaderConfig.h>
+#include <LibWeb/HTML/Window.h>
 #include <LibWeb/Streams/ReadableStream.h>
 #include <LibWeb/Streams/ReadableStreamDefaultReader.h>
 
@@ -35,6 +39,7 @@ using Web::Fetch::Engine::FetchByteChannel;
 using Web::Fetch::Engine::FetchByteChannelConsumerSink;
 using Web::Fetch::Engine::FetchByteChannelProducerSink;
 using Web::Fetch::Engine::Event::EndOfBody;
+using Web::Fetch::Fetching::NetworkBodyPump;
 using Web::Fetch::Infrastructure::Body;
 using Web::Fetch::Infrastructure::FetchAlgorithms;
 using Web::Fetch::Infrastructure::FetchParams;
@@ -55,15 +60,13 @@ class RecordingReadRequest final : public Web::Streams::ReadRequest {
     GC_DECLARE_ALLOCATOR(RecordingReadRequest);
 
 public:
-    virtual void on_chunk(JS::Value chunk) override
+    virtual void on_chunk(Optional<ByteBuffer> bytes) override
     {
-        auto& array = as<JS::Uint8Array>(chunk.as_object());
-        auto record = JS::make_typed_array_with_buffer_witness_record(array, JS::ArrayBuffer::Order::SeqCst);
-        m_chunk = MUST(array.viewed_array_buffer()->copy_to_byte_buffer(array.byte_offset(), JS::typed_array_byte_length(record)));
+        m_chunk = bytes.release_value();
         m_chunk_received = true;
     }
     virtual void on_close() override { m_closed = true; }
-    virtual void on_error(JS::Value) override { m_errored = true; }
+    virtual void on_error(Web::Streams::StreamError) override { m_errored = true; }
 
     bool settled() const { return m_chunk_received || m_closed || m_errored; }
     StringView chunk() const { return m_chunk_received ? StringView { m_chunk } : "<no chunk>"sv; }
@@ -83,20 +86,20 @@ NonnullRefPtr<FetchParams> create_sync_xhr_fetch_params(Web::Fetch::Infrastructu
     auto algorithms = FetchAlgorithms::create(FetchAlgorithms::Input { Web::Fetch::Engine::BodyIntent::SyncAccumulate });
     auto request = Web::Fetch::Infrastructure::Request::create();
     auto timing_info = Web::Fetch::Infrastructure::FetchTimingInfo::create();
-    return FetchParams::create(controller, move(request), algorithms, move(timing_info), Web::current_loader_config());
+    return controller.create_fetch_params(move(request), algorithms, move(timing_info), Web::current_loader_config());
 }
 
 struct BodyStreamHarness {
     BodyStreamHarness()
-        : realm(create_test_document()->relevant_settings_object().realm())
-        , execution_context(*realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes)
+        : settings(create_test_document()->relevant_settings_object())
+        , execution_context(*settings, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes)
     {
     }
 
     void create_stream(FetchByteChannel::Watermarks watermarks = { .low = 16, .high = 64 })
     {
         channel = FetchByteChannel::create(watermarks, adopt_ref(*new IgnoringProducerSink));
-        body = Web::Fetch::Fetching::create_body_from_channel(*realm, fetch_controller, *channel);
+        body = Web::Fetch::Fetching::create_body_from_channel(Web::Streams::ReadableStream::create(*settings), fetch_controller, *channel);
         stream = body->stream();
     }
 
@@ -111,12 +114,12 @@ struct BodyStreamHarness {
     {
         if (!reader)
             reader = MUST(stream->get_a_reader());
-        auto request = realm->heap().allocate<RecordingReadRequest>();
+        auto request = GC::Heap::the().allocate<RecordingReadRequest>();
         reader->read_a_chunk(*request);
         if (!request->settled()) {
             auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(10), [] { });
             deadline->start();
-            Web::HTML::main_thread_event_loop().spin_until(GC::create_function(realm->heap(), GC::captures(request, deadline->make_weak_ptr<Core::Timer>()), [](auto& request, auto& deadline) {
+            Web::HTML::main_thread_event_loop().spin_until(GC::create_function(GC::Heap::the(), GC::captures(request, deadline->make_weak_ptr<Core::Timer>()), [](auto& request, auto& deadline) {
                 return request->settled() || !deadline || !deadline->is_active();
             }));
         }
@@ -130,7 +133,7 @@ struct BodyStreamHarness {
             Core::EventLoop::current().pump(Core::EventLoop::WaitMode::PollForEvents);
     }
 
-    GC::Ref<JS::Realm> realm;
+    GC::Ref<Web::HTML::EnvironmentSettingsObject> settings;
     Web::HTML::TemporaryExecutionContext execution_context;
     RefPtr<FetchParams const> fetch_params;
     GC::Ptr<Web::Fetch::Infrastructure::FetchController> fetch_controller;
@@ -248,7 +251,7 @@ TEST_CASE(bytes_reach_a_stream_while_the_event_loop_is_paused)
     Core::EventLoop event_loop;
     install_font_plugin();
     BodyStreamHarness harness;
-    auto& controller_registry = static_cast<Web::HTML::Agent&>(*harness.realm->vm().agent()).fetch_controller_registry;
+    auto& controller_registry = Web::HTML::surrounding_agent().fetch_controller_registry;
     harness.fetch_controller = Web::Fetch::Infrastructure::FetchController::create(controller_registry);
     harness.fetch_params = create_sync_xhr_fetch_params(*harness.fetch_controller);
     auto pause = Web::HTML::main_thread_event_loop().pause(Web::HTML::EventLoop::UpdateTheRendering::No);
@@ -273,7 +276,7 @@ TEST_CASE(sniffing_waits_for_the_resource_header_and_leaves_it_in_the_channel)
     install_font_plugin();
     BodyStreamHarness harness;
     harness.create_stream({ .low = 2 * KiB, .high = 4 * KiB });
-    auto& heap = harness.realm->heap();
+    auto& heap = GC::Heap::the();
 
     auto waiter = make_ref_counted<SniffWaiter>();
     harness.body->wait_for_sniff_bytes(waiter->callback(heap));
@@ -302,7 +305,7 @@ TEST_CASE(sniffing_a_body_set_up_during_a_pause_waits_for_the_resource_header)
     Core::EventLoop event_loop;
     install_font_plugin();
     BodyStreamHarness harness;
-    auto& heap = harness.realm->heap();
+    auto& heap = GC::Heap::the();
     auto whole_body = make_bytes(2000, 0);
     {
         auto pause = Web::HTML::main_thread_event_loop().pause(Web::HTML::EventLoop::UpdateTheRendering::No);
@@ -335,7 +338,7 @@ TEST_CASE(sniffing_a_body_that_ends_short_gives_all_of_it)
     install_font_plugin();
     BodyStreamHarness harness;
     harness.create_stream({ .low = 2 * KiB, .high = 4 * KiB });
-    auto& heap = harness.realm->heap();
+    auto& heap = GC::Heap::the();
 
     auto waiter = make_ref_counted<SniffWaiter>();
     harness.body->wait_for_sniff_bytes(waiter->callback(heap));
@@ -355,7 +358,7 @@ TEST_CASE(sniffing_a_body_that_errors_fails)
     install_font_plugin();
     BodyStreamHarness harness;
     harness.create_stream({ .low = 2 * KiB, .high = 4 * KiB });
-    auto& heap = harness.realm->heap();
+    auto& heap = GC::Heap::the();
 
     auto waiter = make_ref_counted<SniffWaiter>();
     harness.body->wait_for_sniff_bytes(waiter->callback(heap));
@@ -366,6 +369,7 @@ TEST_CASE(sniffing_a_body_that_errors_fails)
     wait_for_wake(heap, waiter);
     EXPECT_EQ(waiter->wake_count, 1u);
     EXPECT(waiter->outcome == Body::SniffOutcome::Failed);
+    EXPECT_EQ(waiter->bytes.bytes(), "partial"sv.bytes());
 }
 
 TEST_CASE(sniffing_keeps_a_complete_header_through_a_later_error)
@@ -374,7 +378,7 @@ TEST_CASE(sniffing_keeps_a_complete_header_through_a_later_error)
     install_font_plugin();
     BodyStreamHarness harness;
     harness.create_stream({ .low = 2 * KiB, .high = 4 * KiB });
-    auto& heap = harness.realm->heap();
+    auto& heap = GC::Heap::the();
 
     auto waiter = make_ref_counted<SniffWaiter>();
     harness.body->wait_for_sniff_bytes(waiter->callback(heap));
@@ -401,7 +405,7 @@ static void check_a_channel_ending_fails_the_sniff_once(size_t written_byte_coun
     install_font_plugin();
     BodyStreamHarness harness;
     harness.create_stream({ .low = 2 * KiB, .high = 4 * KiB });
-    auto& heap = harness.realm->heap();
+    auto& heap = GC::Heap::the();
 
     auto waiter = make_ref_counted<SniffWaiter>();
     harness.body->wait_for_sniff_bytes(waiter->callback(heap));
@@ -442,10 +446,10 @@ TEST_CASE(a_body_over_bytes_sniffs_at_once)
     Core::EventLoop event_loop;
     install_font_plugin();
     BodyStreamHarness harness;
-    auto& heap = harness.realm->heap();
+    auto& heap = GC::Heap::the();
 
     auto bytes = make_bytes(2000, 0);
-    auto body = Body::create_over_bytes(*harness.realm, bytes);
+    auto body = Body::create_over_bytes(Web::Streams::ReadableStream::create(*harness.settings), bytes);
     auto sniff_bytes = body->sniff_bytes_if_available();
     EXPECT(sniff_bytes.has_value());
     EXPECT_EQ(sniff_bytes->bytes, bytes.bytes().trim(MAX_SNIFF_BYTES));
@@ -500,13 +504,9 @@ TEST_CASE(stopping_a_whole_body_transport_cancels_its_channel_ends_its_load_and_
     EXPECT_EQ(reader->wake_count, 1u);
 }
 
-static EndOfBody end_of_body(DeliveryId delivery_id, u64 encoded_body_size, u64 decoded_body_size, double end_time)
+static EndOfBody end_of_body(DeliveryId delivery_id, double end_time)
 {
-    return {
-        .delivery_id = delivery_id,
-        .final_sizes = { .encoded_body_size = encoded_body_size, .decoded_body_size = decoded_body_size },
-        .end_time = end_time,
-    };
+    return { .delivery_id = delivery_id, .end_time = end_time };
 }
 
 TEST_CASE(the_end_of_a_body_runs_only_the_steps_awaited_for_its_delivery)
@@ -514,62 +514,101 @@ TEST_CASE(the_end_of_a_body_runs_only_the_steps_awaited_for_its_delivery)
     Core::EventLoop event_loop;
     install_font_plugin();
     BodyStreamHarness harness;
-    auto& heap = harness.realm->heap();
-    auto& controller_registry = static_cast<Web::HTML::Agent&>(*harness.realm->vm().agent()).fetch_controller_registry;
+    auto& heap = GC::Heap::the();
+    auto& controller_registry = Web::HTML::surrounding_agent().fetch_controller_registry;
     auto controller = Web::Fetch::Infrastructure::FetchController::create(controller_registry);
-    auto earlier = Response::create();
-    auto later = Response::create();
 
     // A later delivery's steps replace an earlier delivery's, and run once, given the body's end time.
     auto earlier_runs = make_ref_counted<SharedValue<size_t>>();
     auto later_end_times = make_ref_counted<SharedValue<Vector<double>>>();
-    controller->when_body_ends(DeliveryId(1), earlier, GC::create_function(heap, GC::captures(earlier_runs), [](auto& earlier_runs, double) { ++earlier_runs->value; }));
-    controller->when_body_ends(DeliveryId(2), later, GC::create_function(heap, GC::captures(later_end_times), [](auto& later_end_times, double end_time) { later_end_times->value.append(end_time); }));
-    controller->did_end_body(end_of_body(DeliveryId(1), 10, 20, 30));
+    controller->when_body_ends(DeliveryId(1), GC::create_function(heap, GC::captures(earlier_runs), [](auto& earlier_runs, double) { ++earlier_runs->value; }));
+    controller->when_body_ends(DeliveryId(2), GC::create_function(heap, GC::captures(later_end_times), [](auto& later_end_times, double end_time) { later_end_times->value.append(end_time); }));
+    controller->did_end_body(end_of_body(DeliveryId(1), 30));
     EXPECT_EQ(earlier_runs->value, 0u);
     EXPECT(later_end_times->value.is_empty());
-    EXPECT_EQ(earlier->body_info().encoded_size, 0u);
-    controller->did_end_body(end_of_body(DeliveryId(2), 40, 50, 60));
-    controller->did_end_body(end_of_body(DeliveryId(2), 70, 80, 90));
+    controller->did_end_body(end_of_body(DeliveryId(2), 60));
+    controller->did_end_body(end_of_body(DeliveryId(2), 90));
     EXPECT_EQ(later_end_times->value, (Vector<double> { 60 }));
-    EXPECT_EQ(later->body_info().encoded_size, 40u);
-    EXPECT_EQ(later->body_info().decoded_size, 50u);
 
-    // A stopped fetch runs no awaited steps and records no sizes.
-    controller->when_body_ends(DeliveryId(3), earlier, GC::create_function(heap, GC::captures(earlier_runs), [](auto& earlier_runs, double) { ++earlier_runs->value; }));
+    // A stopped fetch runs no awaited steps.
+    controller->when_body_ends(DeliveryId(3), GC::create_function(heap, GC::captures(earlier_runs), [](auto& earlier_runs, double) { ++earlier_runs->value; }));
     controller->stop_fetch();
-    controller->did_end_body(end_of_body(DeliveryId(3), 10, 20, 30));
+    controller->did_end_body(end_of_body(DeliveryId(3), 30));
     EXPECT_EQ(earlier_runs->value, 0u);
-    EXPECT_EQ(earlier->body_info().encoded_size, 0u);
 }
 
-TEST_CASE(the_end_of_a_body_without_steps_records_its_sizes)
+namespace {
+
+// The sizes of a response's body as the end of the body reached the fetch's agent.
+struct BodySizesAtItsEnd : RefCounted<BodySizesAtItsEnd> {
+    Vector<Response::BodyInfo> sizes;
+};
+
+class BodySizesRecordingEventSink final : public Web::Fetch::Engine::EngineEventSink {
+public:
+    BodySizesRecordingEventSink(NonnullRefPtr<Response const> response, NonnullRefPtr<BodySizesAtItsEnd> recorded)
+        : m_response(move(response))
+        , m_recorded(move(recorded))
+    {
+    }
+
+    virtual void handle_event(Web::Fetch::Engine::EngineEvent event) override
+    {
+        if (event.has<EndOfBody>())
+            m_recorded->sizes.append(m_response->body_info());
+    }
+
+private:
+    NonnullRefPtr<Response const> m_response;
+    NonnullRefPtr<BodySizesAtItsEnd> m_recorded;
+};
+
+}
+
+TEST_CASE(a_body_records_its_sizes_in_its_response_before_its_end_reaches_the_agent)
 {
     Core::EventLoop event_loop;
     install_font_plugin();
     BodyStreamHarness harness;
-    auto& controller_registry = static_cast<Web::HTML::Agent&>(*harness.realm->vm().agent()).fetch_controller_registry;
+    auto& controller_registry = Web::HTML::surrounding_agent().fetch_controller_registry;
     auto controller = Web::Fetch::Infrastructure::FetchController::create(controller_registry);
+    auto fetch_params = create_sync_xhr_fetch_params(*controller);
     auto response = Response::create();
+    auto recorded = make_ref_counted<BodySizesAtItsEnd>();
 
-    controller->when_body_ends(DeliveryId(1), response, nullptr);
-    controller->did_end_body(end_of_body(DeliveryId(1), 10, 20, 30));
-    EXPECT_EQ(response->body_info().encoded_size, 10u);
-    EXPECT_EQ(response->body_info().decoded_size, 20u);
+    Web::Fetch::Engine::FetchEngineRecords records { make<Web::Fetch::Engine::FetchEngineRecords::Agent>() };
+    auto record = records.start(Web::Fetch::Engine::FetchId { 1 }, make<BodySizesRecordingEventSink>(response, recorded), Web::Fetch::Engine::NetworkActivityObservers::create());
+    fetch_params->set_engine_record(*record);
+
+    auto pump = NetworkBodyPump::create(fetch_params.ptr(), FetchBodyDeliveryGate::NavigationHold::None);
+    pump->set_response(response);
+    record->deliver_body(*pump->channel());
+    VERIFY(pump->channel()->delivery_id().has_value());
+    pump->handle_network_data(Requests::ResponseData::from_bytes("body"sv.bytes()));
+    pump->handle_network_complete(3);
+
+    EXPECT_EQ(recorded->sizes.size(), 1u);
+    if (recorded->sizes.size() != 1)
+        return;
+    EXPECT_EQ(recorded->sizes[0].encoded_size, 3u);
+    EXPECT_EQ(recorded->sizes[0].decoded_size, 4u);
 }
 
-TEST_CASE(an_awaited_end_of_body_does_not_keep_its_response)
+TEST_CASE(cancelling_an_incremental_read_from_outside_any_script_closes_the_stream)
 {
     Core::EventLoop event_loop;
     install_font_plugin();
-    BodyStreamHarness harness;
-    auto& controller_registry = static_cast<Web::HTML::Agent&>(*harness.realm->vm().agent()).fetch_controller_registry;
-    auto controller = Web::Fetch::Infrastructure::FetchController::create(controller_registry);
-    RefPtr<Response> response = Response::create();
-    auto weak_response = response->make_weak_ptr<Response>();
+    auto& settings = create_test_document()->relevant_settings_object();
+    GC::Ptr<Web::Streams::ReadableStream> stream;
+    GC::Ptr<Web::Streams::ReadableStreamDefaultReader> reader;
+    {
+        Web::HTML::TemporaryExecutionContext execution_context { settings, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+        auto channel = FetchByteChannel::create({ .low = 16, .high = 64 }, adopt_ref(*new IgnoringProducerSink));
+        auto body = Web::Fetch::Fetching::create_body_from_channel(Web::Streams::ReadableStream::create(settings), nullptr, *channel);
+        stream = body->stream();
+        reader = MUST(stream->get_a_reader());
+    }
 
-    controller->when_body_ends(DeliveryId(1), *response, nullptr);
-    response = nullptr;
-    EXPECT(!weak_response.strong_ref());
-    controller->did_end_body(end_of_body(DeliveryId(1), 10, 20, 30));
+    Web::Fetch::Infrastructure::cancel_incremental_read(*reader);
+    EXPECT(stream->is_closed());
 }

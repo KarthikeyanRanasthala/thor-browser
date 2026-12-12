@@ -11,6 +11,7 @@
 #include <AK/HashMap.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
+#include <AK/Variant.h>
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
 #include <LibCompositing/Types.h>
@@ -22,6 +23,7 @@
 #include <LibWebView/TabPerformanceStats.h>
 #include <UI/Qt/FindInPageWidget.h>
 #include <UI/Qt/LocationEdit.h>
+#include <UI/Qt/PasskeyPopover.h>
 #include <UI/Qt/PermissionPromptPopover.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/WebContentView.h>
@@ -50,6 +52,7 @@ class BrowserWindow;
 enum class ChromeIcon;
 class JavaScriptDialog;
 class MessagePopover;
+class PastePopover;
 
 class HyperlinkLabel final : public QLabel {
 public:
@@ -62,15 +65,20 @@ public:
     }
 };
 
-// What a restored tab shows until it's selected: It has no view, and so no WebContent process, until then.
+// What a tab that waits to load shows until it loads, such as a restored tab, or one of many tabs that the user opened
+// in the background: It has no view, and so no WebContent process, until then.
 struct DeferredTab {
-    SessionTabId session_tab_id { 0 };
+    // NB: A tab that the user just opened has no ID yet, as the window registers the tab with the session store.
+    Optional<SessionTabId> session_tab_id;
     URL::URL url;
     QString title;
     QIcon favicon;
     // The history of a discarded tab, which it restores once it is selected, and the state the Hub keeps for it.
     Optional<WebView::SessionHistorySnapshot> history;
     Optional<u64> discarded_tab_state_id;
+    // A tab that the user just opened has no history yet, so it goes to its URL, or starts the navigation that opened
+    // it, instead.
+    Variant<Empty, URL::URL, Web::HTML::PreparedNavigationDescriptor> first_load;
 };
 
 class Popover;
@@ -127,7 +135,8 @@ public:
     void cancel_window_close_preflight();
     Function<void()> prepare_for_window_close();
 
-    QIcon const& favicon() const { return m_favicon; }
+    QIcon favicon() const;
+    QIcon favicon_on_panel() const;
     QIcon tab_icon() const;
     bool is_loading() const { return m_is_loading; }
     // Whether the page being loaded has yet to respond.
@@ -135,7 +144,7 @@ public:
     // How strongly the tab's loading ring shows: fully while the tab loads, then fading out once it has loaded.
     qreal loading_ring_opacity() const;
     // How far the favicon has shrunk to sit inside the loading ring: it shrinks as the tab starts loading, and grows back
-    // as the ring fades out.
+    // as the ring fades out. The favicon of a tab that isn't loaded sits shrunk inside its dashed ring.
     qreal loading_favicon_shrink() const;
     // A tab in the background whose title changes after it has loaded has news, until it is selected.
     bool needs_attention() const { return m_needs_attention; }
@@ -154,6 +163,9 @@ public:
 
     void enter_report_review(Tab* tab_to_activate_on_close, Optional<QString> title = {});
     bool is_in_report_review() const { return m_report_review_navigation_listener.has_value(); }
+    // Whether the UI lets the tab be discarded, as a tab that reviews a report would lose the report, which only its page
+    // holds, and one with an unfinished edit of its address would lose the edit.
+    bool may_be_discarded() const { return is_loaded() && !m_is_pinned && !is_in_report_review() && !location_edit_with_parked_editing() && m_session_tab_id.has_value(); }
     // Another tab stands in for one that was discarded, and takes its place wherever this tab refers to it.
     void did_replace_tab(Tab const& old_tab, Tab& new_tab);
 
@@ -180,10 +192,11 @@ public slots:
     LocationEdit* location_edit_with_parked_editing() const { return is_loaded() && m_location_edit->has_parked_editing_session() ? m_location_edit : nullptr; }
 
 signals:
+    void url_changed();
     void title_changed(int id, QString const&);
     void favicon_changed(int id, QIcon const&);
     void audio_state_changed(int id);
-    void microphone_in_use_changed();
+    void capture_in_use_changed();
     void loading_changed();
     void performance_stats_changed();
     void loaded();
@@ -209,13 +222,13 @@ private:
     void show_zoom_popover(QAction& zoom_level);
     void show_translation_menu();
 
-    void recreate_location_edit_icons();
     void update_chrome_style();
     void update_tab_title();
     void leave_report_review();
     void position_private_session_popover();
     QWidget& site_settings_anchor() const;
     void update_permission_prompts();
+    PasskeyPopover& passkey_popover();
     void hide_hover_label();
     bool hover_text_belongs_on_right(QPoint pointer) const;
     QImage render_hover_text(QString const&) const;
@@ -225,12 +238,12 @@ private:
     void set_screen_wake_lock_state(Web::ScreenWakeLockState);
 
     QPointer<MessagePopover> m_private_session_popover;
+    QPointer<PastePopover> m_paste_popover;
     QPointer<SiteSettingsPopover> m_site_settings_popover;
     // The site the open popover shows, which its changes apply to whatever the tab shows by then.
     Optional<URL::Origin> m_site_settings_popover_origin;
     QTimer* m_content_blocking_update_timer { nullptr };
     QPointer<Popover> m_zoom_popover;
-    QPointer<QAction> m_translate_action;
     QPointer<QMenu> m_translation_menu;
     QPointer<BookmarkPopover> m_bookmark_popover;
     QPointer<Tab> m_tab_to_activate_on_close;
@@ -253,6 +266,9 @@ private:
     bool m_is_loading { false };
     bool m_needs_attention { false };
     bool m_is_waiting_for_response { false };
+    // A tab that was not loaded keeps its favicon shrunk until its first load ends, as the loading ring takes the place
+    // of the dashed ring.
+    bool m_favicon_shrunk_until_loaded { false };
     QElapsedTimer m_load_started_clock;
     QElapsedTimer m_load_finished_clock;
     bool m_has_had_real_size { false };
@@ -272,6 +288,7 @@ private:
     QPointer<QFileDialog> m_file_picker_dialog;
     QPointer<QMessageBox> m_external_url_confirmation_dialog;
     PermissionPromptQueue m_permission_prompts;
+    QPointer<PasskeyPopover> m_passkey_popover;
 
     bool m_suppress_javascript_dialogs_until_navigation { false };
     // The dialogs the current document has shown, and whether the user stopped it from showing more.

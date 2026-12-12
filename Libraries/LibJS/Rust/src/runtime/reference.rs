@@ -50,7 +50,7 @@ pub struct Reference {
 
 // SAFETY: Visits the base, the name and the this value, as Reference::visit_edges does.
 unsafe impl Trace for Reference {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         match self.base_type {
             BaseType::Value => self.base_value.trace(visitor),
             BaseType::Environment => self.base_environment.trace(visitor),
@@ -219,8 +219,17 @@ impl Reference {
         // 4. If IsUnresolvableReference(V) is true, then
         if self.is_unresolvable() {
             // a. If V.[[Strict]] is true, throw a ReferenceError exception.
+            // AD-HOC: Other engines store the value if the global object has the property by then. Microsoft Entra
+            //         relies on that: https://github.com/LadybirdBrowser/ladybird/issues/17687
+            //         A broader change to the spec is proposed, but not agreed on yet:
+            //         https://github.com/tc39/ecma262/pull/2205
             if self.strict == Strict::Yes {
-                return self.throw_reference_error(vm);
+                let global_object_record = vm
+                    .current_realm()
+                    .expect("a value is put in a realm")
+                    .global_environment()
+                    .object_record();
+                return global_object_record.set_mutable_binding(vm, self.name().as_string(), value, true);
             }
 
             // b. Let globalObj be GetGlobalObject().

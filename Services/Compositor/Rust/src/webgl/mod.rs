@@ -28,12 +28,12 @@ use libcompositing_rust::webgl::wire::{HEADER_SIZE, read_header};
 use libcompositing_rust::webgl::{ImageSource, SHARED_DATA_REGION_OFFSET};
 use libgfx_rust::{IntRect, IntSize};
 
-use self::custom::{clear_buffer_to_default_values, supported_extensions};
+use self::custom::{clear_buffer_to_default_values, reading_the_resolved_drawing_buffer, supported_extensions};
 use self::gl::GlFunctions;
-use self::gl_constants::GL_MAP_READ_BIT;
+use self::gl_constants::{GL_MAP_READ_BIT, GL_OUT_OF_MEMORY};
 use self::host::{ContextOptions, DefaultBuffers, MappedMemory, PresentOutcome, WebGLHost};
 use self::object_map::ObjectMap;
-use self::replay::{PayloadInSharedMemory, ReplayError, Replayer, only_gl_reads_the_data_of};
+use self::replay::{PayloadInSharedMemory, ReplayError, Replayer, has_only_pixel_data};
 use crate::host::WebContentClientId;
 
 const MAX_DRAWING_BUFFER_DIMENSION: i32 = 16384;
@@ -41,8 +41,8 @@ const MAX_DRAWING_BUFFER_DIMENSION: i32 = 16384;
 /// A copy of what is replayed that holds more than this is not kept for the next message.
 const MAX_KEPT_SCRATCH_SIZE: usize = 1024 * 1024;
 
-/// A record with a payload this big, which holds data that only GL reads, is replayed where WebContent wrote it rather
-/// than copied.
+/// A record with a payload this big, which holds only the values of pixels, is replayed where WebContent wrote it
+/// rather than copied.
 const SMALLEST_PAYLOAD_REPLAYED_IN_PLACE: usize = 16 * 1024;
 
 pub struct CreatedContext {
@@ -58,6 +58,10 @@ pub struct ReadPixelsResult {
 
 struct WebGLContext {
     webgl2: bool,
+    /// Whether the drawing buffer has an alpha channel (WebGLContextAttributes.alpha).
+    alpha: bool,
+    /// The color mask that the page set, which GL does not have while an opaque drawing buffer is bound for drawing.
+    page_color_mask: [u8; 4],
     objects: ObjectMap,
     command_buffer: Option<Box<dyn MappedMemory>>,
     /// A drawing buffer that is not preserved is cleared before the next command that draws or reads after the frame
@@ -70,9 +74,11 @@ struct WebGLContext {
 }
 
 impl WebGLContext {
-    fn new(webgl2: bool) -> Self {
+    fn new(webgl2: bool, alpha: bool) -> Self {
         Self {
             webgl2,
+            alpha,
+            page_color_mask: [1, 1, 1, 1],
             objects: ObjectMap::default(),
             command_buffer: None,
             needs_clear_before_next_frame: false,
@@ -89,21 +95,35 @@ impl WebGLContext {
 }
 
 /// Copies bytes that WebContent can write while they are replayed into the scratch, which keeps the data of the records
-/// as aligned as WebContent wrote it, and answers the copy.
+/// as aligned as WebContent wrote it, and returns the copy, or nothing when the scratch cannot grow.
 ///
 /// # Safety
 ///
 /// `bytes` is valid for reads of `size` bytes.
-unsafe fn copy_to_scratch(scratch: &mut Vec<u64>, bytes: *const u8, size: usize) -> &[u8] {
+unsafe fn copy_to_scratch(scratch: &mut Vec<u64>, bytes: *const u8, size: usize) -> Option<&[u8]> {
+    let words = size.div_ceil(size_of::<u64>());
     scratch.clear();
-    scratch.resize(size.div_ceil(size_of::<u64>()), 0);
-    // SAFETY: The caller passes as many readable bytes, and the scratch has room for them.
+    scratch.try_reserve_exact(words).ok()?;
+    // SAFETY: The caller passes as many readable bytes, and the scratch has room for them. The last word is zeroed
+    //         before the copy, so every word up to the new length is initialized.
     unsafe {
+        if let Some(last_word) = words.checked_sub(1) {
+            scratch.as_mut_ptr().add(last_word).write(0);
+        }
         core::ptr::copy_nonoverlapping(bytes, scratch.as_mut_ptr().cast::<u8>(), size);
-        ak::slice_from_raw_parts(scratch.as_ptr().cast::<u8>(), size)
+        scratch.set_len(words);
+        Some(ak::slice_from_raw_parts(scratch.as_ptr().cast::<u8>(), size))
     }
 }
 
+fn stash_out_of_memory_error<H: WebGLHost>(replayer: &mut Replayer<'_, H>) {
+    if !replayer.stashed_errors.contains(&GL_OUT_OF_MEMORY) {
+        replayer.stashed_errors.push(GL_OUT_OF_MEMORY);
+    }
+}
+
+/// Returns false when the records could not be copied.
+///
 /// # Safety
 ///
 /// `commands` is valid for reads of the bytes of `records`.
@@ -112,17 +132,22 @@ unsafe fn replay_copied_records<H: WebGLHost>(
     scratch: &mut Vec<u64>,
     commands: *const u8,
     records: Range<usize>,
-) -> Result<(), ReplayError> {
+) -> Result<bool, ReplayError> {
     if records.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     // SAFETY: Guaranteed by the caller.
-    let copy = unsafe { copy_to_scratch(scratch, commands.add(records.start), records.len()) };
-    replayer.replay_commands(copy)
+    let Some(copy) = (unsafe { copy_to_scratch(scratch, commands.add(records.start), records.len()) }) else {
+        stash_out_of_memory_error(replayer);
+        return Ok(false);
+    };
+    replayer.replay_commands(copy)?;
+    Ok(true)
 }
 
 /// Replays records that WebContent can write while they are replayed. Runs of records are copied before they are
-/// replayed, and a record with a large payload that only GL reads is replayed where it is, with only its struct copied.
+/// replayed, and a record with a large payload of only pixel values is replayed where it is, with only its struct
+/// copied. Records that cannot be copied end the replay.
 ///
 /// # Safety
 ///
@@ -147,15 +172,21 @@ unsafe fn replay_records_in_shared_memory<H: WebGLHost>(
             break;
         }
         let command_type = CommandType::from_number(type_number).filter(|&command_type| {
-            payload_size >= SMALLEST_PAYLOAD_REPLAYED_IN_PLACE && only_gl_reads_the_data_of(command_type)
+            payload_size >= SMALLEST_PAYLOAD_REPLAYED_IN_PLACE && has_only_pixel_data(command_type)
         });
         if let Some(command_type) = command_type {
             // SAFETY: Guaranteed by the caller.
-            unsafe { replay_copied_records(replayer, scratch, commands, copied_records_start..offset)? };
+            if !unsafe { replay_copied_records(replayer, scratch, commands, copied_records_start..offset)? } {
+                return Ok(());
+            }
             // SAFETY: The payload lies inside the records.
             let payload = unsafe { commands.add(payload_start) };
             // SAFETY: As above.
-            let struct_bytes = unsafe { copy_to_scratch(scratch, payload, payload_size.min(MAX_COMMAND_STRUCT_SIZE)) };
+            let struct_size = payload_size.min(MAX_COMMAND_STRUCT_SIZE);
+            let Some(struct_bytes) = (unsafe { copy_to_scratch(scratch, payload, struct_size) }) else {
+                stash_out_of_memory_error(replayer);
+                return Ok(());
+            };
             replayer.payload_in_shared_memory = Some(PayloadInSharedMemory {
                 start: payload,
                 size: payload_size,
@@ -168,7 +199,8 @@ unsafe fn replay_records_in_shared_memory<H: WebGLHost>(
         offset = payload_start + payload_size;
     }
     // SAFETY: Guaranteed by the caller.
-    unsafe { replay_copied_records(replayer, scratch, commands, copied_records_start..size) }
+    unsafe { replay_copied_records(replayer, scratch, commands, copied_records_start..size)? };
+    Ok(())
 }
 
 #[derive(Default)]
@@ -223,19 +255,23 @@ impl WebGLContexts {
             match unsafe { GlFunctions::load(|name| host.gl_proc_address(name)) } {
                 Ok(gl) => self.gl = Some(Box::new(gl)),
                 Err(missing_function) => {
-                    eprintln!("Compositor: Cannot replay WebGL without {missing_function:?}");
+                    ak::warnln!("Compositor: Cannot replay WebGL without {missing_function:?}");
                     host.destroy_webgl_context(client, canvas_id);
                     return None;
                 }
             }
         }
         let gl = self.gl.as_deref().expect("the GL functions are loaded");
-        host.make_webgl_context_current(client, canvas_id);
+        let defaults = host.make_webgl_context_current(client, canvas_id);
+        // NB: GL zeroes a new drawing buffer, which one without an alpha channel would show as transparent.
+        if !options.alpha {
+            clear_buffer_to_default_values(gl, options.webgl2, options.alpha, defaults);
+        }
         let supported_extensions = supported_extensions(gl);
         self.clients
             .entry(client)
             .or_default()
-            .insert(canvas_id, WebGLContext::new(options.webgl2));
+            .insert(canvas_id, WebGLContext::new(options.webgl2, options.alpha));
         Some(CreatedContext {
             canvas_id,
             supported_extensions,
@@ -293,9 +329,13 @@ impl WebGLContexts {
             objects: &mut context.objects,
             stashed_errors: &mut context.stashed_errors,
             defaults,
+            alpha: context.alpha,
+            page_color_mask: &mut context.page_color_mask,
             image_sources,
             payload_in_shared_memory: None,
         };
+        // NB: This also masks the alpha of a new context's drawing buffer before the page first draws to it.
+        replayer.keep_drawing_buffer_opaque();
         commands(&mut replayer)
     }
 
@@ -382,7 +422,11 @@ impl WebGLContexts {
         let (context, gl) = self.context_and_gl(client, canvas_id)?;
         let mut scratch = core::mem::take(&mut context.scratch);
         // SAFETY: The request is readable.
-        let request = unsafe { copy_to_scratch(&mut scratch, request.as_ptr(), request.len()) };
+        let Some(request) = (unsafe { copy_to_scratch(&mut scratch, request.as_ptr(), request.len()) }) else {
+            return Err(ReplayError(
+                "WebContent sent a WebGL synchronous call too large to copy",
+            ));
+        };
         let mut reply = Vec::new();
         let result = Self::replay(context, gl, host, client, canvas_id, &[], |replayer| {
             reply = replayer.handle_sync_request(request)?;
@@ -398,14 +442,15 @@ impl WebGLContexts {
         client: WebContentClientId,
         canvas_id: CanvasId,
         preserve_drawing_buffer: bool,
-    ) -> Result<(), ReplayError> {
+    ) -> Result<bool, ReplayError> {
         let (context, _) = self.context_and_gl(client, canvas_id)?;
-        match host.present_webgl_context(
+        let outcome = host.present_webgl_context(
             client,
             canvas_id,
             preserve_drawing_buffer,
             context.needs_clear_before_next_frame,
-        ) {
+        );
+        match outcome {
             PresentOutcome::Presented => {
                 if !preserve_drawing_buffer {
                     context.needs_clear_before_next_frame = true;
@@ -413,10 +458,10 @@ impl WebGLContexts {
             }
             PresentOutcome::ShowedPresentedFrame => {}
             PresentOutcome::NoDrawingBuffer => {
-                eprintln!("Compositor: Cannot present a WebGL context without a drawing buffer");
+                ak::warnln!("Compositor: Cannot present a WebGL context without a drawing buffer");
             }
         }
-        Ok(())
+        Ok(outcome == PresentOutcome::Presented)
     }
 
     /// A context that is gone already is left alone.
@@ -425,7 +470,7 @@ impl WebGLContexts {
             return;
         };
         let defaults = host.make_webgl_context_current(client, canvas_id);
-        clear_buffer_to_default_values(gl, context.webgl2, defaults);
+        clear_buffer_to_default_values(gl, context.webgl2, context.alpha, defaults);
         context.needs_clear_before_next_frame = false;
     }
 
@@ -455,7 +500,7 @@ impl WebGLContexts {
         };
         let destination = pixels.map_or(core::ptr::null_mut(), |pixels| pixels.as_mut_ptr());
         // SAFETY: The context is current, and GL writes at most `buffer_size` bytes, which the mapping holds.
-        unsafe {
+        reading_the_resolved_drawing_buffer(host, client, canvas_id, gl, defaults, || unsafe {
             (gl.read_pixels_robust_angle)(
                 rect.x,
                 rect.y,
@@ -469,7 +514,7 @@ impl WebGLContexts {
                 &raw mut result.rows,
                 destination.cast(),
             );
-        }
+        });
         Ok(result)
     }
 
@@ -535,6 +580,6 @@ fn clear_drawing_buffer_if_needed(context: &mut WebGLContext, gl: &GlFunctions, 
     if !context.needs_clear_before_next_frame {
         return;
     }
-    clear_buffer_to_default_values(gl, context.webgl2, defaults);
+    clear_buffer_to_default_values(gl, context.webgl2, context.alpha, defaults);
     context.needs_clear_before_next_frame = false;
 }

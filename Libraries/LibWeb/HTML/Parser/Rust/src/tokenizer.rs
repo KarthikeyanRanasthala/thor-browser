@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use crate::code_units::CodeUnits;
@@ -18,6 +19,8 @@ use crate::token::Token;
 use crate::token::TokenPayload;
 use crate::token::TokenType;
 use ak::Utf16View;
+use ak::character_types::is_unicode_surrogate;
+use ak::unicode_utils::{decode_utf16_surrogate_pair, is_utf16_high_surrogate, is_utf16_low_surrogate};
 
 /// Tokenizer states per the WHATWG HTML spec section 13.2.5.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,7 +109,7 @@ pub enum State {
 }
 
 impl State {
-    pub(crate) fn from_ffi(value: u8) -> Option<Self> {
+    pub(crate) fn from_u8(value: u8) -> Option<Self> {
         Some(match value {
             value if value == Self::Data as u8 => Self::Data,
             value if value == Self::RCDATA as u8 => Self::RCDATA,
@@ -446,16 +449,6 @@ fn numeric_char_ref_replacement(code: u32) -> Option<u32> {
     }
 }
 
-/// Check if a code point is a Unicode surrogate.
-fn is_surrogate(c: u32) -> bool {
-    (0xD800..=0xDFFF).contains(&c)
-}
-
-#[inline]
-fn is_high_surrogate(code_unit: u16) -> bool {
-    (0xD800..=0xDBFF).contains(&code_unit)
-}
-
 /// Check if a code point is a Unicode noncharacter.
 fn is_noncharacter(c: u32) -> bool {
     (0xFDD0..=0xFDEF).contains(&c) || matches!(c & 0xFFFF, 0xFFFE | 0xFFFF)
@@ -473,6 +466,51 @@ enum TextRunStops {
     Markup,
     /// U+003C (<) and U+0026 (&).
     MarkupAndCharacterReferences,
+}
+
+#[derive(Clone, Copy)]
+pub enum CharacterReferenceContext {
+    Data,
+    Attribute,
+}
+
+/// Decode references in text supplied by another tokenizer. Only an ampersand enters the HTML state machine;
+/// literal code units, including line endings and unpaired surrogates, belong to the caller's input.
+pub fn decode_character_references(input: &[u16], context: CharacterReferenceContext) -> Cow<'_, [u16]> {
+    let ampersand = u16::from(b'&');
+    let Some(mut start) = input.iter().position(|&unit| unit == ampersand) else {
+        return Cow::Borrowed(input);
+    };
+    let mut tokenizer = HtmlTokenizer::new(input.to_vec());
+    tokenizer.return_state = match context {
+        CharacterReferenceContext::Data => State::Data,
+        CharacterReferenceContext::Attribute => State::AttributeValueUnquoted,
+    };
+    let mut output = Vec::with_capacity(input.len());
+    output.extend_from_slice(&input[..start]);
+    loop {
+        tokenizer.current_offset = start + 1;
+        tokenizer.state = State::CharacterReference;
+        let mut token = Token::default();
+        let first = tokenizer
+            .next_token_into_impl::<true>(&mut token, false, false)
+            .then_some(token);
+        for token in first.into_iter().chain(tokenizer.queued_tokens.drain(..)) {
+            debug_assert_eq!(token.token_type, TokenType::Character);
+            let character = char::from_u32(token.code_point).expect("a character reference emits scalar values");
+            output.extend_from_slice(character.encode_utf16(&mut [0; 2]));
+        }
+        output.extend(tokenizer.current_builder.as_slice().code_units());
+        tokenizer.current_builder.clear();
+
+        let remaining = &input[tokenizer.current_offset..];
+        let Some(next) = remaining.iter().position(|&unit| unit == ampersand) else {
+            output.extend_from_slice(remaining);
+            return Cow::Owned(output);
+        };
+        output.extend_from_slice(&remaining[..next]);
+        start = tokenizer.current_offset + next;
+    }
 }
 
 impl HtmlTokenizer {
@@ -654,6 +692,10 @@ impl HtmlTokenizer {
         self.input_stream_closed = true;
     }
 
+    pub fn is_input_stream_closed(&self) -> bool {
+        self.input_stream_closed
+    }
+
     pub fn set_input_stream_closed(&mut self, closed: bool) {
         self.input_stream_closed = closed;
     }
@@ -683,17 +725,16 @@ impl HtmlTokenizer {
     fn code_point_at(&self, offset: usize) -> Option<(u32, usize)> {
         let limit = self.fast_scan_limit();
         let first = self.input.get(offset)?;
-        if is_high_surrogate(first) {
+        if is_utf16_high_surrogate(first) {
             if offset + 1 < limit {
                 let second = self.input.code_unit_at(offset + 1);
-                if (0xDC00..=0xDFFF).contains(&second) {
-                    let code_point = 0x10000 + ((u32::from(first) - 0xD800) << 10) + (u32::from(second) - 0xDC00);
-                    return Some((code_point, 2));
+                if is_utf16_low_surrogate(second) {
+                    return Some((decode_utf16_surrogate_pair(first, second), 2));
                 }
             }
             return Some((0xFFFD, 1));
         }
-        if (0xDC00..=0xDFFF).contains(&first) {
+        if is_utf16_low_surrogate(first) {
             return Some((0xFFFD, 1));
         }
         Some((u32::from(first), 1))
@@ -746,7 +787,7 @@ impl HtmlTokenizer {
         let second_to_last = self.input.code_unit_at(offset - 2);
         // NB: A CR and the LF after it are consumed as one line feed, and a surrogate pair is one code point.
         let is_one_code_point = (second_to_last == 0x0D && last == 0x0A)
-            || (is_high_surrogate(second_to_last) && (0xDC00..=0xDFFF).contains(&last));
+            || (is_utf16_high_surrogate(second_to_last) && is_utf16_low_surrogate(last));
         SourceOffset::new(offset - if is_one_code_point { 2 } else { 1 })
     }
 
@@ -877,7 +918,7 @@ impl HtmlTokenizer {
         };
         debug_assert!(length > 0);
         let end_offset = start_offset + length;
-        let ends_with_surrogate_pair = (0xDC00..=0xDFFF).contains(&self.input.code_unit_at(end_offset - 1));
+        let ends_with_surrogate_pair = is_utf16_low_surrogate(self.input.code_unit_at(end_offset - 1));
         self.prev_offset = end_offset - if ends_with_surrogate_pair { 2 } else { 1 };
         self.current_offset = end_offset;
         InputRun {
@@ -1114,7 +1155,7 @@ impl HtmlTokenizer {
 
             if self.current_offset < self.input.len()
                 && (self.input.code_unit_at(self.current_offset) == 0x0D
-                    || is_high_surrogate(self.input.code_unit_at(self.current_offset)))
+                    || is_utf16_high_surrogate(self.input.code_unit_at(self.current_offset)))
                 && self.current_offset + 1 == ip
             {
                 return true;
@@ -1130,7 +1171,7 @@ impl HtmlTokenizer {
         }
 
         (self.input.code_unit_at(self.current_offset) == 0x0D
-            || is_high_surrogate(self.input.code_unit_at(self.current_offset)))
+            || is_utf16_high_surrogate(self.input.code_unit_at(self.current_offset)))
             && self.current_offset + 1 >= self.input.len()
     }
 
@@ -1188,6 +1229,15 @@ impl HtmlTokenizer {
 
     /// Puts the next token in `out`, and returns whether there was one. What `out` held before is dropped only then.
     pub fn next_token_into(&mut self, out: &mut Token, stop_at_insertion_point: bool, cdata_allowed: bool) -> bool {
+        self.next_token_into_impl::<false>(out, stop_at_insertion_point, cdata_allowed)
+    }
+
+    fn next_token_into_impl<const ONE_CHARACTER_REFERENCE: bool>(
+        &mut self,
+        out: &mut Token,
+        stop_at_insertion_point: bool,
+        cdata_allowed: bool,
+    ) -> bool {
         self.stop_at_insertion_point = stop_at_insertion_point;
         self.cdata_allowed = cdata_allowed;
 
@@ -1201,6 +1251,9 @@ impl HtmlTokenizer {
         }
 
         loop {
+            if ONE_CHARACTER_REFERENCE && (self.state == self.return_state || self.state == State::AmbiguousAmpersand) {
+                return self.take_queued_token(out);
+            }
             // Check insertion point before consuming.
             if self.should_pause_before_next_input_character() {
                 return false;
@@ -2962,18 +3015,24 @@ impl HtmlTokenizer {
                 // Hexadecimal character reference state
                 State::HexadecimalCharacterReference => match current_input_character {
                     Some(cp) if is_ascii_digit(cp) => {
-                        self.character_reference_code =
-                            self.character_reference_code.wrapping_mul(16).wrapping_add(cp - 0x30);
+                        self.character_reference_code = self
+                            .character_reference_code
+                            .saturating_mul(16)
+                            .saturating_add(cp - 0x30);
                         continue;
                     }
                     Some(cp @ 0x41..=0x46) => {
-                        self.character_reference_code =
-                            self.character_reference_code.wrapping_mul(16).wrapping_add(cp - 0x37);
+                        self.character_reference_code = self
+                            .character_reference_code
+                            .saturating_mul(16)
+                            .saturating_add(cp - 0x37);
                         continue;
                     }
                     Some(cp @ 0x61..=0x66) => {
-                        self.character_reference_code =
-                            self.character_reference_code.wrapping_mul(16).wrapping_add(cp - 0x57);
+                        self.character_reference_code = self
+                            .character_reference_code
+                            .saturating_mul(16)
+                            .saturating_add(cp - 0x57);
                         continue;
                     }
                     Some(0x3B) => {
@@ -2991,8 +3050,10 @@ impl HtmlTokenizer {
                 // Decimal character reference state
                 State::DecimalCharacterReference => match current_input_character {
                     Some(cp) if is_ascii_digit(cp) => {
-                        self.character_reference_code =
-                            self.character_reference_code.wrapping_mul(10).wrapping_add(cp - 0x30);
+                        self.character_reference_code = self
+                            .character_reference_code
+                            .saturating_mul(10)
+                            .saturating_add(cp - 0x30);
                         continue;
                     }
                     Some(0x3B) => {
@@ -3015,7 +3076,7 @@ impl HtmlTokenizer {
                     }
 
                     let code = self.character_reference_code;
-                    let code = if code == 0 || code > 0x10FFFF || is_surrogate(code) {
+                    let code = if code == 0 || code > 0x10FFFF || is_unicode_surrogate(code) {
                         0xFFFD
                     } else if is_noncharacter(code) {
                         code // parse error but keep value

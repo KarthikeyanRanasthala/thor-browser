@@ -10,21 +10,20 @@
 use crate::core::messages::{MessagesFromControl, MessagesFromPresentation, MessagesFromWebContent};
 use crate::core::presenting::{GpuBackend, PresentationCapabilities};
 use crate::core::{CompositorCore, ContextOwnerCheckResult};
-use crate::host::{FfiCompositorCoreHost, Host, PresentationId, WebContentClientId};
-use crate::overlays::{
-    CompositorLayersOverlayState, PausedDebuggerOverlayAction, PausedDebuggerOverlayState, PictureInPictureControl,
-    PictureInPictureControlsState, UIOverlays,
+use crate::host::{
+    ClientWorkQueueHost, FfiClientWorkQueueHost, FfiCompositorCoreHost, Host, PresentationId, WebContentClientId,
 };
+use crate::prepared_web_content::PreparedWebContentMessage;
 use crate::raster_host::{FfiRasterHost, RasterHost};
 use crate::surfaces::painting_surface::PaintingSurface;
-use libcompositing_rust::display_list::commands::CompositorContextId;
+use libcompositing_rust::display_list::commands::{CanvasId, CompositorContextId};
 use libcompositing_rust::ipc_types::{
     Compositing_ContextVisibility as ContextVisibility, compositor_control_server, compositor_presentation_server,
-    compositor_web_content_server,
+    compositor_web_content_server, render_clock_server,
 };
 use libcompositing_rust::time::MonotonicTime;
-use libgfx_rust::{IntRect, IntSize};
-use libipc_rust::cpp_connection::RawMessage;
+use libgfx_rust::{IntPoint, IntSize};
+use libipc_rust::cpp_connection::{FfiReceivedMessageBytes, RawAttachment, RawMessage};
 use std::rc::Rc;
 
 fn time(nanoseconds: i64) -> MonotonicTime {
@@ -34,17 +33,21 @@ fn time(nanoseconds: i64) -> MonotonicTime {
 /// # Safety
 ///
 /// `host.host` and `raster_host.host` must outlive the core, and none of their entry points may call back into the
-/// core.
+/// core. `work_queue_host` relinquishes one reference to its thread-safe wake object.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compositor_core_create(
     host: FfiCompositorCoreHost,
     raster_host: FfiRasterHost,
+    work_queue_host: FfiClientWorkQueueHost,
     scrollbars_always_shown: bool,
     gpu: GpuBackend,
 ) -> *mut CompositorCore {
     // SAFETY: The caller keeps the hosts alive for as long as the core, and their entry points out of the core.
     let (host, raster_host) = unsafe { (Rc::new(Host::new(host)), RasterHost::new(raster_host)) };
+    // SAFETY: The caller relinquishes one reference to the thread-safe wake object.
+    let work_queue_host = unsafe { ClientWorkQueueHost::new(work_queue_host) };
     Box::into_raw(Box::new(CompositorCore::new(
+        work_queue_host,
         host,
         raster_host,
         scrollbars_always_shown,
@@ -84,20 +87,6 @@ pub extern "C" fn compositor_core_destroy_context(core: &mut CompositorCore, con
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_context_can_be_nested_in(
-    core: &CompositorCore,
-    context_id: u64,
-    parent_context_id: u64,
-) -> bool {
-    core.context_can_be_nested_in(CompositorContextId(context_id), CompositorContextId(parent_context_id))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_presents_to_client(core: &CompositorCore, context_id: u64) -> bool {
-    core.presents_to_client(CompositorContextId(context_id))
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn compositor_core_context_is_effectively_visible(core: &CompositorCore, context_id: u64) -> bool {
     core.context_is_effectively_visible(CompositorContextId(context_id))
 }
@@ -130,57 +119,13 @@ pub extern "C" fn compositor_core_bound_presentation(
     true
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_set_parent_context(
-    core: &CompositorCore,
-    context_id: u64,
-    has_parent_context: bool,
-    parent_context_id: u64,
-    now_nanoseconds: i64,
-) {
-    core.set_parent_context(
-        CompositorContextId(context_id),
-        has_parent_context.then_some(CompositorContextId(parent_context_id)),
-        time(now_nanoseconds),
-    );
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_stop_presenting_to_client(
-    core: &CompositorCore,
-    context_id: u64,
-    now_nanoseconds: i64,
-) {
-    core.stop_presenting_to_client(CompositorContextId(context_id), time(now_nanoseconds));
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_viewport_size_updated(
-    core: &CompositorCore,
-    context_id: u64,
-    viewport_size: IntSize,
-    device_pixel_ratio: f64,
-    window_resize_in_progress: bool,
-    now_nanoseconds: i64,
-) {
-    core.viewport_size_updated(
-        CompositorContextId(context_id),
-        viewport_size,
-        device_pixel_ratio,
-        window_resize_in_progress,
-        time(now_nanoseconds),
-    );
-}
-
 /// What a presentation makes of the frames and the scrolling of the contexts it shows.
 #[repr(C)]
 pub struct FfiPresentationCapabilities {
     pub synthesizes_scroll_momentum: bool,
     pub scrolls_elastically: bool,
-    pub scrollbar_track_press_jumps: bool,
     pub has_gpu_presentation_adapter: bool,
     pub gpu_presentation_adapter_luid: u64,
-    pub cannot_present_gpu_images: bool,
 }
 
 #[unsafe(no_mangle)]
@@ -194,11 +139,13 @@ pub extern "C" fn compositor_core_register_presentation(
         PresentationCapabilities {
             synthesizes_scroll_momentum: capabilities.synthesizes_scroll_momentum,
             scrolls_elastically: capabilities.scrolls_elastically,
-            scrollbar_track_press_jumps: capabilities.scrollbar_track_press_jumps,
+            scrollbar_track_press_jumps: false,
+            scrollbars_always_shown: false,
+            reduces_motion: false,
             gpu_presentation_adapter_luid: capabilities
                 .has_gpu_presentation_adapter
                 .then_some(capabilities.gpu_presentation_adapter_luid),
-            cannot_present_gpu_images: capabilities.cannot_present_gpu_images,
+            cannot_present_gpu_images: false,
         },
     );
 }
@@ -210,141 +157,6 @@ pub extern "C" fn compositor_core_unregister_presentation(
     now_nanoseconds: i64,
 ) {
     core.unregister_presentation(PresentationId(presentation_id), time(now_nanoseconds));
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_set_presentation_gpu_capability(
-    core: &CompositorCore,
-    presentation_id: u64,
-    supported: bool,
-    adapter_luid: u64,
-    now_nanoseconds: i64,
-) {
-    core.set_presentation_gpu_capability(
-        PresentationId(presentation_id),
-        supported,
-        adapter_luid,
-        time(now_nanoseconds),
-    );
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_set_scrollbar_track_press_jumps(
-    core: &CompositorCore,
-    presentation_id: u64,
-    jumps: bool,
-) {
-    core.set_scrollbar_track_press_jumps(PresentationId(presentation_id), jumps);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_bind_presentation(
-    core: &CompositorCore,
-    context_id: u64,
-    presentation_id: u64,
-    now_nanoseconds: i64,
-) {
-    core.bind_presentation(
-        CompositorContextId(context_id),
-        PresentationId(presentation_id),
-        time(now_nanoseconds),
-    );
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_set_display_metadata(
-    core: &CompositorCore,
-    context_id: u64,
-    has_display_id: bool,
-    display_id: u64,
-    refresh_rate: f64,
-    now_nanoseconds: i64,
-) {
-    core.set_display_metadata(
-        CompositorContextId(context_id),
-        has_display_id.then_some(display_id),
-        refresh_rate,
-        time(now_nanoseconds),
-    );
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_set_window_server_may_show_high_dynamic_range(
-    core: &CompositorCore,
-    may_show: bool,
-    now_nanoseconds: i64,
-) {
-    core.set_window_server_may_show_high_dynamic_range(may_show, time(now_nanoseconds));
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_set_presents_from_cpu_memory(
-    core: &CompositorCore,
-    context_id: u64,
-    presents_from_cpu_memory: bool,
-    now_nanoseconds: i64,
-) {
-    core.set_presents_from_cpu_memory(
-        CompositorContextId(context_id),
-        presents_from_cpu_memory,
-        time(now_nanoseconds),
-    );
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_set_scales_frames_to_fit(
-    core: &CompositorCore,
-    context_id: u64,
-    scales_frames_to_fit: bool,
-    now_nanoseconds: i64,
-) {
-    core.set_scales_frames_to_fit(
-        CompositorContextId(context_id),
-        scales_frames_to_fit,
-        time(now_nanoseconds),
-    );
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_request_rendering_opportunity(
-    core: &CompositorCore,
-    context_id: u64,
-    maximum_frames_per_second: f64,
-    now_nanoseconds: i64,
-) {
-    core.request_rendering_opportunity(
-        CompositorContextId(context_id),
-        maximum_frames_per_second,
-        time(now_nanoseconds),
-    );
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_request_clock_tick(
-    core: &CompositorCore,
-    context_id: u64,
-    maximum_frames_per_second: f64,
-) {
-    core.request_clock_tick(CompositorContextId(context_id), maximum_frames_per_second);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_hurry_rendering_opportunity(
-    core: &CompositorCore,
-    context_id: u64,
-    now_nanoseconds: i64,
-) {
-    core.hurry_rendering_opportunity(CompositorContextId(context_id), time(now_nanoseconds));
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_present_frame_of_page(
-    core: &CompositorCore,
-    context_id: u64,
-    viewport_rect: IntRect,
-    now_nanoseconds: i64,
-) {
-    core.present_frame_of_page(CompositorContextId(context_id), viewport_rect, time(now_nanoseconds));
 }
 
 #[unsafe(no_mangle)]
@@ -405,6 +217,15 @@ pub extern "C" fn compositor_core_canvas_content_changed(
     );
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_canvas_was_destroyed(
+    core: &CompositorCore,
+    web_content_client_id: u64,
+    canvas_id: u64,
+) {
+    core.canvas_was_destroyed(WebContentClientId(web_content_client_id), CanvasId(canvas_id));
+}
+
 /// Paints a screenshot of the context into the surface, answering false for a context with nothing to paint yet.
 ///
 /// # Safety
@@ -415,11 +236,17 @@ pub unsafe extern "C" fn compositor_core_paint_screenshot(
     core: &CompositorCore,
     context_id: u64,
     surface: *const PaintingSurface,
+    origin_x: i32,
+    origin_y: i32,
     now_nanoseconds: i64,
 ) -> bool {
     // SAFETY: The caller lends a live surface, which the painting holds while it lasts.
     let surface = unsafe { PaintingSurface::retained_from_ffi(surface) };
-    core.paint_screenshot(CompositorContextId(context_id), &surface, time(now_nanoseconds))
+    let origin = IntPoint {
+        x: origin_x,
+        y: origin_y,
+    };
+    core.paint_screenshot(CompositorContextId(context_id), &surface, origin, time(now_nanoseconds))
 }
 
 /// The surface that holds the frame on screen as a whole, with one reference that the caller takes over, and the size
@@ -438,6 +265,74 @@ pub extern "C" fn compositor_core_presented_frame_for_snapshot(
     };
     *frame_size = size;
     PaintingSurface::into_ffi(source)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_register_web_content_client(core: &CompositorCore, web_content_client_id: u64) {
+    core.display_list_chunk_stores
+        .register_client(WebContentClientId(web_content_client_id));
+}
+
+/// Whether a message of the CompositorWebContentServer endpoint is prepared on a worker thread before it is handled.
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_prepares_web_content_message(message_id: i32) -> bool {
+    PreparedWebContentMessage::handles(message_id)
+}
+
+/// Hands the payload of a message of the client over to the work queue of the client, where it is decoded and prepared.
+///
+/// # Safety
+///
+/// The caller relinquishes the bytes and one descriptor or Mach right for each raw attachment.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compositor_core_prepare_web_content_message(
+    core: &CompositorCore,
+    web_content_client_id: u64,
+    bytes: FfiReceivedMessageBytes,
+    attachments: ak::Span<'_, RawAttachment>,
+) {
+    let client = WebContentClientId(web_content_client_id);
+    // SAFETY: The caller hands over each attachment. Only the Rust owners move to the worker.
+    let attachments = unsafe { RawAttachment::take_all(attachments.as_slice()) };
+    let stores = core.display_list_chunk_stores.clone();
+    let mapper = core.raster().shared_memory_mapper();
+    core.client_work_queues.submit(client, move || {
+        PreparedWebContentMessage::decode_and_prepare(bytes.bytes(), attachments, client, &stores, mapper)
+    });
+}
+
+/// Whether the oldest message of the client that was handed to its work queue, and not committed yet, is prepared.
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_has_prepared_web_content_message(
+    core: &CompositorCore,
+    web_content_client_id: u64,
+) -> bool {
+    core.client_work_queues
+        .has_completed(WebContentClientId(web_content_client_id))
+}
+
+/// Commits the oldest prepared message of the client, in place of handling the message whose payload it was.
+///
+/// # Safety
+///
+/// `outcome` must be one `IPC::RawMessage::hand_to_rust()` made, after its payload was submitted to the work queue.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compositor_core_commit_web_content_message(
+    core: &CompositorCore,
+    web_content_client_id: u64,
+    outcome: RawMessage<'_>,
+    now_nanoseconds: i64,
+) {
+    let client_id = WebContentClientId(web_content_client_id);
+    let prepared = core
+        .client_work_queues
+        .take_completed(client_id)
+        .expect("message is ready to commit");
+    let now = time(now_nanoseconds);
+    let mut stub = MessagesFromWebContent { core, client_id, now };
+    // SAFETY: The caller provides the callbacks for the original message's outcome.
+    unsafe { outcome.hand_to(|_, _| stub.commit_prepared_message(prepared)) };
+    core.finish_message(now);
 }
 
 /// Takes a message of the CompositorWebContentServer endpoint that is marked [RustReceiver].
@@ -460,6 +355,31 @@ pub unsafe extern "C" fn compositor_core_handle_web_content_message(
     // SAFETY: The caller hands over a message of that endpoint.
     unsafe {
         message.hand_to(|bytes, attachments| compositor_web_content_server::dispatch(&mut stub, bytes, attachments));
+    };
+    core.finish_message(time(now_nanoseconds));
+}
+
+/// Takes a message of the RenderClockServer endpoint that is marked [RustReceiver], from the render clock channel of a
+/// WebContent process.
+///
+/// # Safety
+///
+/// `message` must be one `IPC::RawMessage::hand_to_rust()` made.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compositor_core_handle_render_clock_message(
+    core: &CompositorCore,
+    web_content_client_id: u64,
+    message: RawMessage<'_>,
+    now_nanoseconds: i64,
+) {
+    let mut stub = MessagesFromWebContent {
+        core,
+        client_id: WebContentClientId(web_content_client_id),
+        now: time(now_nanoseconds),
+    };
+    // SAFETY: The caller hands over a message of that endpoint.
+    unsafe {
+        message.hand_to(|bytes, attachments| render_clock_server::dispatch(&mut stub, bytes, attachments));
     };
     core.finish_message(time(now_nanoseconds));
 }
@@ -510,28 +430,6 @@ pub unsafe extern "C" fn compositor_core_handle_control_message(
     core.finish_message(time(now_nanoseconds));
 }
 
-/// What the browser draws over a context's page. An action or control is none where it is out of range.
-#[repr(C)]
-pub struct FfiUIOverlays<'a> {
-    pub has_paused_debugger: bool,
-    pub paused_debugger_has_font_family: bool,
-    pub paused_debugger_font_family: ak::Span<'a, u8>,
-    pub paused_debugger_has_hovered_action: bool,
-    pub paused_debugger_hovered_action: u8,
-    pub has_picture_in_picture_controls: bool,
-    pub picture_in_picture_controls_shown: bool,
-    pub picture_in_picture_controls_has_hovered_control: bool,
-    pub picture_in_picture_controls_hovered_control: u8,
-    pub has_compositor_layers: bool,
-    pub compositor_layers_has_font_family: bool,
-    pub compositor_layers_font_family: ak::Span<'a, u8>,
-    pub compositor_layers_hidden_layer_ids: ak::Span<'a, u64>,
-    pub compositor_layers_selected_layer_ids: ak::Span<'a, u64>,
-    pub compositor_layers_has_hovered_layer_id: bool,
-    pub compositor_layers_hovered_layer_id: u64,
-    pub compositor_layers_raster_count_reset_generation: u64,
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn compositor_core_set_visibility(
     core: &CompositorCore,
@@ -557,65 +455,27 @@ pub extern "C" fn compositor_core_timer_fired(core: &CompositorCore, timer_numbe
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_set_ui_overlays(
-    core: &CompositorCore,
-    context_id: u64,
-    ui_overlays: &FfiUIOverlays<'_>,
-    now_nanoseconds: i64,
-) {
-    let paused_debugger = ui_overlays.has_paused_debugger.then(|| PausedDebuggerOverlayState {
-        font_family: ui_overlays
-            .paused_debugger_has_font_family
-            .then(|| String::from_utf8_lossy(ui_overlays.paused_debugger_font_family.as_slice()).into_owned()),
-        hovered_action: match (
-            ui_overlays.paused_debugger_has_hovered_action,
-            ui_overlays.paused_debugger_hovered_action,
-        ) {
-            (true, 0) => Some(PausedDebuggerOverlayAction::StepOver),
-            (true, 1) => Some(PausedDebuggerOverlayAction::Continue),
-            _ => None,
-        },
-    });
-    let picture_in_picture_controls =
-        ui_overlays
-            .has_picture_in_picture_controls
-            .then_some(PictureInPictureControlsState {
-                shown: ui_overlays.picture_in_picture_controls_shown,
-                hovered_control: match (
-                    ui_overlays.picture_in_picture_controls_has_hovered_control,
-                    ui_overlays.picture_in_picture_controls_hovered_control,
-                ) {
-                    (true, 0) => Some(PictureInPictureControl::BackToTab),
-                    (true, 1) => Some(PictureInPictureControl::Close),
-                    _ => None,
-                },
-            });
-    core.set_ui_overlays(
-        CompositorContextId(context_id),
-        UIOverlays {
-            paused_debugger,
-            picture_in_picture_controls,
-            compositor_layers: ui_overlays.has_compositor_layers.then(|| CompositorLayersOverlayState {
-                font_family: ui_overlays.compositor_layers_has_font_family.then(|| {
-                    String::from_utf8_lossy(ui_overlays.compositor_layers_font_family.as_slice()).into_owned()
-                }),
-                hidden_layer_ids: ui_overlays.compositor_layers_hidden_layer_ids.as_slice().to_vec(),
-                selected_layer_ids: ui_overlays.compositor_layers_selected_layer_ids.as_slice().to_vec(),
-                hovered_layer_id: ui_overlays
-                    .compositor_layers_has_hovered_layer_id
-                    .then_some(ui_overlays.compositor_layers_hovered_layer_id),
-                raster_count_reset_generation: ui_overlays.compositor_layers_raster_count_reset_generation,
-            }),
-        },
-        MonotonicTime::from_nanoseconds(now_nanoseconds),
-    );
+pub extern "C" fn compositor_core_forget_web_content_client(core: &CompositorCore, web_content_client_id: u64) {
+    let client = WebContentClientId(web_content_client_id);
+    core.client_work_queues.forget_client(client);
+    core.display_list_chunk_stores.forget_client(client);
+    core.canvas_2d_contexts().forget_client(client);
+    core.webgl_contexts().forget_client(client);
+    core.forget_canvases_of_client(client);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_forget_web_content_client(core: &CompositorCore, web_content_client_id: u64) {
-    let client = WebContentClientId(web_content_client_id);
-    core.canvas_2d_contexts().forget_client(client);
-    core.webgl_contexts().forget_client(client);
+pub extern "C" fn compositor_core_stack_preparation_completed(
+    core: &CompositorCore,
+    web_content_client_id: u64,
+    context_id: u64,
+    now_nanoseconds: i64,
+) {
+    core.stack_preparation_completed(
+        WebContentClientId(web_content_client_id),
+        CompositorContextId(context_id),
+        time(now_nanoseconds),
+    );
 }
 
 #[unsafe(no_mangle)]

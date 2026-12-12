@@ -1,0 +1,50 @@
+// Copyright (c) 2026-present, the Ladybird developers.
+//
+// SPDX-License-Identifier: BSD-2-Clause
+
+#include <LibCompositing/UIOverlays.h>
+
+[ExistingCpp]
+enum Compositing::PausedDebuggerOverlayAction : u8 {
+    StepOver,
+    Continue,
+}
+
+[ExistingCpp]
+enum Compositing::PictureInPictureControl : u8 {
+    BackToTab,
+    Close,
+}
+
+[Equatable, RustDerive=Default]
+struct Compositing::PausedDebuggerOverlayState {
+    Optional<String> font_family;
+    Optional<Compositing::PausedDebuggerOverlayAction> hovered_action;
+}
+
+// The controls stay present while they are hidden, so that they fade out.
+[Equatable, RustDerive=Copy+Default]
+struct Compositing::PictureInPictureControlsState {
+    bool shown;
+    Optional<Compositing::PictureInPictureControl> hovered_control;
+}
+
+[Equatable, RustDerive=Default]
+struct Compositing::CompositorLayersOverlayState {
+    Optional<String> font_family;
+    Vector<u64> hidden_layer_ids;
+    // The layers the overlay shows the tiles of.
+    Vector<u64> selected_layer_ids;
+    Optional<u64> hovered_layer_id;
+    // Each new value zeroes the counts of tiles rastered.
+    u64 raster_count_reset_generation;
+}
+
+// What the browser draws over a context's page, on top of anything the page draws, with each overlay the view has
+// present. The browser handles their input before the page sees any of it.
+[Equatable, RustDerive=Default]
+struct Compositing::UIOverlays {
+    Optional<Compositing::PausedDebuggerOverlayState> paused_debugger;
+    Optional<Compositing::PictureInPictureControlsState> picture_in_picture_controls;
+    Optional<Compositing::CompositorLayersOverlayState> compositor_layers;
+}

@@ -29,6 +29,7 @@ static_assert(offsetof(GCCellTypeInfo, finalize) == offsetof(CellTypeInfo, final
 static_assert(offsetof(GCCellTypeInfo, destroy) == offsetof(CellTypeInfo, destroy));
 static_assert(offsetof(GCCellTypeInfo, external_memory_size) == offsetof(CellTypeInfo, external_memory_size));
 static_assert(offsetof(GCCellTypeInfo, class_name) == offsetof(CellTypeInfo, class_name));
+static_assert(offsetof(GCCellTypeInfo, traced_on_owner_thread) == offsetof(CellTypeInfo, traced_on_owner_thread));
 static_assert(sizeof(CellKind) == sizeof(uint8_t));
 
 static_assert(GC_CELL_KIND_OTHER == to_underlying(CellKind::Other));
@@ -134,12 +135,18 @@ struct CAPI {
         return cell;
     }
 
+    // NB: A large cell has blocks of its own, which the incremental sweep never has pending, so it needs no marking.
+    static Cell* allocate_large_storage_cell(Heap& heap, CellAllocatorDescriptorBase& descriptor, size_t size)
+    {
+        return heap.allocate_large_cell(descriptor, size, Heap::TriggersCollection::No);
+    }
+
     static_assert(sizeof(Heap::m_allocated_bytes_since_last_gc) == sizeof(size_t));
     static_assert(sizeof(Heap::m_gc_bytes_threshold) == sizeof(size_t));
     static_assert(sizeof(Heap::m_total_allocated_bytes) == sizeof(size_t));
 
     // Foreign code reads and writes the head of the list, the cursor and the end as plain pointers.
-    static_assert(sizeof(RawPtr<Cell>) == sizeof(Cell*));
+    static_assert(sizeof(Ptr<Cell>) == sizeof(Cell*));
     static_assert(offsetof(CellAllocator::LocalFreeCells, free_list) == 0);
     static_assert(sizeof(FlatPtr) == sizeof(void*));
     static CellAllocator::LocalFreeCells* local_free_cells(Heap& heap, CellAllocatorDescriptorBase& descriptor) { return heap.cell_allocator_for(descriptor).local_free_cells({}); }
@@ -271,11 +278,6 @@ void gc_heap_set_moves_everything_for_testing(GCHeap* heap, bool moves_everythin
     as_heap(heap).set_moves_everything_for_testing(moves_everything);
 }
 
-bool gc_heap_is_collecting_everything(GCHeap const* heap)
-{
-    return as_heap(heap).is_collecting_everything();
-}
-
 bool gc_heap_is_marking_for_collection(GCHeap const* heap)
 {
     return as_heap(heap).is_marking_for_collection();
@@ -333,6 +335,11 @@ void gc_heap_enqueue_post_gc_task(GCHeap* heap, GCCallback callback, void* conte
     as_heap(heap).enqueue_post_gc_task([callback, context] { callback(context); });
 }
 
+void gc_heap_enqueue_post_move_task(GCHeap* heap, GCCallback callback, void* context)
+{
+    as_heap(heap).enqueue_post_move_task([callback, context] { callback(context); });
+}
+
 void gc_heap_register_sweep_callback(GCHeap* heap, GCCallback callback, void* context)
 {
     as_heap(heap).register_sweep_callback([callback, context] { callback(context); });
@@ -371,7 +378,20 @@ void gc_allocator_set_traced_on_owner_thread_only(GCAllocator* allocator)
 
 void gc_allocator_set_movable(GCAllocator* allocator)
 {
+    VERIFY(!reinterpret_cast<CAPICellAllocator*>(allocator)->is_large());
     reinterpret_cast<CAPICellAllocator*>(allocator)->set_movable();
+}
+
+void gc_allocator_set_large(GCAllocator* allocator)
+{
+    VERIFY(!reinterpret_cast<CAPICellAllocator*>(allocator)->is_movable());
+    reinterpret_cast<CAPICellAllocator*>(allocator)->set_large();
+}
+
+size_t gc_large_cell_capacity(size_t size)
+{
+    VERIFY(size <= NumericLimits<size_t>::max() - HeapBlock::cells_offset() - HeapBlock::BLOCK_SIZE);
+    return round_up_to_power_of_two(HeapBlock::cells_offset() + size, HeapBlock::BLOCK_SIZE) - HeapBlock::cells_offset();
 }
 
 GCCell* gc_heap_allocate_cell(GCHeap* heap, GCAllocator* allocator)
@@ -386,6 +406,12 @@ GCCell* gc_heap_allocate_storage_cell(GCHeap* heap, GCAllocator* allocator)
     return as_gc_cell(CAPI::allocate_storage_cell(as_heap(heap), descriptor));
 }
 
+GCCell* gc_heap_allocate_large_storage_cell(GCHeap* heap, GCAllocator* allocator, size_t size)
+{
+    auto& descriptor = *reinterpret_cast<CAPICellAllocator*>(allocator);
+    return as_gc_cell(CAPI::allocate_large_storage_cell(as_heap(heap), descriptor, size));
+}
+
 GCCell** gc_heap_allocator_local_free_list(GCHeap* heap, GCAllocator* allocator)
 {
 #ifdef HAS_ADDRESS_SANITIZER
@@ -394,8 +420,16 @@ GCCell** gc_heap_allocator_local_free_list(GCHeap* heap, GCAllocator* allocator)
     return nullptr;
 #else
     auto& descriptor = *reinterpret_cast<CAPICellAllocator*>(allocator);
+    // NB: Large cells only come from gc_heap_allocate_large_storage_cell().
+    if (descriptor.is_large())
+        return nullptr;
     return reinterpret_cast<GCCell**>(CAPI::local_free_cells(as_heap(heap), descriptor));
 #endif
+}
+
+GCHeap* gc_cell_heap(GCCell const* cell)
+{
+    return reinterpret_cast<GCHeap*>(&HeapBlockBase::from_cell(reinterpret_cast<Cell const*>(cell))->heap());
 }
 
 void* gc_cell_heap_context(GCCell const* cell)
@@ -457,6 +491,11 @@ GCWeakImpl* gc_heap_create_weak_impl(GCHeap* heap, GCCell* cell)
     return as_gc_weak_impl(impl);
 }
 
+GCWeakImpl* gc_cell_create_weak_impl(GCCell* cell)
+{
+    return gc_heap_create_weak_impl(gc_cell_heap(cell), cell);
+}
+
 GCWeakImpl* gc_weak_impl_null(void)
 {
     WeakImpl::the_null_weak_impl.ref();
@@ -478,13 +517,6 @@ void gc_visitor_visit_cell(GCVisitor* visitor, GCCell* cell)
     as_visitor(visitor).visit(from_gc_cell(cell));
 }
 
-void gc_visitor_visit_cells(GCVisitor* visitor, GCCell* const* cells, size_t count)
-{
-    auto& cell_visitor = as_visitor(visitor);
-    for (size_t i = 0; i < count; ++i)
-        cell_visitor.visit(from_gc_cell(cells[i]));
-}
-
 void gc_visitor_visit_values(GCVisitor* visitor, uint64_t const* values, size_t count)
 {
     as_visitor(visitor).visit(ReadonlySpan<NanBoxedValue> { reinterpret_cast<NanBoxedValue const*>(values), count });
@@ -493,6 +525,11 @@ void gc_visitor_visit_values(GCVisitor* visitor, uint64_t const* values, size_t 
 void gc_visitor_visit_ephemeron(GCVisitor* visitor, GCCell* key, uint64_t const* value)
 {
     as_visitor(visitor).visit_ephemeron(*from_gc_cell(key), *reinterpret_cast<NanBoxedValue const*>(value));
+}
+
+void gc_visitor_visit_conservatively(GCVisitor* visitor, GCHeap const* heap, uintptr_t const* words, size_t count)
+{
+    as_visitor(visitor).visit_conservatively(as_heap(heap), ReadonlySpan<FlatPtr> { reinterpret_cast<FlatPtr const*>(words), count });
 }
 
 void gc_marker_visit_cell(GCMarker* marker, GCCell* cell)
@@ -518,6 +555,16 @@ void gc_marker_visit_ephemeron_without_pinning(GCMarker* marker, GCCell* key, GC
 void gc_marker_visit_member(GCMarker* marker, uint32_t const* slot)
 {
     FFI::rust_gc_marker_visit_member(reinterpret_cast<FFI::Marker*>(marker), slot);
+}
+
+void gc_marker_visit_owned_member(GCMarker* marker, uint32_t const* slot)
+{
+    FFI::rust_gc_marker_visit_owned_member(reinterpret_cast<FFI::Marker*>(marker), slot);
+}
+
+void gc_marker_visit_owned_cell_pointer(GCMarker* marker, uintptr_t const* slot)
+{
+    FFI::rust_gc_marker_visit_owned_cell_pointer(reinterpret_cast<FFI::Marker*>(marker), slot);
 }
 
 void gc_marker_visit_interior_pointer(GCMarker* marker, uintptr_t const* slot, GCCell* cell)
@@ -561,13 +608,6 @@ bool gc_primitive_storage_reserve_capacity(GCPrimitiveStorageHandle handle, size
     return store_resized_primitive_storage(storage, storage.try_reserve(decoded_handle, new_capacity), decoded_handle, out_layout);
 }
 
-bool gc_primitive_storage_resize_and_reserve(GCPrimitiveStorageHandle handle, size_t new_size, size_t new_capacity, bool zero_fill, GCPrimitiveStorageLayout* out_layout)
-{
-    auto& storage = PrimitiveStorage::the();
-    auto decoded_handle = decode_primitive_storage_handle(handle);
-    return store_resized_primitive_storage(storage, storage.try_resize_and_reserve(decoded_handle, new_size, new_capacity, as_zero_fill_new_bytes(zero_fill)), decoded_handle, out_layout);
-}
-
 void gc_primitive_storage_free(GCPrimitiveStorageHandle handle)
 {
     PrimitiveStorage::the().free(decode_primitive_storage_handle(handle));
@@ -591,11 +631,6 @@ size_t gc_primitive_storage_size(GCPrimitiveStorageHandle handle)
 size_t gc_primitive_storage_capacity(GCPrimitiveStorageHandle handle)
 {
     return PrimitiveStorage::the().capacity(decode_primitive_storage_handle(handle));
-}
-
-size_t gc_primitive_storage_committed_size(GCPrimitiveStorageHandle handle)
-{
-    return PrimitiveStorage::the().committed_size(decode_primitive_storage_handle(handle));
 }
 
 uint8_t* gc_primitive_storage_data(GCPrimitiveStorageHandle handle)

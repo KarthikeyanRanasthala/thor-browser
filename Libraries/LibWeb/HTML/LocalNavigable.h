@@ -21,6 +21,7 @@
 #include <LibCore/Forward.h>
 #include <LibCore/StatsLog.h>
 #include <LibGC/RootVector.h>
+#include <LibGC/WeakHashSet.h>
 #include <LibWeb/Bindings/CSS.h>
 #include <LibWeb/Bindings/Navigation.h>
 #include <LibWeb/Compositor/CompositorHost.h>
@@ -70,8 +71,7 @@ struct DisplayListRecording;
 namespace Web::HTML {
 
 enum class ClockAnimations : u8;
-struct PopulateSessionHistoryEntryDocumentOutput;
-class DocumentToCreate;
+class PendingDocument;
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#navigable
 class WEB_API LocalNavigable : public Navigable {
@@ -80,9 +80,6 @@ class WEB_API LocalNavigable : public Navigable {
 
 public:
     virtual ~LocalNavigable() override;
-
-    using NullOrError = NavigationParamsNullOrError;
-    using NavigationParamsVariant = HTML::NavigationParamsVariant;
 
     void initialize_navigable(NonnullRefPtr<DocumentState> document_state, GC::Ptr<Navigable> parent, GC::Ref<DOM::Document> document, VisibilityState system_visibility_state, bool is_stand_in = false);
     void inherit_page_state_from(LocalNavigable const& parent);
@@ -113,9 +110,11 @@ public:
     void report_hosted_state();
     void report_opener_browsing_context();
     void report_state_to_remote_container();
+    void set_natural_size_of_active_document_for_remote_container(CSS::SizeWithAspectRatio const&);
     bool is_script_closable();
 
     void stop_loading();
+    void cancel_queued_javascript_url_navigations() { m_queued_javascript_url_navigations.clear(); }
 
     void set_delaying_load_events(bool value);
     void stop_delaying_load_events_for_navigation(Utf16String const& navigation_id);
@@ -146,6 +145,7 @@ public:
     virtual Optional<URL::Origin> active_document_origin() const override;
     virtual SandboxingFlagSet active_document_sandboxing_flag_set() const override;
     virtual bool active_document_is_fully_active() const override;
+    virtual bool active_window_has_sticky_activation() const override;
     virtual bool active_document_is_completely_loaded() const override;
     virtual bool active_document_is(DOM::Document const&) const override;
     virtual Vector<GC::Root<Navigable>> active_document_inclusive_descendant_navigables() override;
@@ -184,8 +184,6 @@ public:
     GC::Ptr<Navigable> find_a_navigable_by_target_name(Utf16View name);
     bool is_familiar_with(Navigable&);
 
-    void handle_as_a_download(GC::Ref<Fetch::Infrastructure::ResponseView>, URL::URL const& fallback_url, GC::Ptr<Fetch::Infrastructure::FetchController>, Optional<ByteString> proposed_filename, Optional<URL::Origin> interface_origin);
-
     void inform_the_navigation_api_about_aborting_navigation();
 
     enum class Traversal {
@@ -195,33 +193,30 @@ public:
     Variant<Empty, Traversal, Utf16String> ongoing_navigation() const { return m_ongoing_navigation; }
     void set_ongoing_navigation(Variant<Empty, Traversal, Utf16String> ongoing_navigation);
     void set_ongoing_navigation_without_informing_navigation_api(Variant<Empty, Traversal, Utf16String> ongoing_navigation);
+    // Sets the ongoing navigation to null, and tells the UI process of a navigation ID that this stops.
+    void stop_ongoing_navigation();
     void clear_ongoing_history_traversal();
 
-    bool resume_navigation_params_creation(Utf16String const& navigation_id, Optional<NavigationPopulationRequest>);
+    void navigation_ended(Utf16String const& navigation_id);
+    // The navigation keeps delaying load events while it is the ongoing navigation.
+    void navigation_params_creation_started(Utf16String const& navigation_id);
     void adopt_navigation_started_in_ui_process(Utf16String navigation_id);
+    void adopt_navigation_held_in_ui_process(Utf16String navigation_id);
+    bool is_superseded_by_newer_navigation(Utf16String const& navigation_id) const;
     void navigate_to_a_javascript_url_from_ui_process(URL::URL const&, HistoryHandlingBehavior, URL::Origin const& initiator_origin, NavigationSourceSnapshot const&, UserNavigationInvolvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id);
     void navigate_to_a_fragment(URL::URL const&, HistoryHandlingBehavior, UserNavigationInvolvement, GC::Ptr<DOM::Element> source_element, Optional<StorageSerializationRecord> navigation_api_state, Utf16String navigation_id, GC::Ptr<NavigationAPIMethodTracker> api_method_tracker, Optional<URL::Origin> initiator_origin);
     void deliver_posted_message_from_another_process(MessageDescriptor);
+    bool take_text_directive_user_activation();
     void run_navigation_unload_check(Utf16String const& navigation_id, UnloadPromptShown, GC::Ref<GC::Function<void(bool)>> completion_steps);
-    void continue_navigation_at_population(NavigationPopulationRequest, NavigationPopulationResult);
+    void continue_navigation_at_population(NavigationPopulation);
 
-    void populate_session_history_entry_document(NavigationPopulationRequest const&, GC::Ref<SourceSnapshotParams>, bool allow_POST, GC::Ref<GC::Function<void(NavigationPopulationResult)>> response_steps);
+    // Steps 5 on of attempt to populate the history entry's document, for the navigation params the UI process created
+    // for the request. Runs no completion steps if this process cannot take the navigation params.
+    // The document whose window a population reuses must still be active, with the same environment.
+    bool can_reuse_window_for_population(NavigationPopulation const&) const;
+    ErrorOr<GC::Ptr<PendingDocument>> prepare_navigation_population(NavigationPopulation);
 
-    void queue_navigation_and_traversal_task_for_session_history_entry_population(
-        URL::URL url,
-        bool source_allows_downloading,
-        Optional<URL::Origin> source_interface_origin,
-        UserNavigationInvolvement user_involvement,
-        Optional<Utf16String> navigation_id,
-        NavigationParamsVariant navigation_params,
-        ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type,
-        Bindings::NavigationTimingType navigation_timing_type,
-        GC::Ref<PopulateSessionHistoryEntryDocumentOutput> output,
-        GC::Ptr<GC::Function<void(GC::Ptr<PopulateSessionHistoryEntryDocumentOutput>)>> completion_steps);
-
-    void create_navigation_params_for_navigation(NavigationPopulationRequest, GC::Ref<SourceSnapshotParams>, NavigationParamsVariant, Bindings::NavigationTimingType);
-
-    GC::Ptr<DocumentToCreate> evaluate_javascript_url(URL::URL const&, URL::Origin const& new_document_origin, UserNavigationInvolvement, Utf16String navigation_id);
+    GC::Ptr<PendingDocument> evaluate_javascript_url(URL::URL const&, URL::Origin const& new_document_origin, Utf16String navigation_id);
 
     void reload(Optional<StorageSerializationRecord> navigation_api_state = {}, UserNavigationInvolvement = UserNavigationInvolvement::None, GC::Ptr<NavigationAPIMethodTracker> api_method_tracker = {});
 
@@ -260,13 +255,9 @@ public:
     // viewport's coordinates, as its embedder last reported. None of it until then.
     Optional<CSSPixelRect> viewport_intersection() const;
     void set_viewport_intersection(CSSPixelRect);
-    void perform_scroll_of_viewport_scrolling_box(CSSPixelPoint position);
-    // Every change of a scroll offset here, other than one the compositor made, goes to the compositor as a request.
-    void did_change_scroll_offset(Web::AsyncScrollNodeStableID);
+    bool store_scroll_offset(Web::AsyncScrollNodeStableID, CSSPixelPoint, Painting::CompositorScrollRequest);
+    bool zoom_visual_viewport(CSSPixelPoint position, double scale_delta);
     u64 compositor_user_input_scroll_count() const { return m_compositor_context_user_input_scroll_count; }
-    void set_scroll_offset_settled_by_layout(Layout::Node& scrolling_box, CSSPixelPoint scroll_offset);
-    // Changes a scrolling box's offset for user input on this thread, which the compositor is asked for as the user's.
-    bool set_scroll_offset_for_user_input(Layout::Node& scrolling_box, Web::AsyncScrollNodeStableID, CSSPixelPoint);
     void adopt_pending_async_scroll_offsets(Compositing::AsyncScrollUpdateFreshness = Compositing::AsyncScrollUpdateFreshness::Pushed);
     void adopt_started_user_scroll(DOM::Document&, Compositing::StartedUserScroll const&);
     void process_main_thread_smooth_scrolls();
@@ -275,6 +266,8 @@ public:
     // once it is. An operation that ends before then is remembered until the wait begins.
     void expect_wait_for_async_scroll_operation(Compositing::AsyncScrollOperationID);
     void forget_expected_wait_for_async_scroll_operation(Compositing::AsyncScrollOperationID);
+    // Answers the last scroll request made for each box, which the wheel step the page lets through comes after.
+    Vector<u64> note_wheel_step_let_through(ReadonlySpan<Web::AsyncScrollNodeStableID> scroll_chain);
     void wait_for_wheel_scrolls(Vector<GC::Ref<WebIDL::Promise>>&);
     // Answers whether a scroll of the user's is still moving, which updates the hover once it stops.
     bool leave_hover_update_to_end_of_user_scroll();
@@ -288,7 +281,7 @@ public:
     Utf16String cut_selected_text() const;
     void select_all();
     void paste(Utf16View);
-    void paste_from_clipboard(Vector<Clipboard::SystemClipboardItem> const&);
+    void paste_from_clipboard(Vector<Clipboard::SystemClipboardItem>);
     void undo();
     void redo();
     void set_marked_text_from_input_method(Utf16View text);
@@ -303,8 +296,6 @@ public:
     // https://drafts.csswg.org/css-view-transitions-1/#snapshot-containing-block-size
     CSSPixelSize snapshot_containing_block_size();
 
-    virtual bool has_session_history_entry_and_ready_for_navigation() const override { return m_has_session_history_entry_and_ready_for_navigation; }
-    void set_has_session_history_entry_and_ready_for_navigation();
     virtual bool delays_the_load_event_of_its_container() const override;
 
     void inform_the_navigation_api_about_child_navigable_destruction();
@@ -336,8 +327,10 @@ public:
     bool take_recording_in_flight_in(TakeIn);
     bool has_recording_in_flight() const { return m_recording_in_flight; }
 
-    // Paints into the target, which must be a shareable bitmap, then calls the callback.
-    void render_screenshot(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig, Function<void(Compositor::ScreenshotResult)>&& callback);
+    // Paints the frame of the screenshot the Browser asked for, which is of the area of the given size whose top left
+    // corner is at origin, in device pixels from the viewport's. Calls the callback once the frame has been named to the
+    // compositor, or once it won't be, which the Browser is told of.
+    void render_screenshot(Compositing::ScreenshotRequestId, Gfx::IntSize, PaintConfig, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin = {});
 
     // Tells the clock lanes of the active document whether a task begins or the event loop goes idle: a task that begins
     // lets them sample the animations they held, at once. Answers whether the navigable still has lanes to tell.
@@ -380,6 +373,9 @@ public:
         return *m_compositor_context;
     }
     bool has_compositor_context() const { return m_compositor_context; }
+    // The scale the compositor rasters the navigable at where another navigable draws it, once it reported one.
+    Optional<double> raster_scale_of_embedding() const { return m_raster_scale_of_embedding; }
+    void adopt_compositor_raster_scale_of_embedding(double raster_scale);
     // The context, for the page to retire when the navigable stops hosting the tab's document.
     OwnPtr<Compositor::CompositorContextHandle> take_compositor_context();
 
@@ -389,6 +385,7 @@ public:
     void set_force_dark_enabled(bool);
     void set_force_dark_thresholds(i32 foreground, i32 background);
     bool active_document_opts_out_of_force_dark() const;
+    bool active_document_is_already_dark() const;
     bool force_dark_applies_to_active_document() const;
     bool force_dark_enabled() const { return m_force_dark_enabled; }
     PaintConfig stamp_paint_config(PaintConfig) const;
@@ -464,7 +461,16 @@ protected:
     Variant<Empty, Traversal, Utf16String> m_ongoing_navigation;
 
 private:
-    void render_screenshot_of_painted_subtree(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig, Function<void(Compositor::ScreenshotResult)>&& callback);
+    struct ScreenshotFrame {
+        Compositing::ScreenshotRequestId request_id;
+        Gfx::IntSize size;
+        PaintConfig paint_config;
+        Gfx::IntPoint origin;
+    };
+    void render_screenshot_frame(ScreenshotFrame, Function<void(Compositor::ScreenshotResult)>);
+    void commit_screenshot_frame(ScreenshotFrame const&, Function<void(Compositor::ScreenshotResult)>);
+    void render_screenshot_frame_once_compositor_reconnects(ScreenshotFrame const&, Function<void(Compositor::ScreenshotResult)>);
+    static void fail_screenshot_frame(Page&, Compositing::ScreenshotRequestId, Function<void(Compositor::ScreenshotResult)>);
     void record_rendering_invalidation();
 
     // A rendering update's recording that flies beside the event loop, with what its frame is finished with.
@@ -477,27 +483,23 @@ private:
 
     Optional<CSSPixelPoint> to_local_root_viewport_position(CSSPixelPoint);
 
-    // A navigation the UI process is to continue: it checks unloading, then asks for the navigation params.
+    // A navigation the UI process is to continue: it checks unloading, then creates the navigation params.
     struct NavigationParkedForPopulation {
         Utf16String navigation_id;
-        Optional<PreparedNavigation> navigation;
     };
 
     void begin_navigation(PreparedNavigation);
     virtual WebIDL::ExceptionOr<void> continue_navigation_in_active_document_agent(PreparedNavigation) override;
-    void continue_navigation_after_population_dispatch(PreparedNavigation, NavigationPopulationRequest);
-    void park_navigation_for_population(Utf16String navigation_id, Optional<PreparedNavigation>);
+    void park_navigation_for_population(Utf16String navigation_id);
     void clear_parked_navigations();
     Optional<NavigationParkedForPopulation> take_navigation_parked_for_population(Utf16String const& navigation_id);
     void navigate_to_a_javascript_url(NonnullRefPtr<Fetch::Infrastructure::Request>, HistoryHandlingBehavior, URL::Origin const& initiator_origin, UserNavigationInvolvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, InitialInsertion, Utf16String navigation_id);
 
     void reset_cursor_blink_cycle();
 
-    void scroll_offset_did_change();
+    void did_store_scroll_offset(Web::AsyncScrollNodeStableID, Painting::CompositorScrollRequest);
     void clear_parent_compositor_context();
     void destroy_compositor_context();
-
-    void start_download_for_response(GC::Ref<Fetch::Infrastructure::ResponseView>, URL::URL const& download_url, ByteString suggested_filename, GC::Ptr<Fetch::Infrastructure::FetchController>);
 
     // A request toward the position a scroll is already headed for joins that scroll rather than restarting it, so one
     // scroll can owe more than one promise.
@@ -536,12 +538,12 @@ private:
     };
     PerformedScroll perform_a_scroll_of_a_scrolling_box(Web::AsyncScrollNodeStableID, ScrollOfScrollingBox const&);
     PerformedScroll perform_a_scroll_of_the_layout_viewport(CSSPixelPoint delta, Bindings::ScrollBehavior, ScrollTrigger, Optional<CSSPixelPoint> relative_displacement, Painting::ScrollKind, Compositing::ScrollAnimationKind, InstantScrollRequester);
-    bool adopt_async_viewport_scroll_offset(CSSPixelPoint);
-    bool adopt_async_visual_viewport_scroll(Optional<float> scale, CSSPixelPoint scroll_offset);
+    bool adopt_compositor_visual_viewport_scale(Optional<float> scale);
+    void decode_images_of_shown_documents_at_sizes_drawn();
     Gfx::FloatPoint device_scroll_offset(CSSPixelPoint) const;
     GC::Ptr<WebIDL::Promise> continue_in_flight_user_smooth_scroll(Web::AsyncScrollNodeStableID, CSSPixelPoint position, Optional<CSSPixelPoint> relative_displacement, Compositing::ScrollAnimationKind);
     Optional<CSSPixelPoint> scroll_offset_for(Web::AsyncScrollNodeStableID) const;
-    bool set_scroll_offset_for(Web::AsyncScrollNodeStableID, CSSPixelPoint);
+    bool store_scroll_offset_in_scroll_range(Web::AsyncScrollNodeStableID, CSSPixelPoint, Painting::CompositorScrollRequest);
     void resolve_promises_of_finished_scroll(ReadonlySpan<GC::Ref<WebIDL::Promise>>);
     ScrollPromises* promises_of_smooth_scroll_in_flight_toward(Web::AsyncScrollNodeStableID, CSSPixelPoint position, ScrollTrigger, Compositing::ScrollAnimationKind);
     // The scroll a new input to a scrolling box would interact with; a scroll driven by user input is reported over
@@ -583,6 +585,7 @@ private:
     ScrollSequence* scroll_sequence_for(Web::AsyncScrollNodeStableID);
     ScrollSequence* begin_scroll_sequence(Web::AsyncScrollNodeStableID);
     void note_scroll_sequence_moved(Web::AsyncScrollNodeStableID);
+    void mark_scroll_sequence_moved(ScrollSequence&);
     UserScrollGesture* user_scroll_gesture_for(Web::AsyncScrollNodeStableID);
     // Whether the user scrolls a box of this navigable: a gesture of theirs goes on.
     bool has_user_scroll_gesture() const;
@@ -646,6 +649,7 @@ private:
     GC::Ptr<RemoteNavigable> m_provisional_for;
 
     ReplicatedContainerState m_root_container_state;
+    CSS::SizeWithAspectRatio m_natural_size_of_active_document;
 
     CSSPixelSize m_viewport_size;
     Optional<CSSPixelSize> m_viewport_size_held_for_rendering_update_in_flight;
@@ -659,8 +663,6 @@ private:
     Optional<PendingPersistedStateRestoration> m_pending_persisted_state_restoration;
 
     Web::EventHandler m_event_handler;
-
-    bool m_has_session_history_entry_and_ready_for_navigation { false };
 
     Vector<NavigationParkedForPopulation> m_navigations_parked_for_population;
 
@@ -686,6 +688,7 @@ private:
     NonnullOwnPtr<Compositor::NavigablePresenter> m_presenter { make<Compositor::NavigablePresenter>() };
     u64 m_committed_generation { 0 };
     OwnPtr<Compositor::CompositorContextHandle> m_compositor_context;
+    Optional<double> m_raster_scale_of_embedding;
     RefPtr<Core::Timer> m_async_scroll_hover_update_timer;
     Vector<ScrollSequence> m_scroll_sequences;
     u64 m_last_scroll_move_ordinal { 0 };
@@ -708,6 +711,8 @@ private:
         Optional<CSSPixelPoint> destination_scroll_offset;
         ScrollTrigger trigger { ScrollTrigger::Programmatic };
         Compositing::ScrollAnimationKind animation_kind { Compositing::ScrollAnimationKind::SmoothScroll };
+        // A layout clamped the box while the scroll ran, which the box's offset learns from the compositor once it ends.
+        bool box_clamped_by_layout { false };
     };
     Vector<PendingAsyncScrollOperation> m_pending_async_scroll_operations;
     // The operations whose wait is expected to begin, and whether each has ended already.
@@ -731,15 +736,17 @@ private:
     };
     HashMap<Web::AsyncScrollNodeStableID, ScrollRequestState> m_scroll_request_states;
     u64 m_last_scroll_request_id { 0 };
+    // The last request that a wheel step the page let through came after.
+    u64 m_last_scroll_request_id_before_wheel_step { 0 };
     Compositing::AsyncScrollOperationID m_last_requested_operation_id { Compositing::first_operation_id_the_main_thread_requests };
     // How many times the compositor reported having scrolled each box for its own user input.
     HashMap<Web::AsyncScrollNodeStableID, u64> m_compositor_user_input_scroll_counts;
     u64 m_compositor_context_user_input_scroll_count { 0 };
     // Set while this navigable changes an offset it asks for in a request of its own making, or takes the compositor's,
     // which it asks for nothing about.
-    bool m_scroll_offset_changes_need_no_request { false };
     Compositing::ScrollRequest& unsent_scroll_request_for(Web::AsyncScrollNodeStableID);
     u64 last_scroll_request_id_for(Web::AsyncScrollNodeStableID) const;
+    void request_offset_report(Web::AsyncScrollNodeStableID);
     void request_scroll_jump(Web::AsyncScrollNodeStableID, ScrollTrigger);
     void request_relative_scroll(Web::AsyncScrollNodeStableID, CSSPixelPoint displacement, ScrollTrigger);
     void request_viewport_scroll_by_a_distance(CSSPixelPoint displacement, double visual_viewport_max_x, double visual_viewport_max_y, ScrollTrigger);
@@ -797,72 +804,50 @@ private:
     Vector<Web::AsyncScrollNodeStableID, 1> m_held_boxes;
 };
 
-// AD-HOC: The Document a navigation creates once the document it replaces is unloaded, as what it is created from.
-//         What the steps before then read of the Document is read from there.
-class DocumentToCreate final : public GC::Cell {
-    GC_CELL(DocumentToCreate, GC::Cell);
-    GC_DECLARE_ALLOCATOR(DocumentToCreate);
+// A fresh window can own its Document during population. A reused initial window stays associated
+// with its displayed document until unload finishes.
+class PendingDocument final : public GC::Cell {
+    GC_CELL(PendingDocument, GC::Cell);
+    GC_DECLARE_ALLOCATOR(PendingDocument);
 
 public:
-    using LoadSteps = GC::Function<GC::Ref<DOM::Document>(NavigationParams const&)>;
+    using LoadSteps = GC::Function<void(GC::Ref<DOM::Document>, NavigationParams const&)>;
 
-    static GC::Ref<DocumentToCreate> create(GC::Ref<NavigationParams>, GC::Ref<LoadSteps>, Optional<URL::Origin> origin = {});
+    static GC::Ref<PendingDocument> create(GC::Ref<NavigationParams>, DocumentLoadingAlgorithm, Utf16FlyString content_type, GC::Ref<LoadSteps>, GC::Ptr<Fetch::Infrastructure::ResponseView> response_to_load = {});
 
     URL::Origin origin() const;
-    bool replaces_response_origin() const { return m_replaces_response_origin; }
-    URL::URL url() const;
     CrossProcessId id() const;
     EnvironmentId const& environment_id() const;
+    ReferrerPolicy::ReferrerPolicy iframe_element_referrer_policy() const;
 
     bool takes_over_window_of(DOM::Document const&) const;
 
-    GC::Ref<DOM::Document> create_document();
+    GC::Ptr<DOM::Document> document() const { return m_document; }
+    GC::Ref<DOM::Document> take_document_for_activation();
     void discard();
 
 private:
-    DocumentToCreate(GC::Ref<NavigationParams>, GC::Ref<LoadSteps>, Optional<URL::Origin>);
+    PendingDocument(GC::Ref<NavigationParams>, DocumentLoadingAlgorithm, Utf16FlyString content_type, GC::Ref<LoadSteps>, GC::Ref<Fetch::Infrastructure::ResponseView>);
 
     virtual void visit_edges(Cell::Visitor&) override;
 
     // Null once the document is created or discarded, so that what it was created from is released.
     GC::Ptr<NavigationParams> m_navigation_params;
+    void initialize_document();
+    GC::Ptr<DOM::Document> m_document;
+    DocumentLoadingAlgorithm m_algorithm;
+    Utf16FlyString m_content_type;
     GC::Ptr<LoadSteps> m_load_steps;
-    bool m_replaces_response_origin { false };
-    // Creating the document moves the id out of the reserved environment.
-    EnvironmentId m_environment_id;
+    GC::Ptr<Fetch::Infrastructure::ResponseView> m_response_to_load;
 };
 
-struct PopulateSessionHistoryEntryDocumentOutput final : public JS::Cell {
-    GC_CELL(PopulateSessionHistoryEntryDocumentOutput, JS::Cell);
-    GC_DECLARE_ALLOCATOR(PopulateSessionHistoryEntryDocumentOutput);
+void apply_history_entry_updates(SessionHistoryEntry&, HistoryEntryUpdates const&);
 
-public:
-    GC::Ptr<DocumentToCreate> document_to_create;
-
-    LocalNavigable::NavigationParamsVariant navigation_params { LocalNavigable::NullOrError {} };
-    bool save_extra_document_state = true;
-    bool download_handled = false;
-
-    Optional<URL::URL> redirected_url;
-    bool redirect_replaced_fragment { false };
-    Optional<StorageSerializationRecord> classic_history_api_state;
-    RefPtr<DocumentState> replacement_document_state;
-    bool resource_cleared = false;
-    Optional<HTTP::Cookie::SameSiteStatus> navigation_same_site_status;
-    Optional<URL::Origin> inline_content_origin;
-    Optional<CrossProcessId> document_id;
-
-    void apply_to(NonnullRefPtr<SessionHistoryEntry> entry);
-
-private:
-    virtual void visit_edges(Cell::Visitor&) override;
-};
-
-WEB_API HashTable<GC::RawRef<LocalNavigable>>& all_local_navigables();
+WEB_API GC::WeakHashSet<LocalNavigable>& all_local_navigables();
 WEB_API GC::Ptr<LocalNavigable> local_navigable_with_id(CrossProcessId);
 
 bool navigation_must_be_a_replace(URL::URL const& url, DOM::Document const& document);
-void finalize_a_cross_document_navigation(GC::Ref<LocalNavigable>, HistoryHandlingBehavior, UserNavigationInvolvement, NonnullRefPtr<SessionHistoryEntry>, GC::Ptr<DocumentToCreate> pending_document, Utf16String navigation_id);
+void finalize_a_cross_document_navigation(GC::Ref<LocalNavigable>, UserNavigationInvolvement, RefPtr<SessionHistoryEntry>, GC::Ptr<PendingDocument> pending_document, Utf16String navigation_id, bool is_javascript_url = false);
 
 WEB_API void check_if_unloading_is_canceled(Page&, Vector<GC::Root<LocalNavigable>> navigables_that_need_before_unload, GC::Ptr<LocalTraversableNavigable> owner, GC::Ptr<LocalTraversableNavigable> traversable, RefPtr<SessionHistoryEntry> target_entry, Optional<UserNavigationInvolvement> user_involvement_for_navigate_events, UnloadPromptShown, GC::Ref<GC::Function<void(CheckIfUnloadingIsCanceledResult, UnloadPromptShown)>> callback);
 void perform_url_and_history_update_steps(DOM::Document& document, URL::URL new_url, Optional<StorageSerializationRecord> = {}, HistoryHandlingBehavior history_handling = HistoryHandlingBehavior::Replace);

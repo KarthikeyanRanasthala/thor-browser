@@ -132,7 +132,10 @@ impl NativeStyleSheet {
             );
             result.font_rule_inputs_changed |= matches!(
                 rule.rule_type(),
-                NativeRuleType::FontFace | NativeRuleType::FontFeatureValues | NativeRuleType::Import
+                NativeRuleType::FontFace
+                    | NativeRuleType::FontFeatureValues
+                    | NativeRuleType::FontPaletteValues
+                    | NativeRuleType::Import
             );
             let _ = rule.visit_children(&mut |child| {
                 note_changed(child, result);
@@ -217,6 +220,7 @@ impl NativeStyleSheet {
                     NativeRuleType::Style
                     | NativeRuleType::Container
                     | NativeRuleType::Scope
+                    | NativeRuleType::StartingStyle
                     | NativeRuleType::Function
                     | NativeRuleType::LayerBlock => true,
                     _ => false,
@@ -730,6 +734,12 @@ pub unsafe extern "C" fn rust_style_sheet_publish_layer_order(
     if has_layers || previously_had_layers {
         unsafe { prepare(context) };
         host.write_rules(crate::css::style::rule_writes::RuleWrite::LayerOrder { tree_scope, names });
+        // NB: A @position-try name with rules in several layers resolves by the layer order, which a media query can
+        //     move without any rule moving.
+        crate::layout::layout_changes::queue(
+            host,
+            crate::layout::layout_changes::LayoutChange::RelayoutBoxesWithPositionOptions,
+        );
     }
     has_layers
 }
@@ -785,6 +795,7 @@ mod tests {
             ("@media all { .target { color: red; } }", false),
             ("@media all { @keyframes motion { from { opacity: 0; } } }", true),
             ("@container (width > 1px) { .target { color: red; } }", true),
+            ("@media all { @starting-style { .target { color: red; } } }", true),
         ] {
             let sheet = sheet(&parse(text));
             let owners = crate::css::rule::RULE_OWNER_ALLOCATIONS.get();
@@ -893,7 +904,6 @@ mod tests {
 
     #[test]
     fn effective_rules_preserve_order_conditions_and_layer_context() {
-        use crate::css::container_conditions::rust_container_conditions_contains_size_feature;
         use crate::css::rule::NativeRuleType as Type;
 
         let sheet = sheet(&parse(
@@ -913,9 +923,7 @@ mod tests {
                 visited.types.push(rule.rule_type() as u16);
                 visited.layers.push(prefix.to_vec());
                 if rule.rule_type() == Type::Container {
-                    assert!(rust_container_conditions_contains_size_feature(
-                        rule.container().unwrap()
-                    ));
+                    assert!(rule.container().unwrap().contains_size_feature());
                 }
             });
             assert_eq!(crate::css::rule::RULE_OWNER_ALLOCATIONS.get(), owners);

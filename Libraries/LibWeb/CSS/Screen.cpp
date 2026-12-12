@@ -6,8 +6,6 @@
  */
 
 #include <LibGfx/Rect.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/CSS/Screen.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -19,10 +17,10 @@ namespace Web::CSS {
 extern "C" {
 
 // Defined in Bindings/Rust/src/css/exports.rs.
-void* web_screen_create(JSVM*, void* realm, void* window);
+void* web_screen_create(HTML::EnvironmentSettingsObject&, void* window);
 
 // Declared in Bindings/Rust/src/css/screen.rs.
-void web_css_screen_area(void* window, bool available, i32* width, i32* height);
+void web_css_screen_area(void* window, bool available, i32* x, i32* y, i32* width, i32* height);
 bool web_css_screen_is_extended(void* window);
 }
 
@@ -31,10 +29,12 @@ static HTML::Window& window_from_abi(void* window)
     return *static_cast<HTML::Window*>(static_cast<GC::Cell*>(window));
 }
 
-void web_css_screen_area(void* window, bool available, i32* width, i32* height)
+void web_css_screen_area(void* window, bool available, i32* x, i32* y, i32* width, i32* height)
 {
     auto& page = window_from_abi(window).page();
     auto area = available ? page.web_exposed_available_screen_area() : page.web_exposed_screen_area();
+    *x = area.x().to_int();
+    *y = area.y().to_int();
     *width = area.width().to_int();
     *height = area.height().to_int();
 }
@@ -55,7 +55,7 @@ bool web_css_screen_is_extended(void* window_pointer)
 
 GC::Ref<Screen> Screen::create(HTML::Window& window)
 {
-    auto* screen = web_screen_create(JS::HostABI::vm_to_abi(JS::VM::the()), &HTML::relevant_realm(window), static_cast<GC::Cell*>(&window));
+    auto* screen = web_screen_create(window.relevant_settings_object(), static_cast<GC::Cell*>(&window));
     return GC::Ref { *static_cast<Screen*>(screen) };
 }
 

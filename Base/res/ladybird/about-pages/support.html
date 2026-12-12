@@ -4,7 +4,7 @@
         <meta charset="UTF-8" />
         <meta name="color-scheme" content="light dark" />
         <title>Support</title>
-        <link rel="icon" type="image/png" href="resource://icons/48x48/app-browser.png" />
+        <link rel="icon" type="image/svg+xml" href="resource://icons/16x16/page-support.svg" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/ladybird.css" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/webui.css" />
         <style>
@@ -348,6 +348,11 @@
                 return "0x" + value.toString(16).padStart(digits, "0");
             }
 
+            function physicalDeviceType(value) {
+                const types = ["Other", "Integrated GPU", "Discrete GPU", "Virtual GPU", "CPU"];
+                return types[value] ?? `Unknown (${value})`;
+            }
+
             function vulkanVersion(value) {
                 return `${(value >>> 22) & 0x7f}.${(value >>> 12) & 0x3ff}.${value & 0xfff}`;
             }
@@ -451,7 +456,7 @@
                 return [
                     ["libavcodec", libraryVersion(ffmpeg.avcodec_version)],
                     ["libavutil", libraryVersion(ffmpeg.avutil_version)],
-                    ["Matches the bundled struct layouts", yesNo(ffmpeg.shares_bundled_struct_layouts)],
+                    ["Has a Vulkan decoder built for its version", yesNo(ffmpeg.has_vulkan_decoder_for_its_version)],
                 ];
             }
 
@@ -467,6 +472,7 @@
                 } else if (gpu) {
                     appendSection("GPU", [
                         ["Device", gpu.device_name],
+                        ["Device type", physicalDeviceType(gpu.device_type)],
                         ["Vendor and device ID", `${hex(gpu.vendor_id)}:${hex(gpu.device_id)}`],
                         ["Driver", `${gpu.driver_name} ${gpu.driver_info} (driver ID ${gpu.driver_id})`],
                         [

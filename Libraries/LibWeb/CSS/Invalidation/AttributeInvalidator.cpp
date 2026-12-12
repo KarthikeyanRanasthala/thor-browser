@@ -82,7 +82,8 @@ static void record_pseudo_classes_implied_by_attribute(DOM::Element& element, Ut
             auto is_read_write = SelectorMatching::element_matches_state(element, PseudoClass::ReadWrite);
             invalidate_style_after_read_write_state_change(element, !is_read_write);
         }
-        if (can_be_read_write || (is<HTML::HTMLElement>(element) && as<HTML::HTMLElement>(element).is_form_associated_custom_element()))
+        // NB: The readonly attribute bars an input element from constraint validation even where it does not apply.
+        if (can_be_read_write || is<HTML::HTMLInputElement>(element) || (is<HTML::HTMLElement>(element) && as<HTML::HTMLElement>(element).is_form_associated_custom_element()))
             invalidate_style_after_validity_change(element);
     } else if (attribute_name == HTML::AttributeNames::switch_) {
         record_element_state_changed(element, PseudoClass::Indeterminate, SelectorMatching::element_matches_state(element, PseudoClass::Indeterminate));
@@ -122,7 +123,7 @@ void invalidate_style_after_attribute_change(
         }
     }
     if (attribute_name != HTML::AttributeNames::style
-        && (element.is_presentational_hint(attribute_name)
+        && (element.attribute_is_presentational_hint(attribute_name)
             || (element.supports_dimension_attributes() && attribute_name.is_one_of(HTML::AttributeNames::width, HTML::AttributeNames::height)))) {
         // The width and height attributes of an element that supports them map to hints the way
         // the presentational hint attributes do. The hints are published now, as a declaration

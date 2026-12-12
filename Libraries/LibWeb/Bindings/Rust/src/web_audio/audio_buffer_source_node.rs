@@ -23,14 +23,14 @@ use super::audio_node::{
 };
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::audio_scheduled_source_node::AudioScheduledSourceNode;
-use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
+use super::base_audio_context::{AnyBaseAudioContext, AudioContextState, BaseAudioContext};
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 
 // https://webaudio.github.io/web-audio-api/#AudioBufferSourceNode
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct AudioBufferSourceNode {
     node: AudioScheduledSourceNode,
     buffer: Cell<Option<Ref<AudioBuffer>>>,
@@ -95,7 +95,7 @@ impl AudioBufferSourceNode {
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-audiobuffersourcenode-buffer
-    pub(crate) fn set_buffer(&self, cx: &mut CallContext, buffer: Option<Ref<AudioBuffer>>) -> WebIdlResult<()> {
+    pub(crate) fn set_buffer(&self, cx: &BrandedCallContext<'_>, buffer: Option<Ref<AudioBuffer>>) -> WebIdlResult<()> {
         // 1. Let new buffer be the AudioBuffer or null value to be assigned to buffer.
         let new_buffer = buffer;
 
@@ -128,51 +128,51 @@ impl AudioBufferSourceNode {
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-audiobuffersourcenode-buffer
-    pub(crate) fn buffer(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<AudioBuffer>>> {
+    pub(crate) fn buffer(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<AudioBuffer>>> {
         Ok(self.buffer.get())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-audiobuffersourcenode-playbackrate
-    pub(crate) fn playback_rate(&self, _: &mut CallContext) -> WebIdlResult<Ref<AudioParam>> {
+    pub(crate) fn playback_rate(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioParam>> {
         Ok(self.playback_rate)
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-audiobuffersourcenode-detune
-    pub(crate) fn detune(&self, _: &mut CallContext) -> WebIdlResult<Ref<AudioParam>> {
+    pub(crate) fn detune(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioParam>> {
         Ok(self.detune)
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-audiobuffersourcenode-loop
-    pub(crate) fn r#loop(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn r#loop(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.r#loop.get())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-audiobuffersourcenode-loop
-    pub(crate) fn set_loop(&self, _: &mut CallContext, value: bool) -> WebIdlResult<()> {
+    pub(crate) fn set_loop(&self, _: &BrandedCallContext<'_>, value: bool) -> WebIdlResult<()> {
         self.r#loop.set(value);
         self.queue_parameters_update(None, false);
         Ok(())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-audiobuffersourcenode-loopstart
-    pub(crate) fn loop_start(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn loop_start(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.loop_start.get())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-audiobuffersourcenode-loopstart
-    pub(crate) fn set_loop_start(&self, _: &mut CallContext, value: f64) -> WebIdlResult<()> {
+    pub(crate) fn set_loop_start(&self, _: &BrandedCallContext<'_>, value: f64) -> WebIdlResult<()> {
         self.loop_start.set(value);
         self.queue_parameters_update(None, false);
         Ok(())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-audiobuffersourcenode-loopend
-    pub(crate) fn loop_end(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn loop_end(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.loop_end.get())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-audiobuffersourcenode-loopend
-    pub(crate) fn set_loop_end(&self, _: &mut CallContext, value: f64) -> WebIdlResult<()> {
+    pub(crate) fn set_loop_end(&self, _: &BrandedCallContext<'_>, value: f64) -> WebIdlResult<()> {
         self.loop_end.set(value);
         self.queue_parameters_update(None, false);
         Ok(())
@@ -181,7 +181,7 @@ impl AudioBufferSourceNode {
     // https://webaudio.github.io/web-audio-api/#dom-audiobuffersourcenode-start
     pub(crate) fn start(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         when: f64,
         offset: Option<f64>,
         duration: Option<f64>,
@@ -236,13 +236,28 @@ impl AudioBufferSourceNode {
             .context_value()
             .add_playing_source(cx.vm(), self.node.parent().this());
 
-        // FIXME: 6. Send a control message to the associated AudioContext to start running its rendering thread only when all the following conditions are met:
+        // 6. Send a control message to the associated AudioContext to start running its rendering thread only when all the following conditions are met:
+        //    1. The context’s [[control thread state]] is suspended.
+        //    2. The context is allowed to start.
+        //    3. [[suspended by user]] flag is false.
+        // AD-HOC: Sources in an OfflineAudioContext are scheduled by start() and rendered by startRendering().
+        if let AnyBaseAudioContext::AudioContext(context) = self.node.parent().context_value()
+            && context.parent().control_state() == AudioContextState::Suspended
+            && context.allowed_to_start()
+            && !context.suspended_by_user()
+            // AD-HOC: As in resume(), only start rendering while the context's document is fully active.
+            && context.parent().document_is_fully_active()
+        {
+            // AD-HOC: Record startup now so another source started in the same task cannot request it again.
+            context.parent().set_control_state(AudioContextState::Running);
+            context.run_control_message_to_resume(cx.vm(), None);
+        }
         Ok(())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-audiobuffersourcenode-audiobuffersourcenode
     pub(crate) fn create(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         context: AnyBaseAudioContext,
         options: &AudioBufferSourceOptions,
     ) -> WebIdlResult<Ref<Self>> {
@@ -309,7 +324,7 @@ impl AudioBufferSourceNode {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         context: AnyBaseAudioContext,
         options: AudioBufferSourceOptions,
     ) -> WebIdlResult<Ref<Self>> {

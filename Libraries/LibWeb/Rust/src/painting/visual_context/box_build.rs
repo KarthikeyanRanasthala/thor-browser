@@ -16,11 +16,8 @@ use libgfx_rust::FloatPoint;
 pub(crate) struct BoxBuildEnvironment<'a, Arena> {
     pub layout_arena: &'a Arena,
     pub pixel_ratio: f64,
-}
-
-pub(crate) trait AnchorScrollShiftResolver {
-    fn default_scroll_shift_anchor(&self, slot: NodeSlotId) -> NodeSlotId;
-    fn spatial_node_index(&self, slot: NodeSlotId) -> SpatialNodeIndex;
+    pub force_dark: bool,
+    pub root_background_source: crate::painting::host::RootBackgroundSource,
 }
 
 #[derive(Clone)]
@@ -77,6 +74,12 @@ impl PaintableVisualContextAssignment {
             }
             None => (false, false),
         };
+        let is_scroll_container = crate::painting::style_queries::is_scroll_container(layout_arena, self.slot);
+        let scroll_container_flipped = layout_arena
+            .paintable_data(self.slot)
+            .has_flag(PaintableFlag::ScrollContainer)
+            != is_scroll_container;
+        let enclosing_stacking_context = self.record.stacking_context.enclosing_stacking_context;
         {
             let mut data = layout_arena.paintable_data_mut(self.slot);
             data.establishes_stacking_context = self.record.stacking_context.establishes_stacking_context;
@@ -93,11 +96,15 @@ impl PaintableVisualContextAssignment {
                 PaintableFlag::HiddenByEmptySvgMaskOrClip,
                 self.hidden_by_empty_svg_mask_or_clip,
             );
+            data.set_flag(PaintableFlag::ScrollContainer, is_scroll_container);
         }
         layout_arena.set_paintable_visual_context_record(self.slot, self.record, self.node_handles);
         if scroll_nodes_changed {
             layout_arena.note_paint_change(self.slot, RowPaintChange::EVERYTHING_IT_PAINTS);
             layout_arena.note_paint_change_in_paint_subtree(self.slot, RowPaintChange::SCROLL_METADATA);
+        }
+        if scroll_container_flipped {
+            layout_arena.note_overlays_of_stacking_context_may_move(enclosing_stacking_context);
         }
         if non_invertible_transform_flipped {
             layout_arena.note_paint_change(self.slot, RowPaintChange::ORDER | RowPaintChange::EVERYTHING_IT_PAINTS);
@@ -137,7 +144,6 @@ fn scroll_like_nodes_up_to_viewport(
 fn append_anchor_scroll_shift_nodes<Arena: PaintableRowsRead, Sink: VisualContextNodeSink>(
     env: &BoxBuildEnvironment<'_, Arena>,
     sink: &mut Sink,
-    resolver: &dyn AnchorScrollShiftResolver,
     layout_node: NodeSlotId,
     first_anchor_node: NodeSlotId,
     mut own_state: ContextRef,
@@ -146,8 +152,11 @@ fn append_anchor_scroll_shift_nodes<Arena: PaintableRowsRead, Sink: VisualContex
     let spatial_node_index = |node: NodeSlotId| {
         if node == layout_node {
             own_spatial_node_before_shifts
+        } else if env.layout_arena.paintable_visual_context_record(node).is_some() {
+            env.layout_arena.paintable_data(node).accumulated_visual_context.spatial
         } else {
-            resolver.spatial_node_index(node)
+            // A malformed anchor chain can reach a box before its first build.
+            VISUAL_VIEWPORT_NODE_INDEX
         }
     };
     let mut box_node = layout_node;
@@ -207,13 +216,15 @@ fn append_anchor_scroll_shift_nodes<Arena: PaintableRowsRead, Sink: VisualContex
             );
         }
         box_node = anchor_node;
-        anchor_node = resolver.default_scroll_shift_anchor(anchor_node);
+        anchor_node = env.layout_arena.default_scroll_shift_anchor(anchor_node);
     }
     own_state
 }
 
-// Positioned descendants skip intermediate overflow clips. Share the new clip when
-// their spatial and clip chains coincide; otherwise append it under their own chain.
+// Positioned descendants skip intermediate overflow clips. Share the new clip when their spatial and
+// clip chains coincide; otherwise append it under their own clip chain.
+// NB: The clip geometry is in the clipping box's own space, which differs from the chain's space when the
+//     chain skips a scroll node (e.g. fixed position descendants of a box in a scrolled document).
 fn append_clip_to_positioned_chain<Sink: VisualContextNodeSink>(
     sink: &mut Sink,
     chain: PositioningContext,
@@ -224,9 +235,52 @@ fn append_clip_to_positioned_chain<Sink: VisualContextNodeSink>(
     let clip = if chain.spatial == normal_before.spatial && chain.clip == normal_before.clip {
         normal_after.clip
     } else {
-        sink.append_clip_node(data, chain.clip, chain.spatial)
+        sink.append_clip_node(data, chain.clip, normal_before.spatial)
     };
     PositioningContext { clip, ..chain }
+}
+
+/// Which positioning chains the paint children of a box use, directly or through descendants whose
+/// containing block is outside their subtree. This follows the paint tree across stacking contexts,
+/// including positioned boxes that will be hoisted when the list is recorded.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PositionedDescendants {
+    absolute: bool,
+    fixed: bool,
+}
+
+impl PositionedDescendants {
+    pub(crate) fn of(
+        arena: &impl PaintableRowsRead,
+        slot: NodeSlotId,
+        cache: &mut crate::cow_map::CowMap<NodeSlotId, Self>,
+    ) -> Self {
+        use crate::css::css_enums::positioning;
+        use crate::painting::{paint_order, style_queries};
+
+        if let Some(&known) = cache.get(&slot) {
+            return known;
+        }
+        let mut used = Self::default();
+        paint_order::for_each_paint_child(arena, slot, |child| {
+            match style_queries::position(arena, child) {
+                positioning::ABSOLUTE => used.absolute = true,
+                positioning::FIXED => used.fixed = true,
+                _ => {}
+            }
+            if (used.absolute && used.fixed) || paint_order::first_paint_child(arena, child).is_none() {
+                return;
+            }
+            let (absolute_cb, fixed_cb) = style_queries::establishes_positioning_containing_blocks(arena, child);
+            if (!used.absolute && !absolute_cb) || (!used.fixed && !fixed_cb) {
+                let below = Self::of(arena, child, cache);
+                used.absolute |= below.absolute && !absolute_cb;
+                used.fixed |= below.fixed && !fixed_cb;
+            }
+        });
+        cache.insert(slot, used);
+        used
+    }
 }
 
 pub(crate) fn build_box_visual_context_nodes<Arena: PaintableRowsRead>(
@@ -234,10 +288,11 @@ pub(crate) fn build_box_visual_context_nodes<Arena: PaintableRowsRead>(
     sink: &mut BoxNodeWriter<'_>,
     slot: NodeSlotId,
     inherited: DescendantVisualContexts,
-    anchor_scroll_shift_resolver: &dyn AnchorScrollShiftResolver,
+    positioned_descendants: &mut crate::cow_map::CowMap<NodeSlotId, PositionedDescendants>,
 ) -> PaintableVisualContextAssignment {
     let layout_arena = env.layout_arena;
-    let (facts, svg_filter_bounds) = super::build::BoxFacts::gather(layout_arena, slot, env.pixel_ratio, true);
+    let (facts, svg_filter_bounds) =
+        super::build::BoxFacts::gather(layout_arena, slot, env.pixel_ratio, env.force_dark, true);
     let position = crate::painting::style_queries::position(layout_arena, slot);
     let is_fixed = position == crate::css::css_enums::positioning::FIXED;
     let is_absolute = position == crate::css::css_enums::positioning::ABSOLUTE;
@@ -276,14 +331,7 @@ pub(crate) fn build_box_visual_context_nodes<Arena: PaintableRowsRead>(
     // Build this element's own state from inherited state.
     let mut own_state = inherited_chain.with_effect(inherited.effect);
 
-    own_state = append_anchor_scroll_shift_nodes(
-        env,
-        sink,
-        anchor_scroll_shift_resolver,
-        layout_node,
-        facts.default_scroll_shift_anchor,
-        own_state,
-    );
+    own_state = append_anchor_scroll_shift_nodes(env, sink, layout_node, facts.default_scroll_shift_anchor, own_state);
 
     // Out-of-flow descendants can skip overflow and scroll clips from intermediate ancestors.
     let establishes_absolute_cb = facts.establishes_absolute_containing_block;
@@ -325,8 +373,21 @@ pub(crate) fn build_box_visual_context_nodes<Arena: PaintableRowsRead>(
 
     macro_rules! append_shared_effect {
         ($make:expr) => {{
-            let effect = sink.append_effect_node($make, own_state.effect, own_state.spatial, own_state.clip);
-            own_state.effect = effect;
+            let mut output_clip = own_state.clip;
+            let absolute_clip = state_for_absolute_position_descendants.clip;
+            let fixed_clip = state_for_fixed_position_descendants.clip;
+            let absolute_can_escape = !establishes_absolute_cb && absolute_clip != output_clip;
+            let fixed_can_escape = !establishes_fixed_cb && fixed_clip != output_clip;
+            if !output_clip.is_none() && (absolute_can_escape || fixed_can_escape) {
+                let used = PositionedDescendants::of(layout_arena, slot, positioned_descendants);
+                if absolute_can_escape && used.absolute {
+                    output_clip = sink.common_clip(output_clip, absolute_clip);
+                }
+                if fixed_can_escape && used.fixed {
+                    output_clip = sink.common_clip(output_clip, fixed_clip);
+                }
+            }
+            own_state.effect = sink.append_effect_node($make, own_state.effect, own_state.spatial, output_clip);
         }};
     }
 
@@ -353,8 +414,11 @@ pub(crate) fn build_box_visual_context_nodes<Arena: PaintableRowsRead>(
     let transform_data = facts.transform;
 
     let effects_layer_is_inside_transform_and_clips = facts.effects_layer_is_inside_transform_and_clips();
+    let blend_mode_composited_above_masks = facts.blend_mode_composited_above_masks();
     if facts.effects.is_some() && !effects_layer_is_inside_transform_and_clips {
         append_shared_effect!(EffectNodeData::Effects(facts.effects_data().unwrap()));
+    } else if let Some(blend_mode) = blend_mode_composited_above_masks {
+        append_shared_effect!(EffectNodeData::layer_blending_with(blend_mode));
     }
 
     let flattens_inherited_transform = inherited.flattens_inherited_transform;
@@ -484,7 +548,11 @@ pub(crate) fn build_box_visual_context_nodes<Arena: PaintableRowsRead>(
     // and clip nodes rather than above them. Masks apply to the filtered backdrop too, so the layer
     // also sits under the box's masks, and replay draws the backdrop into the outermost mask's layer.
     if effects_layer_is_inside_transform_and_clips {
-        append_shared_effect!(EffectNodeData::Effects(facts.effects_data().unwrap()));
+        let mut effects = facts.effects_data().unwrap();
+        if blend_mode_composited_above_masks.is_some() {
+            effects.blend_mode = libgfx_rust::CompositingAndBlendingOperator::Normal;
+        }
+        append_shared_effect!(EffectNodeData::Effects(effects));
     }
 
     if facts.needs_compositor_background_color_effect {
@@ -560,6 +628,16 @@ pub(crate) fn build_box_visual_context_nodes<Arena: PaintableRowsRead>(
         state_for_descendants =
             sink.append_spatial_node_under(state_for_descendants, SpatialData::Transform(viewport_transform_data));
     }
+
+    let backgrounds = crate::painting::record::paint::background_context::build_background_contexts(
+        env,
+        slot,
+        own_state,
+        state_for_descendants,
+        assignment.own_scroll_node_index,
+        sink,
+    );
+    sink.set_background_contexts(backgrounds);
 
     assignment.accumulated_visual_context_for_descendants = state_for_descendants;
     if establishes_absolute_cb {

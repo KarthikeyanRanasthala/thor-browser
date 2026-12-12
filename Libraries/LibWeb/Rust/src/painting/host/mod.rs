@@ -78,20 +78,7 @@ pub struct FfiPaintPreparationViewport {
 pub struct FfiPaintPreparationHostCallbacks {
     context: *mut std::ffi::c_void,
     viewport: extern "C" fn(*mut std::ffi::c_void, &mut FfiPaintPreparationViewport),
-    resolve_svg_filter: extern "C" fn(
-        *mut std::ffi::c_void,
-        &crate::render_state::BegunRead,
-        crate::layout::node_data::NodeSlotId,
-        *const std::ffi::c_void,
-        *mut std::ffi::c_void,
-    ) -> bool,
-    resolve_svg_paint_server: extern "C" fn(
-        *mut std::ffi::c_void,
-        &crate::render_state::BegunRead,
-        crate::layout::node_data::NodeSlotId,
-        bool,
-        *mut std::ffi::c_void,
-    ),
+    svg_paint_resources_document: extern "C" fn(*mut std::ffi::c_void) -> Option<&'static crate::dom::node::NodeCell>,
     require_display_list_recording: extern "C" fn(*mut std::ffi::c_void, bool),
 }
 
@@ -103,6 +90,7 @@ impl FfiPaintPreparationHostCallbacks {
                 visual_viewport_offset_x: 0.0,
                 visual_viewport_offset_y: 0.0,
                 visual_viewport_scale: 1.0,
+                force_dark: false,
             },
             device_viewport_size: libgfx_rust::IntSize::default(),
         };
@@ -110,29 +98,15 @@ impl FfiPaintPreparationHostCallbacks {
         viewport
     }
 
-    /// Writes the region and the primitives of the SVG filter that the `url()` value `url` of the row in `slot` names to
-    /// `filter`, and answers whether it names one.
-    pub(crate) fn resolve_svg_filter(
+    /// The document the SVG paint resources of the frame being painted resolve in, unless the DOM has moved on from the
+    /// frame.
+    pub(crate) fn svg_paint_resources_document(
         &self,
-        _: &crate::stage::MainThread,
-        read: &crate::render_state::BegunRead,
-        slot: crate::layout::node_data::NodeSlotId,
-        url: *const std::ffi::c_void,
-        filter: &mut crate::painting::svg_paint_resources::PublishedSvgFilter,
-    ) -> bool {
-        (self.resolve_svg_filter)(self.context, read, slot, url, (&raw mut *filter).cast())
-    }
-
-    /// Writes the paint server that the fill, or with `is_stroke` the stroke, of the row in `slot` names to `published`.
-    pub(crate) fn resolve_svg_paint_server(
-        &self,
-        _: &crate::stage::MainThread,
-        read: &crate::render_state::BegunRead,
-        slot: crate::layout::node_data::NodeSlotId,
-        is_stroke: bool,
-        published: &mut crate::painting::svg_paint_resources::PublishedSvgPaintServer,
-    ) {
-        (self.resolve_svg_paint_server)(self.context, read, slot, is_stroke, (&raw mut *published).cast());
+        main_thread: &crate::stage::MainThread,
+    ) -> Option<crate::dom::node_ref::NodeRef> {
+        // SAFETY: The host hands its live document over.
+        (self.svg_paint_resources_document)(self.context)
+            .map(|document| unsafe { crate::dom::node_ref::NodeRef::from_cell(document, main_thread) })
     }
 
     /// Has the document record its display list again, and with `request_frame` render a frame for it.

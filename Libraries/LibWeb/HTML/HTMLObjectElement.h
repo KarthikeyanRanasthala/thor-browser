@@ -11,16 +11,14 @@
 #include <LibCore/Forward.h>
 #include <LibGfx/Forward.h>
 #include <LibWeb/CSS/Sizing.h>
+#include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/NavigableContainer.h>
-#include <LibWeb/Layout/ImageProvider.h>
 
 namespace Web::HTML {
 
 class HTMLObjectElement final
-    : public NavigableContainer
-    , public Layout::ImageProvider {
+    : public NavigableContainer {
     WEB_WRAPPABLE(HTMLObjectElement, NavigableContainer)
-    GC_DECLARE_ALLOCATOR(HTMLObjectElement);
 
     enum class Representation {
         Unknown,
@@ -32,8 +30,8 @@ class HTMLObjectElement final
 public:
     virtual ~HTMLObjectElement() override;
 
-    virtual void form_associated_element_attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
-    virtual void form_associated_element_was_removed(DOM::Node*) override;
+    virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
+    virtual void removed_from(IsSubtreeRoot, DOM::Node* old_ancestor, DOM::Node& old_root) override;
 
     Utf16String type() const { return get_attribute_value(HTML::AttributeNames::type); }
 
@@ -46,13 +44,6 @@ public:
     CSS::SizeWithAspectRatio const& natural_size_of_content_document() const { return m_natural_size_of_content_document; }
     void set_natural_size_of_content_document(CSS::SizeWithAspectRatio const&);
 
-    // ^FormAssociatedElement
-    virtual bool is_form_associated_element() const override { return true; }
-
-    // ^FormAssociatedElement
-    // https://html.spec.whatwg.org/multipage/forms.html#category-listed
-    virtual bool is_listed() const override { return true; }
-
     // ^EventTarget
     virtual bool is_focusable() const override
     {
@@ -63,14 +54,9 @@ public:
     virtual void adopted_from(DOM::Document&) override;
 
 private:
-    HTMLObjectElement(DOM::Document&, DOM::QualifiedName);
-
-    virtual bool is_html_object_element() const override { return true; }
+    explicit HTMLObjectElement(DOM::RustMadePrefix);
 
     virtual void initialize_element() override;
-
-    virtual bool is_presentational_hint(Utf16FlyString const&) const override;
-    virtual void apply_presentational_hints(Vector<CSS::StyleProperty>&) const override;
 
     virtual CSS::ElementBoxKind box_kind() const override;
 
@@ -90,15 +76,16 @@ private:
     // ^DOM::Element
     virtual i32 default_tab_index_value() const override;
 
-    // ^Layout::ImageProvider
-    virtual GC::Ptr<DecodedImageData> decoded_image_data() const override { return image_data(); }
+    virtual void finalize() override;
 
     GC::Ptr<DecodedImageData> image_data() const;
+    GC::Ptr<SharedResourceRequest> resource_request() const { return static_cast<SharedResourceRequest*>(const_cast<void*>(m_image_provider_core.resource_request)); }
+
+    // NB: libweb_rust reads the image the element shows from this, see Rust/src/html/image_provider.rs.
+    DOM::RustFFI::ImageProviderCore m_image_provider_core {};
 
     Representation m_representation { Representation::Unknown };
     CSS::SizeWithAspectRatio m_natural_size_of_content_document;
-
-    GC::Ptr<SharedResourceRequest> m_resource_request;
 
     GC::Ptr<DOM::DocumentObserver> m_document_observer;
 
@@ -113,12 +100,5 @@ private:
     HashTable<u64> m_pending_resource_fetches;
     u64 m_last_resource_fetch_id { 0 };
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<HTML::HTMLObjectElement>() const { return is_html_object_element(); }
 
 }

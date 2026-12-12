@@ -99,14 +99,21 @@ public:
     virtual void die() override { ++m_die_count; }
     size_t die_count() const { return m_die_count; }
 
+    virtual void did_lose_peer_during_sync_request() override
+    {
+        ++m_lost_peer_during_sync_request_count;
+        ConnectionBase::did_lose_peer_during_sync_request();
+    }
+    size_t lost_peer_during_sync_request_count() const { return m_lost_peer_during_sync_request_count; }
+
     void inject_unprocessed_message(NonnullOwnPtr<IPC::Message> message)
     {
         m_unprocessed_messages.append(move(message));
     }
 
-    OwnPtr<IPC::Message> call_wait_for_specific_endpoint_message_impl(u32 endpoint_magic, int message_id, MayCancel may_cancel = MayCancel::No)
+    OwnPtr<IPC::Message> call_wait_for_specific_endpoint_message_impl(u32 endpoint_magic, int message_id, MayCancel may_cancel = MayCancel::No, Optional<MonotonicTime> deadline = {})
     {
-        return wait_for_specific_endpoint_message_impl(endpoint_magic, message_id, may_cancel);
+        return wait_for_specific_endpoint_message_impl(endpoint_magic, message_id, may_cancel, deadline);
     }
 
 protected:
@@ -125,6 +132,7 @@ private:
     }
 
     size_t m_die_count { 0 };
+    size_t m_lost_peer_during_sync_request_count { 0 };
 };
 
 struct PeerCloseOutcome {
@@ -203,6 +211,28 @@ TEST_CASE(taking_unprocessed_messages_includes_the_current_dispatch_batch)
     EXPECT_EQ(taken_count, 2u);
     EXPECT_EQ(stub.handle_count(), 1u);
     EXPECT(connection->take_unprocessed_messages(TEST_MAGIC, TARGET_MESSAGE_ID).is_empty());
+}
+
+TEST_CASE(waiting_for_a_message_takes_it_from_the_current_dispatch_batch)
+{
+    Core::EventLoop loop;
+    auto pair = TRY_OR_FAIL(IPC::Transport::create_paired());
+    CountingStub stub;
+    auto connection = TestConnection::construct(stub, move(pair.local));
+    Optional<u64> taken_sequence;
+    stub.on_message = [&](IPC::Message const& message) {
+        if (message.message_id() != OTHER_MESSAGE_ID)
+            return;
+        auto taken = connection->call_wait_for_specific_endpoint_message_impl(TEST_MAGIC, TARGET_MESSAGE_ID, TestConnection::MayCancel::No, MonotonicTime::now() + AK::Duration::from_seconds(1));
+        if (taken)
+            taken_sequence = static_cast<TestMessage const&>(*taken).sequence();
+    };
+    connection->inject_unprocessed_message(make<TestMessage>(OTHER_MESSAGE_ID));
+    connection->inject_unprocessed_message(make<TestMessage>(TARGET_MESSAGE_ID, 1));
+    connection->inject_unprocessed_message(make<TestMessage>(TARGET_MESSAGE_ID, 2));
+    connection->handle_messages();
+    EXPECT_EQ(taken_sequence, 1u);
+    EXPECT_EQ(stub.handle_count(), 2u);
 }
 
 TEST_CASE(taking_unprocessed_messages_preserves_nested_batch_order_and_unrelated_messages)
@@ -553,6 +583,64 @@ TEST_CASE(sync_request_to_a_closed_peer_that_owns_this_process_shuts_down)
 
     while (loop.pump(Core::EventLoop::WaitMode::PollForEvents) != 0)
         ;
+}
+
+// A wait that finds the transport closed still takes the response that the peer sent before it went.
+TEST_CASE(sync_wait_takes_a_response_that_arrived_before_the_peer_closed)
+{
+    Core::EventLoop loop;
+
+    auto pair = TRY_OR_FAIL(IPC::Transport::create_paired());
+
+    CountingStub stub;
+    auto connection = TestConnection::construct(stub, move(pair.local));
+
+    {
+        CountingStub peer_stub;
+        auto peer = TestConnection::construct(peer_stub, TRY_OR_FAIL(pair.remote_handle.create_transport()));
+        TRY_OR_FAIL(peer->post_message(TestMessage { OTHER_MESSAGE_ID }));
+        TRY_OR_FAIL(peer->post_message(TestMessage { TARGET_MESSAGE_ID }));
+        peer->transport().close_after_sending_all_pending_messages();
+    }
+
+    // Nothing drains the transport before the wait, so the response is still in it when the wait begins.
+    auto deadline = MonotonicTime::now() + AK::Duration::from_seconds(10);
+    while (connection->is_open() && MonotonicTime::now() < deadline)
+        connection->wait_for_transport_to_become_readable(deadline);
+    EXPECT(!connection->is_open());
+    if (connection->is_open())
+        return;
+
+    EXPECT(connection->call_wait_for_specific_endpoint_message_impl(TEST_MAGIC, TARGET_MESSAGE_ID));
+    EXPECT_EQ(stub.handle_count(), 0u);
+
+    while (loop.pump(Core::EventLoop::WaitMode::PollForEvents) != 0)
+        ;
+}
+
+// The caller of a request that failed may still use the connection, which dying could let go of.
+TEST_CASE(sync_request_to_a_closed_peer_dies_from_the_event_loop)
+{
+    Core::EventLoop loop;
+
+    auto pair = TRY_OR_FAIL(IPC::Transport::create_paired());
+
+    CountingStub stub;
+    auto connection = TestConnection::construct(stub, move(pair.local));
+
+    {
+        auto hung_up_peer = move(pair.remote_handle);
+    }
+    connection->wait_for_transport_to_become_readable();
+
+    EXPECT(connection->post_sync_request(TestMessage { TARGET_MESSAGE_ID }).is_error());
+    EXPECT_EQ(connection->die_count(), 0u);
+    EXPECT_EQ(connection->lost_peer_during_sync_request_count(), 0u);
+
+    while (loop.pump(Core::EventLoop::WaitMode::PollForEvents) != 0)
+        ;
+    EXPECT(connection->die_count() > 0);
+    EXPECT_EQ(connection->lost_peer_during_sync_request_count(), 1u);
 }
 
 TEST_CASE(sync_wait_on_a_closed_peer_that_owns_this_process_shuts_down)

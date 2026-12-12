@@ -34,6 +34,12 @@ impl CommandPayloadBuilder {
         self.data_span_from(payload_relative_offset)
     }
 
+    fn append_path(&mut self, path: &libgfx_rust::path::Path) -> DisplayListDataSpan {
+        let payload_relative_offset = self.pad_payload_to_alignment(std::mem::align_of::<u32>());
+        path.serialize_into(&mut self.inline_payload);
+        self.data_span_from(payload_relative_offset)
+    }
+
     pub fn append_objects<T: FfiBytes>(&mut self, objects: impl IntoIterator<Item = T>) -> DisplayListDataSpan {
         let payload_relative_offset = self.pad_payload_to_alignment(std::mem::align_of::<T>());
         let object_size = std::mem::size_of::<T>();
@@ -86,6 +92,20 @@ impl CommandPayloadBuilder {
     pub fn inline_data(&self) -> &[u8] {
         &self.inline_payload
     }
+}
+
+/// An image layer blends either with the group being painted or with its own opaque background color.
+#[derive(Clone, Copy)]
+pub struct ImageBlend {
+    pub operator: CompositingAndBlendingOperator,
+    pub isolated_backdrop_color: Option<Color>,
+}
+
+impl ImageBlend {
+    pub const NORMAL: Self = Self {
+        operator: CompositingAndBlendingOperator::Normal,
+        isolated_backdrop_color: None,
+    };
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -326,12 +346,15 @@ pub struct DetachedRecords {
     outer_record_notes: Option<RecordNotes>,
     outer_ambient_inline_clips: Vec<PendingInlineClip>,
     outer_ambient_inline_transform: Option<AffineTransform>,
+    outer_enclosing_group_transform: Option<AffineTransform>,
 }
 
 pub struct OpenRecorderGroup {
     group: OpenGroup,
     context: ContextRef,
     suspended_ambient_inline_clips: Vec<PendingInlineClip>,
+    inline_transform: Option<AffineTransform>,
+    outer_enclosing_group_transform: Option<AffineTransform>,
 }
 
 #[derive(Default)]
@@ -345,6 +368,9 @@ pub struct DisplayListRecorder {
     context: ContextRef,
     ambient_inline_clips: Vec<PendingInlineClip>,
     ambient_inline_transform: Option<AffineTransform>,
+    // The transforms of the open groups recorded under one, from the space their content is drawn in to the space
+    // outside them.
+    enclosing_group_transform: Option<AffineTransform>,
     // Present only while a recording for the display list dump notes where its records come from.
     record_noting: Option<Box<RecordNoting>>,
 }
@@ -437,24 +463,22 @@ impl DisplayListRecorder {
         std::mem::replace(&mut self.ambient_inline_transform, transform)
     }
 
+    pub fn enclosing_group_transform(&self) -> Option<AffineTransform> {
+        self.enclosing_group_transform
+    }
+
+    /// The transform from the space the next record is drawn in to the space outside the groups it is recorded in.
+    pub fn accumulated_inline_transform(&self) -> Option<AffineTransform> {
+        match (self.enclosing_group_transform, self.ambient_inline_transform) {
+            (Some(group_transform), Some(ambient_transform)) => {
+                Some(multiply_affine(group_transform, ambient_transform))
+            }
+            (group_transform, ambient_transform) => group_transform.or(ambient_transform),
+        }
+    }
+
     pub fn push_ambient_inline_clips(&mut self, inline_clips: &[PendingInlineClip]) {
         self.ambient_inline_clips.extend_from_slice(inline_clips);
-    }
-
-    /// Whether one of the ambient inline clips already keeps what is recorded under it within `rect`.
-    pub fn has_ambient_inline_clip_within(&self, rect: FloatRect) -> bool {
-        self.ambient_inline_clips.iter().any(|clip| clip.lies_within(rect))
-    }
-
-    /// Makes every ambient inline clip apply in `space`, whatever space the commands recorded under them draw in,
-    /// and hands back the clips as they were, for the caller to restore with [`Self::replace_ambient_inline_clips`].
-    pub fn move_ambient_inline_clips_to_space(&mut self, space: SpatialNodeIndex) -> Vec<PendingInlineClip> {
-        let clips_in_space = self
-            .ambient_inline_clips
-            .iter()
-            .map(|clip| clip.in_space(space))
-            .collect();
-        self.replace_ambient_inline_clips(clips_in_space)
     }
 
     pub fn replace_ambient_inline_clips(&mut self, inline_clips: Vec<PendingInlineClip>) -> Vec<PendingInlineClip> {
@@ -678,16 +702,7 @@ impl DisplayListRecorder {
     }
 
     pub fn fill_path(&mut self, params: FillPathParams<'_>) {
-        self.fill_path_with_compositing_and_blending_operator(params, CompositingAndBlendingOperator::Normal);
-    }
-
-    pub fn fill_path_with_compositing_and_blending_operator(
-        &mut self,
-        params: FillPathParams<'_>,
-        compositing_and_blending_operator: CompositingAndBlendingOperator,
-    ) {
-        if compositing_and_blending_operator == CompositingAndBlendingOperator::Normal
-            && let PaintStyleOrColor::Color(color) = &params.paint_style_or_color
+        if let PaintStyleOrColor::Color(color) = &params.paint_style_or_color
             && color.alpha() == 0
         {
             return;
@@ -699,7 +714,7 @@ impl DisplayListRecorder {
         let resolved = self.resolve_paint_style_or_color(&params.paint_style_or_color, params.force_dark_role);
         let resolved_paint = resolved.as_ref().unwrap_or(&params.paint_style_or_color);
         let mut payload = CommandPayloadBuilder::new::<FillPath>(&self.builder);
-        let path_data = payload.append_data(&params.path.serialize_to_bytes(), std::mem::align_of::<u32>());
+        let path_data = payload.append_path(params.path);
         let (paint_kind, color, paint_style) = Self::resolve_paint(&mut payload, resolved_paint);
         let command = FillPath {
             path_bounding_rect,
@@ -710,7 +725,6 @@ impl DisplayListRecorder {
             paint_style,
             winding_rule: params.winding_rule,
             should_anti_alias: params.should_anti_alias,
-            compositing_and_blending_operator,
         };
         self.append_command(&command, payload.inline_data());
     }
@@ -735,7 +749,7 @@ impl DisplayListRecorder {
         let resolved = self.resolve_paint_style_or_color(&params.paint_style_or_color, params.force_dark_role);
         let resolved_paint = resolved.as_ref().unwrap_or(&params.paint_style_or_color);
         let mut payload = CommandPayloadBuilder::new::<StrokePath>(&self.builder);
-        let path_data = payload.append_data(&params.path.serialize_to_bytes(), std::mem::align_of::<u32>());
+        let path_data = payload.append_path(params.path);
         let dash_array = payload.append_f32s(&params.dash_array);
         let (paint_kind, color, paint_style) = Self::resolve_paint(&mut payload, resolved_paint);
         let command = StrokePath {
@@ -764,11 +778,18 @@ impl DisplayListRecorder {
         self.append_command(&DrawEllipse { rect, color, thickness }, &[]);
     }
 
+    fn resolve_backdrop_color(&mut self, blend: ImageBlend) -> OptionalColor {
+        blend
+            .isolated_backdrop_color
+            .map(|color| self.resolve_color(color, ForceDarkRole::Background))
+            .into()
+    }
+
     pub fn fill_rect_with_linear_gradient(
         &mut self,
         gradient_rect: IntRect,
         data: &LinearGradientData,
-        compositing_and_blending_operator: CompositingAndBlendingOperator,
+        blend: ImageBlend,
         force_dark_role: ForceDarkRole,
     ) {
         if gradient_rect.is_empty() {
@@ -785,7 +806,8 @@ impl DisplayListRecorder {
             first_stop_position: data.first_stop_position,
             repeat_length: data.repeat_length,
             interpolation_method: data.interpolation_method,
-            compositing_and_blending_operator,
+            compositing_and_blending_operator: blend.operator,
+            isolated_backdrop_color: self.resolve_backdrop_color(blend),
         };
         self.append_command(&command, payload.inline_data());
     }
@@ -795,7 +817,7 @@ impl DisplayListRecorder {
         rect: IntRect,
         data: &ConicGradientData,
         position: IntPoint,
-        compositing_and_blending_operator: CompositingAndBlendingOperator,
+        blend: ImageBlend,
         force_dark_role: ForceDarkRole,
     ) {
         if rect.is_empty() {
@@ -813,7 +835,8 @@ impl DisplayListRecorder {
             repeat_length: data.repeat_length,
             interpolation_method: data.interpolation_method,
             position,
-            compositing_and_blending_operator,
+            compositing_and_blending_operator: blend.operator,
+            isolated_backdrop_color: self.resolve_backdrop_color(blend),
         };
         self.append_command(&command, payload.inline_data());
     }
@@ -824,7 +847,7 @@ impl DisplayListRecorder {
         data: &RadialGradientData,
         center: IntPoint,
         size: IntSize,
-        compositing_and_blending_operator: CompositingAndBlendingOperator,
+        blend: ImageBlend,
         force_dark_role: ForceDarkRole,
     ) {
         if rect.is_empty() {
@@ -840,7 +863,8 @@ impl DisplayListRecorder {
             interpolation_method: data.interpolation_method,
             center,
             size,
-            compositing_and_blending_operator,
+            compositing_and_blending_operator: blend.operator,
+            isolated_backdrop_color: self.resolve_backdrop_color(blend),
         };
         self.append_command(&command, payload.inline_data());
     }
@@ -869,7 +893,7 @@ impl DisplayListRecorder {
                 scaling_mode,
                 spatial_node_index: self.context.spatial,
                 snap_origin_if_untransformed: self
-                    .ambient_inline_transform
+                    .accumulated_inline_transform()
                     .is_none_or(|transform| transform.is_identity()),
             },
             &[],
@@ -916,8 +940,7 @@ impl DisplayListRecorder {
         src_rect: Option<FloatRect>,
         frame_id: ImageFrameResourceId,
         scaling_mode: ScalingMode,
-        compositing_and_blending_operator: CompositingAndBlendingOperator,
-        isolated_backdrop_color: Option<Color>,
+        blend: ImageBlend,
         force_dark_role: ForceDarkRole,
     ) {
         if dst_rect.is_empty() {
@@ -926,10 +949,7 @@ impl DisplayListRecorder {
         if src_rect.is_some_and(|src| src.is_empty()) {
             return;
         }
-        // The lone-layer backdrop paints as this element's background, so it resolves like one; the player then
-        // blends it as handed over and filters only the image.
-        let isolated_backdrop_color =
-            isolated_backdrop_color.map(|color| self.resolve_color(color, ForceDarkRole::Background));
+        let isolated_backdrop_color = self.resolve_backdrop_color(blend);
         let apply_force_dark = self.force_dark_applies(force_dark_role);
         self.append_command(
             &DrawScaledDecodedImageFrame {
@@ -937,9 +957,10 @@ impl DisplayListRecorder {
                 src_rect: OptionalFloatRect::from(src_rect),
                 frame_id,
                 scaling_mode,
-                compositing_and_blending_operator,
-                isolated_backdrop_color: OptionalColor::from(isolated_backdrop_color),
+                compositing_and_blending_operator: blend.operator,
+                isolated_backdrop_color,
                 apply_force_dark,
+                force_dark_as_fill: force_dark_role == ForceDarkRole::BackgroundFill,
             },
             &[],
         );
@@ -954,17 +975,13 @@ impl DisplayListRecorder {
         scaling_mode: ScalingMode,
         repeat_x: bool,
         repeat_y: bool,
-        compositing_and_blending_operator: CompositingAndBlendingOperator,
-        isolated_backdrop_color: Option<Color>,
+        blend: ImageBlend,
         force_dark_role: ForceDarkRole,
     ) {
         if dst_rect.is_empty() || clip_rect.is_empty() {
             return;
         }
-        // The lone-layer backdrop paints as this element's background, so it resolves like one; the player then
-        // blends it as handed over and filters only the image.
-        let isolated_backdrop_color =
-            isolated_backdrop_color.map(|color| self.resolve_color(color, ForceDarkRole::Background));
+        let isolated_backdrop_color = self.resolve_backdrop_color(blend);
         let apply_force_dark = self.force_dark_applies(force_dark_role);
         self.append_command(
             &DrawRepeatedDecodedImageFrame {
@@ -976,9 +993,10 @@ impl DisplayListRecorder {
                     x: repeat_x,
                     y: repeat_y,
                 },
-                compositing_and_blending_operator,
-                isolated_backdrop_color: OptionalColor::from(isolated_backdrop_color),
+                compositing_and_blending_operator: blend.operator,
+                isolated_backdrop_color,
                 apply_force_dark,
+                force_dark_as_fill: force_dark_role == ForceDarkRole::BackgroundFill,
             },
             &[],
         );
@@ -986,6 +1004,16 @@ impl DisplayListRecorder {
 
     pub fn begin_isolated_group(&mut self) -> OpenRecorderGroup {
         self.begin_group::<DrawIsolatedGroup>()
+    }
+
+    pub fn begin_isolated_group_under_transform(&mut self, transform: AffineTransform) -> OpenRecorderGroup {
+        let mut group = self.begin_isolated_group();
+        group.inline_transform = Some(transform);
+        self.enclosing_group_transform = Some(match self.enclosing_group_transform {
+            Some(enclosing_group_transform) => multiply_affine(enclosing_group_transform, transform),
+            None => transform,
+        });
+        group
     }
 
     pub fn begin_mask_content(&mut self) -> OpenRecorderGroup {
@@ -1009,12 +1037,14 @@ impl DisplayListRecorder {
             outer_record_notes: self.take_record_notes(),
             outer_ambient_inline_clips: std::mem::take(&mut self.ambient_inline_clips),
             outer_ambient_inline_transform: self.ambient_inline_transform.take(),
+            outer_enclosing_group_transform: self.enclosing_group_transform.take(),
         }
     }
 
     pub fn finish_detached_records(&mut self, detached: DetachedRecords) -> Vec<u8> {
         debug_assert!(self.ambient_inline_clips.is_empty());
         self.ambient_inline_transform = detached.outer_ambient_inline_transform;
+        self.enclosing_group_transform = detached.outer_enclosing_group_transform;
         self.ambient_inline_clips = detached.outer_ambient_inline_clips;
         if let (Some(noting), Some(outer_record_notes)) = (&mut self.record_noting, detached.outer_record_notes) {
             noting.notes = outer_record_notes;
@@ -1048,6 +1078,8 @@ impl DisplayListRecorder {
             group: self.builder.begin_group::<C>(suspended_ambient_inline_clips.clone()),
             context: self.context,
             suspended_ambient_inline_clips,
+            inline_transform: None,
+            outer_enclosing_group_transform: self.enclosing_group_transform,
         }
     }
 
@@ -1095,8 +1127,10 @@ impl DisplayListRecorder {
             compositing_and_blending_operator: effects.compositing_and_blending_operator,
             mask_kind: effects.mask_kind,
         };
-        self.builder.finish_group(group.group, &command, group.context);
+        self.builder
+            .finish_group_with_inline_transform(group.group, &command, group.context, group.inline_transform);
         self.ambient_inline_clips = group.suspended_ambient_inline_clips;
+        self.enclosing_group_transform = group.outer_enclosing_group_transform;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1108,7 +1142,7 @@ impl DisplayListRecorder {
         tile_size: IntSize,
         tile_step: FloatSize,
         scaling_mode: ScalingMode,
-        compositing_and_blending_operator: CompositingAndBlendingOperator,
+        blend: ImageBlend,
         repeat: Repeat,
     ) {
         debug_assert_eq!(self.context, group.context);
@@ -1122,7 +1156,8 @@ impl DisplayListRecorder {
             tile_step,
             tile: self.builder.group_content_span(&group.group),
             scaling_mode,
-            compositing_and_blending_operator,
+            compositing_and_blending_operator: blend.operator,
+            isolated_backdrop_color: self.resolve_backdrop_color(blend),
             repeat,
         };
         self.builder
@@ -1243,7 +1278,9 @@ impl DisplayListRecorder {
         self.append_command(&shadow, &[]);
     }
 
-    /// Paints a box shadow cast from the shape `shape_path`, outside the shape, or inside it when `inner`.
+    /// Paints a box shadow cast from the shape `shape_path`, outside the shape, or inside it when `inner`. The shadow's
+    /// shape before its offset is `spread_shadow_shape_path` when given, and otherwise `shape_path` grown or shrunk by
+    /// the spread distance.
     #[allow(clippy::too_many_arguments)]
     pub fn paint_path_box_shadow(
         &mut self,
@@ -1252,12 +1289,17 @@ impl DisplayListRecorder {
         spread_distance: f32,
         offset: FloatPoint,
         shape_path: &libgfx_rust::path::Path,
+        spread_shadow_shape_path: Option<&libgfx_rust::path::Path>,
         inner: bool,
         force_dark_role: ForceDarkRole,
     ) {
         let color = self.resolve_color(color, force_dark_role);
         let mut payload = CommandPayloadBuilder::new::<PaintPathBoxShadow>(&self.builder);
-        let shape_path_data = payload.append_data(&shape_path.serialize_to_bytes(), std::mem::align_of::<u32>());
+        let shape_path_data = payload.append_path(shape_path);
+        let spread_shadow_shape_path_data = match spread_shadow_shape_path {
+            Some(path) => payload.append_path(path),
+            None => DisplayListDataSpan::default(),
+        };
         let command = PaintPathBoxShadow {
             color,
             blur_radius,
@@ -1265,6 +1307,7 @@ impl DisplayListRecorder {
             offset,
             shape_path_bounding_rect: FloatRect::from_array(shape_path.bounding_box()),
             shape_path_data,
+            spread_shadow_shape_path_data,
             inner,
         };
         self.append_command(&command, payload.inline_data());
@@ -1460,6 +1503,7 @@ impl DisplayListRecorder {
                 recorded_size,
                 records: DisplayListDataSpan::default(),
                 requires_direct_replay: false,
+                apply_force_dark: self.force_dark.is_some(),
             },
             &[],
         );

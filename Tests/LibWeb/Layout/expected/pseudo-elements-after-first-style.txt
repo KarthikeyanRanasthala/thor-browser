@@ -38,8 +38,8 @@ Viewport <#document> at [0,0] [0+0+0 800 0+0+0] [0+0+0 600 0+0+0] [BFC] children
         ListItemBox <li.gen> at [8,72] [0+0+0 784 0+0+0] [0+0+0 16 0+0+0] children: inline
           frag 0 from TextNode start: 0, length: 10, rect: [29.34375,72 78.84375x16] baseline: 13
               "inserted 1"
-          ListItemMarkerBox <(anonymous)> at [-6,72] [0+0+0 13.84375 0+0+0] [0+0+0 16 0+0+0] [BFC] children: inline
-            frag 0 from GeneratedTextNode start: 0, length: 2, rect: [-6,72 13.84375x16] baseline: 13
+          ListItemMarkerBox <(anonymous)> at [-11,72] [0+0+0 13.84375 0+0+0] [0+0+0 16 0+0+0] [BFC] children: inline
+            frag 0 from GeneratedTextNode start: 0, length: 2, rect: [-11,72 13.84375x16] baseline: 13
                 "• "
             GeneratedTextNode <(anonymous)> (not painted)
           InlineNode <(anonymous)> at [8,72] [0+0+0 21.34375 0+0+0] [0+0+0 16 0+0+0]
@@ -71,5 +71,5 @@ Viewport <#document> at [0,0] [0+0+0 800 0+0+0] [0+0+0 600 0+0+0] [BFC] children
 
 SC for Viewport<#document> [0,0 800x600] (z-index: auto)
  SC for BlockContainer<HTML> [0,0 800x112] (z-index: auto)
- SC for BlockContainer(anonymous) [0,0 800x600] (z-index: auto)
- SC for BlockContainer<DIALOG>#dialog [378.03125,292 43.921875x16] (z-index: auto)
+ SC for BlockContainer(anonymous) [0,0 800x600] (z-index: top layer)
+ SC for BlockContainer<DIALOG>#dialog [378.03125,292 43.921875x16] (z-index: top layer)

@@ -1,6 +1,7 @@
 ladybird_test_suite(LibMedia)
 
 set(TEST_SOURCES
+    LoadBundledFFmpeg.cpp
     TestADTSDemuxer.cpp
     TestADTSFrameHeader.cpp
     TestADTSReader.cpp
@@ -8,6 +9,7 @@ set(TEST_SOURCES
     TestAudioBlockTimingRing.cpp
     TestAudioDiscardIntervals.cpp
     TestAudioMixer.cpp
+    TestAudioSinks.cpp
     TestBitReader.cpp
     TestBufferedRanges.cpp
     TestCICP.cpp
@@ -26,6 +28,7 @@ set(TEST_SOURCES
     TestID3.cpp
     TestIncrementallyPopulatedStream.cpp
     TestISOBMFF.cpp
+    TestLiveDemuxer.cpp
     TestMatroskaDemuxer.cpp
     TestMediaSupport.cpp
     TestMediaTime.cpp
@@ -35,13 +38,16 @@ set(TEST_SOURCES
     TestMP3StreamInfo.cpp
     TestNonReferenceFrameDetector.cpp
     TestOggDemuxer.cpp
+    TestPairedVideoDecoders.cpp
     TestParseMatroska.cpp
     TestPipelineNodes.cpp
     TestPlaybackManager.cpp
+    TestRawYUV.cpp
     TestRemoteVideoDecoder.cpp
     TestRemoteVideoNode.cpp
     TestSourceBufferDemuxer.cpp
     TestTimeRanges.cpp
+    TestVideoEncoder.cpp
     TestVideoFramePool.cpp
     TestVorbisDecode.cpp
     TestVP9Decode.cpp
@@ -58,6 +64,7 @@ if (APPLE)
 endif()
 if (WIN32)
     list(APPEND TEST_SOURCES
+        TestD3D12Decode.cpp
         TestWindowsMediaFoundationAudioDecode.cpp
         TestWindowsMediaFoundationDecode.cpp
     )
@@ -70,6 +77,9 @@ if (LINUX)
     if (USE_VULKAN_DMABUF_IMAGES)
         list(APPEND TEST_SOURCES TestFFmpegVulkanDecode.cpp)
     endif()
+    if (USE_VAAPI)
+        list(APPEND TEST_SOURCES TestFFmpegVAAPIDecode.cpp)
+    endif()
 
     # Loads the bundled libavcodec in place of a system one, which needs it to be a shared library.
     find_library(LADYBIRD_BUNDLED_LIBAVCODEC NAMES ${AVCODEC_LIBRARIES} PATHS ${AVCODEC_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
@@ -81,10 +91,22 @@ endif()
 target_sources(TestLibMedia PRIVATE ${TEST_SOURCES})
 target_link_libraries(TestLibMedia PRIVATE LibAudio LibFileSystem LibGfx LibIPC LibMedia LibMediaCodecs LibThreading)
 # The header of FFmpegChannelLayout includes FFmpeg's headers.
-target_link_libraries(TestLibMedia PRIVATE PkgConfig::AVCODEC PkgConfig::AVUTIL)
+if (LINUX AND NOT ANDROID)
+    ladybird_use_bundled_ffmpeg_headers(TestLibMedia)
+else()
+    target_link_libraries(TestLibMedia PRIVATE PkgConfig::AVCODEC PkgConfig::AVUTIL)
+endif()
 
 if ("TestFFmpegVulkanDecode.cpp" IN_LIST TEST_SOURCES)
     target_link_libraries(TestLibMedia PRIVATE LibPlatformFeatures Vulkan::Vulkan)
+endif()
+
+if (WIN32)
+    target_link_libraries(TestLibMedia PRIVATE LibPlatformFeatures dxguid)
+endif()
+
+if ("TestH265Decode.cpp" IN_LIST TEST_SOURCES)
+    target_link_libraries(TestLibMedia PRIVATE LibPlatformFeatures)
 endif()
 
 if ("TestSystemFFmpeg.cpp" IN_LIST TEST_SOURCES)

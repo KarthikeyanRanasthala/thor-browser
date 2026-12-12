@@ -27,7 +27,8 @@ use super::css_unparsed_value::CSSUnparsedValue;
 use super::typed_om;
 use crate::bindings::conversions::{ToJs, UsvString};
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, wrap};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 use libjs_rust::api::{ThrowCompletionOr, Value};
 
 /// https://drafts.css-houdini.org/css-typed-om-1/#create-an-internal-representation
@@ -39,7 +40,6 @@ pub(crate) enum PerformTypeCheck {
 
 /// An object of CSSStyleValue or of an interface that inherits from it.
 #[derive(Clone, Copy, Trace)]
-#[gc(crate = libjs_rust)]
 #[expect(clippy::enum_variant_names, reason = "the variants are named after the interfaces")]
 pub(crate) enum AnyCSSStyleValue {
     CSSStyleValue(Ref<CSSStyleValue>),
@@ -146,7 +146,7 @@ impl AnyCSSStyleValue {
 }
 
 impl ToJs for AnyCSSStyleValue {
-    fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
+    fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
         Ok(match self {
             Self::CSSStyleValue(object) => Value::from_object(wrap(cx, object)),
             Self::CSSImageValue(object) => Value::from_object(wrap(cx, object)),
@@ -160,7 +160,6 @@ impl ToJs for AnyCSSStyleValue {
 
 // https://drafts.css-houdini.org/css-typed-om-1/#cssstylevalue
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct CSSStyleValue {
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-cssstylevalue-associatedproperty-slot
     #[gc(untraced)]
@@ -258,13 +257,13 @@ impl CSSStyleValue {
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#stylevalue-serialization
-    pub(crate) fn to_string(&self, cx: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn to_string(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         self.object().serialize(cx.vm())
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-cssstylevalue-parse
     pub(crate) fn parse(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         property: UsvString,
         css_text: UsvString,
     ) -> WebIdlResult<AnyCSSStyleValue> {
@@ -276,7 +275,7 @@ impl CSSStyleValue {
 
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-cssstylevalue-parseall
     pub(crate) fn parse_all<'vm>(
-        cx: &mut CallContext<'vm>,
+        cx: &BrandedCallContext<'vm>,
         property: UsvString,
         css_text: UsvString,
     ) -> WebIdlResult<MarkedVec<'vm, AnyCSSStyleValue>> {

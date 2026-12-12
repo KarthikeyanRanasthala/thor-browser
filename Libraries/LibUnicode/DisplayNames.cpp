@@ -18,27 +18,6 @@
 
 namespace Unicode {
 
-LanguageDisplay language_display_from_string(Utf16View language_display)
-{
-    if (language_display == "standard"sv)
-        return LanguageDisplay::Standard;
-    if (language_display == "dialect"sv)
-        return LanguageDisplay::Dialect;
-    VERIFY_NOT_REACHED();
-}
-
-Utf16String language_display_to_string(LanguageDisplay language_display)
-{
-    switch (language_display) {
-    case LanguageDisplay::Standard:
-        return "standard"_utf16;
-    case LanguageDisplay::Dialect:
-        return "dialect"_utf16;
-    default:
-        VERIFY_NOT_REACHED();
-    }
-}
-
 Optional<Utf16String> language_display_name(StringView locale, StringView language, LanguageDisplay display)
 {
     auto locale_data = LocaleData::for_locale(locale);
@@ -55,6 +34,8 @@ Optional<Utf16String> language_display_name(StringView locale, StringView langua
 
     icu::UnicodeString result;
     display_names.localeDisplayName(language_data->locale().getName(), result);
+    if (static_cast<bool>(result.isBogus()))
+        return {};
 
     return icu_string_to_utf16_string(result);
 }
@@ -73,6 +54,8 @@ Optional<Utf16String> region_display_name(StringView locale, StringView region)
 
     icu::UnicodeString result;
     locale_data->standard_display_names().regionDisplayName(icu_region.getCountry(), result);
+    if (static_cast<bool>(result.isBogus()))
+        return {};
 
     return icu_string_to_utf16_string(result);
 }
@@ -91,6 +74,8 @@ Optional<Utf16String> script_display_name(StringView locale, StringView script)
 
     icu::UnicodeString result;
     locale_data->standard_display_names().scriptDisplayName(icu_script.getScript(), result);
+    if (static_cast<bool>(result.isBogus()))
+        return {};
 
     return icu_string_to_utf16_string(result);
 }
@@ -110,6 +95,8 @@ Optional<Utf16String> calendar_display_name(StringView locale, StringView calend
 
     icu::UnicodeString result;
     locale_data->standard_display_names().keyValueDisplayName("calendar", ByteString(calendar).characters(), result);
+    if (static_cast<bool>(result.isBogus()))
+        return {};
 
     return icu_string_to_utf16_string(result);
 }

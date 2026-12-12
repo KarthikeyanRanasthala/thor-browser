@@ -6,9 +6,11 @@
 
 #pragma once
 
+#include <AK/HashTable.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/RefCounted.h>
 #include <AK/RefPtr.h>
+#include <AK/Vector.h>
 #include <AK/Weakable.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
@@ -17,9 +19,9 @@
 #include <LibWebCommon/HTML/EmbedderPolicy.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
+#include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
-#include <LibWebView/LocalFileRoot.h>
 
 namespace WebView {
 
@@ -42,6 +44,9 @@ public:
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-creation-url
     URL::URL const& creation_url() const { return m_creation_url; }
 
+    Vector<URL::URL> const& favicon_redirect_sources() const { return m_favicon_redirect_sources; }
+    void set_favicon_redirect_sources(Vector<URL::URL> sources) { m_favicon_redirect_sources = move(sources); }
+
     // https://dom.spec.whatwg.org/#concept-document-origin
     URL::Origin const& origin() const { return m_origin; }
     void set_origin_for_testing(URL::Origin origin) { m_origin = move(origin); }
@@ -54,6 +59,11 @@ public:
 
     // https://html.spec.whatwg.org/multipage/browsers.html#active-sandboxing-flag-set
     Web::HTML::SandboxingFlagSet active_sandboxing_flag_set() const { return m_active_sandboxing_flag_set; }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#snapshotting-source-snapshot-params
+    // allows downloading: false if sourceDocument's active sandboxing flag set has the sandboxed downloads browsing
+    //                     context flag set; otherwise true
+    bool allows_downloading() const { return !has_flag(m_active_sandboxing_flag_set, Web::HTML::SandboxingFlagSet::SandboxedDownloads); }
 
     // https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
     bool is_initial_about_blank() const { return m_is_initial_about_blank == IsInitialAboutBlank::Yes; }
@@ -72,9 +82,26 @@ public:
     void set_permissions_policy(Web::PermissionsPolicy::PermissionsPolicy permissions_policy) { m_permissions_policy = move(permissions_policy); }
     bool is_allowed_to_use(Web::PermissionsPolicy::PolicyControlledFeature) const;
 
+    // https://html.spec.whatwg.org/multipage/dom.html#internal-ancestor-origin-objects-list-creation-steps
+    // The iframe referrer policy that the process hosting the document creates its internal ancestor origin objects
+    // list with. Processes that host a descendant of the document but not the document itself rebuild the list from it.
+    Web::ReferrerPolicy::ReferrerPolicy iframe_referrer_policy() const { return m_iframe_referrer_policy; }
+    void set_iframe_referrer_policy(Web::ReferrerPolicy::ReferrerPolicy policy) { m_iframe_referrer_policy = policy; }
+
     // https://html.spec.whatwg.org/multipage/dom.html#completely-loaded
     bool is_completely_loaded() const { return m_completely_loaded; }
     void set_completely_loaded() { m_completely_loaded = true; }
+    bool has_dispatched_dom_content_loaded() const { return m_has_dispatched_dom_content_loaded; }
+    void set_has_dispatched_dom_content_loaded() { m_has_dispatched_dom_content_loaded = true; }
+    // Whether extensions were told that the document completely loaded, which they are once, as it is active.
+    bool extensions_were_told_of_completion() const { return m_extensions_were_told_of_completion; }
+    void set_extensions_were_told_of_completion() { m_extensions_were_told_of_completion = true; }
+
+    // https://w3c.github.io/pointerlock/#dom-element-requestpointerlock
+    // Whether the document has previously released a successful pointer lock with exitPointerLock(), and has not
+    // locked the pointer since. It may then lock the pointer again without a transient activation.
+    bool has_released_pointer_lock() const { return m_has_released_pointer_lock; }
+    void set_has_released_pointer_lock(bool released) { m_has_released_pointer_lock = released; }
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#unload-counter
     // NB: Nonzero from when unload a document and its descendants starts for the document until the task that unloads
@@ -100,15 +127,29 @@ public:
     // document may not. Other opener policies only keep cross-origin windows away.
     bool may_share_a_process_with_tabs_of_its_origin() const;
 
-    // Whether this is local file content, whose process may read local files under its root: a document created from a
-    // file: URL that the UI process read, or from a blob: URL that local file content added.
-    bool is_local_file_content() const { return m_local_file_root.has_value(); }
-    Optional<LocalFileRoot> const& local_file_root() const { return m_local_file_root; }
-    void determine_whether_it_is_local_file_content(BlobURLStore const*, Optional<LocalFileRoot> root_of_read_file);
+    // Whether this is local file content, whose process may read local files: a document created from a file: URL, or
+    // from a blob: URL whose entry local file content added.
+    bool is_local_file_content() const { return m_is_local_file_content; }
+    void determine_whether_it_is_local_file_content(BlobURLStore const*, URL::Origin const& resource_origin);
 
     // The host of the WebUI the document displays, if it was created from the about: URL of a page with a channel to
     // the UI process.
     Optional<String> const& web_ui_host() const { return m_web_ui_host; }
+
+    // Whether the browser made the document's content, as it does for an error page or the PDF viewer.
+    bool is_the_browsers_own() const { return m_is_the_browsers_own; }
+    void set_is_the_browsers_own() { m_is_the_browsers_own = true; }
+
+    // The UUID of the WebExtension whose page this is, if its origin is that of an extension: a document created from
+    // one of its URLs, or one that inherited the origin of such a document.
+    Optional<String> const& extension_uuid() const { return m_extension_uuid; }
+
+    // The serial of the last extension that had loaded as the document got its content scripts, or as it was created if
+    // it got none from the browser, so that no extension that loaded later counts its scripts as its own.
+    u64 extension_load_serial() const { return m_extension_load_serial; }
+    // The load serials of the extensions whose content scripts the document got from the browser, if it got any.
+    Optional<HashTable<u64>> const& extensions_with_content_scripts() const { return m_extensions_with_content_scripts; }
+    void did_get_content_scripts(HashTable<u64> extensions_with_content_scripts);
 
     void make_active();
 
@@ -117,18 +158,27 @@ private:
 
     Web::HTML::CrossProcessId m_id;
     URL::URL m_creation_url;
+    Vector<URL::URL> m_favicon_redirect_sources;
     URL::Origin m_origin;
     NonnullRefPtr<CanonicalBrowsingContext> m_browsing_context;
     NonnullRefPtr<CanonicalWindow> m_relevant_global_object;
     Web::HTML::SandboxingFlagSet m_active_sandboxing_flag_set {};
     IsInitialAboutBlank m_is_initial_about_blank { IsInitialAboutBlank::No };
+    bool m_has_released_pointer_lock { false };
     Web::HTML::OpenerPolicy m_opener_policy;
     Web::HTML::EmbedderPolicy m_embedder_policy;
     Web::PermissionsPolicy::PermissionsPolicy m_permissions_policy { Web::PermissionsPolicy::PermissionsPolicy::empty_permissions_policy() };
+    Web::ReferrerPolicy::ReferrerPolicy m_iframe_referrer_policy { Web::ReferrerPolicy::ReferrerPolicy::EmptyString };
     bool m_completely_loaded { false };
+    bool m_has_dispatched_dom_content_loaded { false };
+    bool m_extensions_were_told_of_completion { false };
     u32 m_unload_counter { 0 };
-    Optional<LocalFileRoot> m_local_file_root;
+    bool m_is_local_file_content { false };
+    bool m_is_the_browsers_own { false };
     Optional<String> m_web_ui_host;
+    Optional<String> m_extension_uuid;
+    u64 m_extension_load_serial { 0 };
+    Optional<HashTable<u64>> m_extensions_with_content_scripts;
     RefPtr<WebContentPage> m_host;
 };
 

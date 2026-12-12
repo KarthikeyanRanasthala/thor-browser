@@ -10,19 +10,25 @@
 
 use super::commit::{CommitNotifications, FfiCommitMessageKind};
 use super::formatting_context::{FfiLayoutHostCallbacks, LayoutStageFacts, lay_out_boundary, lay_out_root};
-use super::layout_changes::LayoutChange;
+use super::layout_changes::{LayoutChange, LayoutWrite};
 use super::layout_node_arena::{OwedImageResources, sync_enrolled_content_for_layout};
-use super::node_data::NodeSlotId;
+use super::node_data::{NodeFlag, NodeSlotId};
 use super::node_facts;
 use super::partial_relayout::FfiPartialRelayoutHostFacts;
-use super::tree_builder::{FfiGeneratedImage, FfiPseudoElement, TreeBuildAnswer, TreeBuildJob};
+use super::tree_builder::{TreeBuildAnswer, TreeBuildJob};
 use super::tree_mutation::{HostWorkDue, OwedHostWork};
+use super::tree_plan::GeneratedImage;
 use super::{ArenaHandle, LayoutNodeArena};
 use crate::abort_on_panic;
 use crate::css::css_pixels::CssPixelPoint;
+use crate::css::style::engine_calls::{has_size_containers_needing_evaluation_after_layout, with_engine};
 use crate::css::style::tree::StyleNodeID;
+use crate::css::style_value::StyleValueData;
+use crate::dom::node::NodeCell;
+use crate::dom::node_ref::NodeRef;
 use crate::painting::host::FfiNodeIdentity;
 use crate::painting::recording_slot::FlightLicense;
+use crate::painting::style_queries::{handle_value, is_abstract_image};
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
 use crate::stage::MainThread;
 use std::ffi::c_void;
@@ -59,6 +65,119 @@ fn read_arena<A, R>(host: &DocumentHost, read: &BegunRead, args: A, answer: fn(&
     host.ask(read, |state| answer(state.arena_mut(), args))
 }
 
+/// Whether the committed size of the box `node` of `host`'s document still holds while layout work is pending, in
+/// `read`. See [`LayoutNodeArena::committed_box_size_holds`].
+///
+/// `chain` names the elements whose boxes the box is laid out in, from its own element up. `inherited_from` names every element
+/// that the element of the box inherits its style through. None of those may be marked to have its box built again.
+/// The viewport size and scroll offset are those of the document now, in raw CSS pixels.
+///
+/// # Safety
+/// `chain` and `inherited_from` must point at `chain_length` and `inherited_from_length` readable style node IDs.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn render_state_committed_box_size_holds(
+    host: &DocumentHost,
+    read: &BegunRead,
+    node: NodeSlotId,
+    chain: *const u32,
+    chain_length: usize,
+    inherited_from: *const u32,
+    inherited_from_length: usize,
+    viewport_inline_size_raw: i32,
+    viewport_block_size_raw: i32,
+    viewport_scroll_offset_x_raw: i32,
+    viewport_scroll_offset_y_raw: i32,
+    reads_block_size: bool,
+) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let (chain, inherited_from) = unsafe {
+        (
+            crate::css::style::bridge::borrow(chain, chain_length),
+            crate::css::style::bridge::borrow(inherited_from, inherited_from_length),
+        )
+    };
+    committed_layout_answers_read(host, read, inherited_from, |arena| {
+        arena.committed_box_size_holds(
+            node,
+            chain,
+            (viewport_inline_size_raw, viewport_block_size_raw),
+            (viewport_scroll_offset_x_raw, viewport_scroll_offset_y_raw),
+            reads_block_size,
+        )
+    })
+}
+
+/// Whether the committed border box of the box `node` still holds, with its place in the viewport, while layout work is
+/// pending. A read of its client rects can then take them as they stand. See
+/// [`render_state_committed_box_size_holds`].
+///
+/// Where it holds, `place_is_in_scrolled_document` says whether the committed place is a place in the document. The
+/// caller then has to take the scroll offset of the viewport off it.
+///
+/// # Safety
+/// `chain` and `inherited_from` must point at `chain_length` and `inherited_from_length` readable style node IDs.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn render_state_committed_box_rect_holds(
+    host: &DocumentHost,
+    read: &BegunRead,
+    node: NodeSlotId,
+    chain: *const u32,
+    chain_length: usize,
+    inherited_from: *const u32,
+    inherited_from_length: usize,
+    viewport_inline_size_raw: i32,
+    viewport_block_size_raw: i32,
+    viewport_scroll_offset_x_raw: i32,
+    viewport_scroll_offset_y_raw: i32,
+    place_is_in_scrolled_document: &mut bool,
+) -> bool {
+    use super::committed_layout_reads::CommittedRect;
+    // SAFETY: Guaranteed by the caller.
+    let (chain, inherited_from) = unsafe {
+        (
+            crate::css::style::bridge::borrow(chain, chain_length),
+            crate::css::style::bridge::borrow(inherited_from, inherited_from_length),
+        )
+    };
+    let mut committed_rect = CommittedRect::DoesNotHold;
+    committed_layout_answers_read(host, read, inherited_from, |arena| {
+        committed_rect = arena.committed_box_rect_holds(
+            node,
+            chain,
+            (viewport_inline_size_raw, viewport_block_size_raw),
+            (viewport_scroll_offset_x_raw, viewport_scroll_offset_y_raw),
+        );
+        committed_rect != CommittedRect::DoesNotHold
+    });
+    *place_is_in_scrolled_document = committed_rect == CommittedRect::HoldsInScrolledDocument;
+    committed_rect != CommittedRect::DoesNotHold
+}
+
+/// Whether the committed layout answers a read of a box, as `holds` says of the boxes. `inherited_from` names the
+/// elements that the element of the box inherits its style through. None of them may be marked to have its box built
+/// again.
+fn committed_layout_answers_read(
+    host: &DocumentHost,
+    read: &BegunRead,
+    inherited_from: &[u32],
+    holds: impl FnOnce(&LayoutNodeArena) -> bool,
+) -> bool {
+    let any_marked_to_build_box_again = host.read_marks(|marks| {
+        inherited_from
+            .iter()
+            .any(|&raw| StyleNodeID::from_raw(raw).is_none_or(|node| marks.may_build_box_again(node)))
+    });
+    if any_marked_to_build_box_again {
+        return false;
+    }
+    host.ask(read, |state| {
+        let arena = state.arena_mut();
+        super::tree_builder::pending_build_keeps_boxes_of(arena, inherited_from) && holds(arena)
+    })
+}
+
 /// The document-side steps of a layout update. Each callback receives the registered
 /// `context`, the owning document, first and answers synchronously; any of them may run the
 /// layout update of another document, so the loop holds no arena borrow across a call. The
@@ -71,21 +190,17 @@ fn read_arena<A, R>(host: &DocumentHost, read: &BegunRead, args: A, answer: fn(&
 #[repr(C)]
 pub struct FfiLayoutUpdateHostCallbacks {
     context: *mut c_void,
-    connected_element_count: extern "C" fn(*mut c_void, &BegunRead) -> u32,
     update_style: extern "C" fn(*mut c_void, &BegunRead),
     process_pending_list_item_renumbers: extern "C" fn(*mut c_void, &BegunRead),
     process_pending_top_layer_layout_changes: extern "C" fn(*mut c_void, &BegunRead),
     document_facts: extern "C" fn(*mut c_void, &BegunRead) -> FfiLayoutUpdateDocumentFacts,
-    /// True when a size container waits for its queries to be evaluated after the next full layout. Only an update
-    /// that may take the partial relayout path asks.
-    container_query_evaluation_is_pending: extern "C" fn(*mut c_void, &BegunRead) -> bool,
     needs_style_update_after_layout: extern "C" fn(*mut c_void, &BegunRead) -> bool,
     /// Readies the document for a layout tree build, and answers the document's style, interned as a
     /// record, where the flag says the build may build the viewport, and 0 otherwise.
     prepare_layout_tree_build: extern "C" fn(*mut c_void, &BegunRead, bool) -> u64,
-    /// Retires the tree a build replaced once the host has been paid for the build: the viewport
-    /// before the build, then the one it placed.
-    finish_layout_tree_build: extern "C" fn(*mut c_void, &BegunRead, NodeSlotId, NodeSlotId),
+    /// Finishes a layout tree build once the host has been paid for it. The flag says the build replaced the tree,
+    /// which is retired by then.
+    finish_layout_tree_build: extern "C" fn(*mut c_void, bool),
     /// True when stale list-item counters marked more of the tree for a rebuild, given the DOM nodes whose subtrees the
     /// build rebuilt.
     reconcile_stale_list_item_counters_after_tree_build:
@@ -97,21 +212,18 @@ pub struct FfiLayoutUpdateHostCallbacks {
     /// the panic that reports the failure, describing the elements the last unstyled-element report and the last
     /// rebuild request named, or 0 for none.
     record_stabilization_bound_failure: extern "C" fn(*mut c_void, &BegunRead) -> FfiStabilizationBoundFailureHostFacts,
-    /// Attaches the image resources a box's style asks for. The flag says the box replaces its
-    /// element's contents with a single image, whose provider it owns.
-    attach_style_resources: extern "C" fn(*mut c_void, &BegunRead, NodeSlotId, bool, FfiStyleImageFacts),
-    /// Gives a generated image box the provider of the image it shows, which the box owns, and
-    /// attaches the box's style resources. The image is the `<image>` at the given index of the
-    /// pseudo-element's `content`, or the given marker's `list-style-image`.
-    attach_generated_image: extern "C" fn(
-        *mut c_void,
-        &BegunRead,
-        NodeSlotId,
-        u32,
-        FfiPseudoElement,
-        FfiGeneratedImage,
-        FfiStyleImageFacts,
-    ),
+    /// Whether a box is still owed the image resources a tree build came to owe it: not where the node it stands for
+    /// left the tree since, nor where the element named by the StyleNodeID, the generator of a generated image box where
+    /// it is not 0, went away. The box goes with the next build.
+    owes_image_resources: extern "C" fn(*mut c_void, &BegunRead, NodeSlotId, u32) -> bool,
+    /// Gives an image box the provider of the image of generated content it shows, the `<image>` style value, which
+    /// the box owns.
+    attach_generated_image: extern "C" fn(*mut c_void, NodeSlotId, *const c_void),
+    /// Attaches the image resources a box's style asks for.
+    attach_style_resources: extern "C" fn(*mut c_void, &BegunRead, NodeSlotId, FfiStyleImageFacts),
+    /// The node the StyleNodeID names where it is an image element with a usemap attribute, whose box takes the areas
+    /// of the map it is associated with as it attaches its style resources, or null.
+    image_with_usemap: extern "C" fn(*mut c_void, &BegunRead, u32) -> Option<&NodeCell>,
 }
 
 /// What the loop needs to know about the document at one point in time. Every host call can
@@ -131,6 +243,9 @@ pub struct FfiLayoutUpdateDocumentFacts {
     pub suppresses_viewport_scrolling: bool,
     pub viewport_inline_size_raw: i32,
     pub viewport_block_size_raw: i32,
+    /// Whether a full layout measures the max-content inline size of the document's content, as for a page that is as
+    /// big as its content.
+    pub measures_max_content_inline_size: bool,
     /// The document's style node, which a layout tree build walks from.
     pub document_style_node: u32,
     /// The document holds list owners whose item counters went stale without changing what they
@@ -148,7 +263,6 @@ pub struct FfiStabilizationBoundFailureHostFacts {
     pub needs_animated_style_update: bool,
     pub has_pending_style_update: bool,
     pub has_flown_style_update: bool,
-    pub size_containers_await_evaluation: bool,
     pub list_items_await_renumbering: bool,
     pub top_layer_membership_changes_pending: bool,
     pub document_needs_layout_tree_update: bool,
@@ -164,10 +278,6 @@ pub struct FfiLayoutUpdateInputs {
 }
 
 impl FfiLayoutUpdateHostCallbacks {
-    fn connected_element_count(&self, _: &MainThread, read: &BegunRead) -> u32 {
-        (self.connected_element_count)(self.context, read)
-    }
-
     fn update_style(&self, _: &MainThread, read: &BegunRead) {
         (self.update_style)(self.context, read);
     }
@@ -184,10 +294,6 @@ impl FfiLayoutUpdateHostCallbacks {
         (self.document_facts)(self.context, read)
     }
 
-    fn container_query_evaluation_is_pending(&self, _: &MainThread, read: &BegunRead) -> bool {
-        (self.container_query_evaluation_is_pending)(self.context, read)
-    }
-
     fn needs_style_update_after_layout(&self, _: &MainThread, read: &BegunRead) -> bool {
         (self.needs_style_update_after_layout)(self.context, read)
     }
@@ -197,14 +303,8 @@ impl FfiLayoutUpdateHostCallbacks {
         (record != 0).then_some(record)
     }
 
-    fn finish_layout_tree_build(
-        &self,
-        _: &MainThread,
-        read: &BegunRead,
-        replaced_viewport: NodeSlotId,
-        viewport: NodeSlotId,
-    ) {
-        (self.finish_layout_tree_build)(self.context, read, replaced_viewport, viewport);
+    fn finish_layout_tree_build(&self, _: &MainThread, replaced_tree: bool) {
+        (self.finish_layout_tree_build)(self.context, replaced_tree);
     }
 
     fn reconcile_stale_list_item_counters_after_tree_build(
@@ -235,10 +335,48 @@ impl FfiLayoutUpdateHostCallbacks {
         (self.record_stabilization_bound_failure)(self.context, read)
     }
 
+    /// Whether attaching the style resources of `row`, whose style holds what `images` says, would do nothing: its
+    /// style holds no image, its kind takes no paint facts from its element, it has no layout node that could hold
+    /// what an earlier style asked for, and its element has no image map.
+    ///
+    /// OPTIMIZATION: Attaching makes the row's layout node, and that is all it does for almost every box of a
+    ///               document. A row keeps doing without one until something asks for it.
+    fn style_owes_box_nothing(
+        &self,
+        main_thread: &MainThread,
+        host: &DocumentHost,
+        read: &BegunRead,
+        identities: &super::row_reads::RowIdentities,
+        row: NodeSlotId,
+        images: FfiStyleImageFacts,
+    ) -> bool {
+        if images.holds_image_values || host.host_tables().shells.borrow().contains_key(&row) {
+            return false;
+        }
+        let takes_paint_facts_from_element = identities
+            .shell_facts(row)
+            .is_none_or(|facts| node_facts::kind_takes_paint_facts_from_element(facts.kind));
+        if takes_paint_facts_from_element {
+            return false;
+        }
+        // What another record holds says nothing of the one the row has now.
+        if host.row_styles_of(row, read).style_record(row) != images.style_record {
+            return false;
+        }
+        let is_anonymous = identities.identity_flags(row) & NodeFlag::Anonymous as u32 != 0;
+        let node = identities.style_node(row).filter(|_| !is_anonymous);
+        let image = node.and_then(|node| (self.image_with_usemap)(self.context, read, node.raw()));
+        // SAFETY: The img element the host hands over is live.
+        !image.is_some_and(|image| {
+            crate::html::image::associated_map_element(main_thread, unsafe { NodeRef::from_cell(image, main_thread) })
+                .is_some()
+        })
+    }
+
     /// Hands the boxes the tree builds of the update stamped the image resources they are owed,
     /// in the order the builds came to owe them. Until now a box that owns its image's provider
     /// had no image; one handed a provider whose image is already there lays out again.
-    fn attach_owed_image_resources(&self, _: &MainThread, host: &DocumentHost, read: &BegunRead) {
+    fn attach_owed_image_resources(&self, main_thread: &MainThread, host: &DocumentHost, read: &BegunRead) {
         let owed = host.host_tables().owed_images.take();
         if owed.is_empty() {
             return;
@@ -252,28 +390,66 @@ impl FfiLayoutUpdateHostCallbacks {
             if owed.owns_provider() {
                 host.queue_change(ArenaChange::Layout(LayoutChange::HandOverOwnedProvider { node: row }));
             }
-            match owed {
+            let generator = match owed {
+                OwedImageResources::GeneratedImage { generator, .. } => generator.raw(),
                 OwedImageResources::StyleResources {
                     owns_content_replacement_image,
-                } => (self.attach_style_resources)(self.context, read, row, owns_content_replacement_image, images),
-                OwedImageResources::GeneratedImage {
-                    generator,
-                    pseudo_element,
-                    image,
                 } => {
-                    (self.attach_generated_image)(
-                        self.context,
-                        read,
-                        row,
-                        generator.raw(),
-                        pseudo_element,
-                        image,
-                        images,
-                    );
+                    if !owns_content_replacement_image
+                        && self.style_owes_box_nothing(main_thread, host, read, &identities, row, images)
+                    {
+                        continue;
+                    }
+                    0
                 }
+            };
+            if !(self.owes_image_resources)(self.context, read, row, generator) {
+                continue;
             }
+            // A box that replaces its element's contents with a single image owns the provider that answers for it. The
+            // image is named by the same style record the box was stamped from, and it loads before the resources the
+            // rest of that style asks for.
+            if let Some(image) = owned_image(host, read, row, owed) {
+                (self.attach_generated_image)(self.context, row, core::ptr::from_ref(image).cast());
+            }
+            (self.attach_style_resources)(self.context, read, row, images);
         }
     }
+}
+
+/// The `<image>` of generated content that `row`, a box a tree build came to owe `owed`, shows and owns the provider of,
+/// if any: the single image its content is replaced with, the `<image>` at an index of the content of the pseudo-element
+/// whose style it takes, or the `list-style-image` of the marker whose style it takes.
+fn owned_image<'a>(
+    host: &'a DocumentHost,
+    read: &BegunRead,
+    row: NodeSlotId,
+    owed: OwedImageResources,
+) -> Option<&'a StyleValueData> {
+    // SAFETY: The row's style outlives the host's reads of the update.
+    let style = unsafe { host.row_styles_of(row, read).style(row)?.view() };
+    let content_items = || match style.content_value()? {
+        StyleValueData::Content(payload) => match payload.content.optional_data()? {
+            StyleValueData::ValueList { values, .. } => Some(values.as_slice()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let image = match owed {
+        OwedImageResources::StyleResources {
+            owns_content_replacement_image: true,
+        } => content_items().filter(|items| items.len() == 1)?[0].optional_data()?,
+        OwedImageResources::StyleResources { .. } => return None,
+        OwedImageResources::GeneratedImage {
+            image: GeneratedImage::Content(index),
+            ..
+        } => content_items()?.get(index as usize)?.optional_data()?,
+        OwedImageResources::GeneratedImage {
+            image: GeneratedImage::ListStyleImage,
+            ..
+        } => handle_value(&style.inherited_list().list_style_image)?,
+    };
+    is_abstract_image(image).then_some(image)
 }
 
 /// Whether `style_record`, the style record a box had when a tree build came to owe it its image resources, holds image
@@ -368,7 +544,7 @@ impl StabilizationTrace {
         host_facts: FfiStabilizationBoundFailureHostFacts,
     ) -> String {
         let facts = host.document_facts(main_thread, read);
-        let connected_elements = host.connected_element_count(main_thread, read);
+        let connected_elements = connected_element_count(document_host, read);
         let (root_is_invalid, root_needs_layout, needs_full_tree_update, boundary_roots, updates_escaped) =
             read_arena(document_host, read, (), |arena, ()| {
                 let root = arena.layout_root();
@@ -392,7 +568,10 @@ impl StabilizationTrace {
             (host_facts.needs_animated_style_update, "animated style"),
             (host_facts.has_pending_style_update, "style update"),
             (host_facts.has_flown_style_update, "flown style update"),
-            (host_facts.size_containers_await_evaluation, "size containers"),
+            (
+                has_size_containers_needing_evaluation_after_layout(document_host, read),
+                "size containers",
+            ),
             (host_facts.list_items_await_renumbering, "list item renumbering"),
             (host_facts.top_layer_membership_changes_pending, "top layer membership"),
             (
@@ -740,10 +919,11 @@ impl LayoutRoundJob {
     /// Runs the round over `state`, and resolves what it owes the host as it ends.
     pub(crate) fn run(self, state: &mut ArenaHandle) -> LayoutRoundAnswer {
         let work = OwedHostWork::default();
+        let viewport_size = (self.facts.viewport_inline_size_raw, self.facts.viewport_block_size_raw);
         let mut answer = self.run_with(state, &work);
         answer.work = work.resolve(state.arena_mut());
         answer.owed_images = OwedImage::take_from(state.arena_mut());
-        state.arena_mut().note_layout_round_ended();
+        state.arena_mut().note_layout_round_ended(viewport_size);
         answer
     }
 
@@ -858,6 +1038,7 @@ impl LayoutRoundJob {
             layout_root,
             stage,
             facts.should_collect_devtools_layout_data,
+            facts.measures_max_content_inline_size,
         );
         answer.commits.push(commit);
         answer
@@ -874,7 +1055,9 @@ impl LayoutRoundJob {
         has_stale_list_item_counters: bool,
     ) -> BuildEnd {
         let replaced_viewport = state.arena().layout_root();
-        let built = build.run(state, work);
+        let (built, fresh_dom_roots) = build.run(state, work);
+        // NB: The build may itself leave the counters of a list stale, where a box it builds after them shows one.
+        let has_stale_list_item_counters = has_stale_list_item_counters || built.leaves_list_item_counters_stale();
         // A build of the whole tree resolves every counter again, so no counter it shows is stale, and the document
         // is the root it rebuilt.
         if has_stale_list_item_counters {
@@ -884,7 +1067,7 @@ impl LayoutRoundJob {
                     is_document: true,
                 }]
             } else {
-                state.arena().pending_rebuilt_dom_roots()
+                fresh_dom_roots
             };
         }
         let end = if built.outcome.needs_another_build_pass {
@@ -931,8 +1114,8 @@ impl LayoutRoundAnswer {
 
     /// Pays what the round owes `document_host`, in the order it came to owe it. The boxes nodes
     /// gained and lost and the host calls the round owes come first, then a build's commit messages
-    /// and styled scroll containers, after which the document retires the tree the build replaced;
-    /// then what the layout stages owe, and the scroll offsets the round's preparation clamped.
+    /// and styled scroll containers, after which the tree the build replaced is retired; then what
+    /// the layout stages owe, and the scroll offsets the round's preparation clamped.
     pub(crate) fn pay(&mut self, main_thread: &MainThread, document_host: &DocumentHost, read: &BegunRead) {
         let host = layout_update_host(document_host);
         let layout_host = FfiLayoutHostCallbacks::of(main_thread);
@@ -945,7 +1128,19 @@ impl LayoutRoundAnswer {
         if let Some((replaced_viewport, built)) = self.build.take() {
             layout_host.deliver_commit_messages(main_thread, read, &built.reports);
             layout_host.take_built_scroll_containers(main_thread, read, &built.built_scroll_containers);
-            host.finish_layout_tree_build(main_thread, read, replaced_viewport, built.outcome.viewport);
+            let replaced_tree = replaced_viewport != built.outcome.viewport;
+            if replaced_tree && !replaced_viewport.is_invalid() {
+                let retire = LayoutWrite::RetireSubtree {
+                    root: replaced_viewport,
+                };
+                super::layout_changes::write(read, document_host, retire)
+                    .host_work
+                    .pay(main_thread);
+            }
+            if replaced_tree {
+                crate::painting::ffi::reset_paint_state(document_host);
+            }
+            host.finish_layout_tree_build(main_thread, replaced_tree);
         }
         if self.commits.is_empty() {
             super::trace::name_layout_trace_owners(main_thread, read);
@@ -999,10 +1194,17 @@ fn next_round(
             facts,
             build,
             layout: RoundLayout::PartialIfPlanned,
-            container_query_evaluation_is_pending: host.container_query_evaluation_is_pending(main_thread, read),
+            container_query_evaluation_is_pending: has_size_containers_needing_evaluation_after_layout(
+                document_host,
+                read,
+            ),
         },
         rebuilds_tree,
     }
+}
+
+fn connected_element_count(document_host: &DocumentHost, read: &BegunRead) -> u32 {
+    with_engine(read, document_host, |engine| engine.connected_element_count())
 }
 
 /// The host that `document_host`'s document lays out through.
@@ -1074,7 +1276,7 @@ fn take_flown_layout_in(main_thread: &MainThread, document_host: &DocumentHost, 
     }
     // The style written since the round flew is the next layout update's; only container queries the layout decides
     // restyle what the round laid out.
-    !resized_size_container && !host.container_query_evaluation_is_pending(main_thread, read)
+    !resized_size_container && !has_size_containers_needing_evaluation_after_layout(document_host, read)
 }
 
 fn update_layout(
@@ -1105,7 +1307,7 @@ fn update_layout(
     let mut trace = StabilizationTrace::default();
     while layout_pass <= ORDINARY_STABILIZATION_ROUND_LIMIT
         || layout_pass
-            < ORDINARY_STABILIZATION_ROUND_LIMIT + u64::from(host.connected_element_count(main_thread, read)) + 1
+            < ORDINARY_STABILIZATION_ROUND_LIMIT + u64::from(connected_element_count(document_host, read)) + 1
     {
         layout_pass += 1;
 
@@ -1178,7 +1380,7 @@ fn update_layout(
                 build: None,
                 layout,
                 container_query_evaluation_is_pending: layout == RoundLayout::PartialIfPlanned
-                    && host.container_query_evaluation_is_pending(main_thread, read),
+                    && has_size_containers_needing_evaluation_after_layout(document_host, read),
             });
         };
 
@@ -1290,6 +1492,7 @@ mod tests {
             suppresses_viewport_scrolling: false,
             viewport_inline_size_raw: 0,
             viewport_block_size_raw: 0,
+            measures_max_content_inline_size: false,
             document_style_node: 0,
             has_stale_list_item_counters: false,
         }

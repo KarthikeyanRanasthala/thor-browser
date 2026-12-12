@@ -1011,7 +1011,17 @@ impl RetainedState {
                 });
             (length, font, author_disables_native_appearance)
         };
-        writer.set_native_appearance_disabled(author_disables_native_appearance);
+        // https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
+        // A select's appearance in the devolved state, as well as its appearance when the computed value of its
+        // 'appearance' property is 'menulist-button', is that of a drop-down box.
+        let is_menulist_button_select = !is_pseudo_element
+            && self.element_construction_facts(node) & bridge::element_construction_fact::IS_HTML_SELECT_ELEMENT != 0
+            && matches!(
+                writer.get(prop::APPEARANCE).map(RetainedStyleValueData::data),
+                Some(StyleValueData::Keyword { keyword })
+                    if *keyword == crate::css::style_compute::keyword::MENULIST_BUTTON
+            );
+        writer.set_native_appearance_disabled(author_disables_native_appearance || is_menulist_button_select);
         // https://html.spec.whatwg.org/multipage/rendering.html#margin-collapsing-quirks
         // Layout ignores some margins the user agent's style sheet sets where they collapse into the start or end of
         // a quirks-mode body or table cell, so it reads which margins those are. Only a quirks-mode document
@@ -1318,7 +1328,7 @@ impl RetainedState {
                     values.value(property),
                 );
                 if held.pointer() != computed.pointer() && held != computed {
-                    eprintln!(
+                    ak::warnln!(
                         "style group {group} holds another value of longhand {property} than the element computed"
                     );
                     std::process::abort();
@@ -1344,7 +1354,7 @@ impl RetainedState {
                 unsafe { crate::css::computed_values::style_group_payloads_equal(group, built, payloads[group]) };
             crate::css::computed_values::release_group_payload(group, built);
             if !equal {
-                eprintln!("style group {group} as the element takes it differs from the one its values build");
+                ak::warnln!("style group {group} as the element takes it differs from the one its values build");
                 std::process::abort();
             }
         }
@@ -2947,6 +2957,7 @@ fn font_resolution_selects_by(property: u16) -> bool {
             | prop::FONT_SIZE_ADJUST
             | prop::FONT_SYNTHESIS_WEIGHT
             | prop::FONT_SYNTHESIS_STYLE
+            | prop::FONT_SYNTHESIS_SMALL_CAPS
     )
 }
 
@@ -2987,6 +2998,7 @@ fn font_group_carries_longhand(property: u16) -> bool {
             prop::FONT_FEATURE_SETTINGS
                 | prop::FONT_KERNING
                 | prop::FONT_LANGUAGE_OVERRIDE
+                | prop::FONT_PALETTE
                 | prop::FONT_VARIANT_ALTERNATES
                 | prop::FONT_VARIANT_CAPS
                 | prop::FONT_VARIANT_EAST_ASIAN

@@ -62,6 +62,7 @@ use crate::bytecode::OpCode;
 use crate::bytecode::Operand;
 use crate::bytecode::PUT_KIND_NORMAL;
 use crate::bytecode::RESERVED_REGISTER_COUNT;
+use crate::bytecode::SlotKind;
 use crate::bytecode::THIS_VALUE_REGISTER;
 use crate::bytecode::cfg::BlockIndex;
 use crate::bytecode::cfg::Cfg;
@@ -403,19 +404,6 @@ enum Flow {
     Ended,
 }
 
-fn written_constants<'w>(instructions: &[DecodedInstruction], layout: &FrameLayout, work: &'w Zone) -> ZoneBitSet<'w> {
-    let mut written = ZoneBitSet::new_in(layout.number_of_constants as usize, work);
-    let constants = layout.constants_base()..layout.arguments_base();
-    for instruction in instructions {
-        instruction.instruction.for_each_operand(|operand, role| {
-            if role.is_written() && constants.contains(&operand.raw()) {
-                written.insert((operand.raw() - layout.constants_base()) as usize);
-            }
-        });
-    }
-    written
-}
-
 /// The slots that need phis at each loop's header: those the loop assigns,
 /// and those any loop whose header lies in its body assigns, since that
 /// header gives them new values. Without irreducible control flow (as
@@ -563,14 +551,20 @@ impl<'a> Function<'a> {
                     })?;
                 let loop_phi_slots = loop_phi_slots(&cfg, work);
                 let loops_replacing_environments = loops_replacing_environments(&cfg, instructions, work);
-                let written_constants = written_constants(instructions, &layout, work);
-                let may_write_parameter_bindings = instructions
-                    .iter()
-                    .any(|decoded| arguments::may_write_parameter_bindings(decoded.instruction.opcode()));
+                let mut may_write_parameter_bindings = false;
+                let mut written_constants = ZoneBitSet::new_in(layout.number_of_constants as usize, work);
                 let mut writes_arguments = false;
                 for decoded in instructions {
+                    may_write_parameter_bindings = may_write_parameter_bindings
+                        || arguments::may_write_parameter_bindings(decoded.instruction.opcode());
                     decoded.instruction.for_each_operand(|operand, role| {
-                        writes_arguments |= role.is_written() && operand.raw() >= layout.arguments_base();
+                        if role.is_written() {
+                            match layout.slot_kind(operand) {
+                                SlotKind::Constant(index) => written_constants.insert(index as usize),
+                                SlotKind::Argument(_) => writes_arguments = true,
+                                SlotKind::Register(_) | SlotKind::Local(_) => {}
+                            }
+                        }
                     });
                 }
                 Ok(FunctionAnalysis {
@@ -1080,6 +1074,13 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         merged
     }
 
+    /// The inputs of a phi in this block, if they are complete. Loop headers get
+    /// the inputs of their back edges later.
+    fn current_phi_inputs(&self, node: NodeId) -> Option<&[NodeId]> {
+        let block = self.graph.block(self.block);
+        (!block.is_loop_header && block.phis.contains(&node)).then(|| self.graph.node(node).inputs.as_slice())
+    }
+
     fn add_phi(&mut self, inputs: &[NodeId]) -> NodeId {
         let phi = self.graph.add(Op::Phi, inputs, Some(Repr::Tagged), self.function.pc);
         self.graph.blocks[self.block.index()].phis.push(phi);
@@ -1335,7 +1336,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 // NB: Only checks that always exit see constants that hold no cell.
                 let pattern = self.runtime.shifted_is_cell_pattern;
                 if bits & pattern == pattern {
-                    self.embed(CellId(address));
+                    self.embed(CellId::from_address(address));
                 }
                 self.typed_constant(address, Repr::Pointer)
             }
@@ -1692,7 +1693,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 // NB: An inlined callee was passed as many arguments as its call passed.
                 let count = match &self.function.inline {
                     Some(call) => self.constant(value::int32(call.passed_argument_count.cast_signed())),
-                    None => self.emit(Op::ArgumentCount, &[], Some(Repr::Tagged)),
+                    None => self.emit(Op::ArgumentCount, &[], Some(Repr::Int32)),
                 };
                 self.write(dst, count)?;
             }
@@ -1835,6 +1836,9 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 if let Some(flow) = self.try_build_math_imul(instruction)? {
                     return Ok(Some(flow));
                 }
+                if let Some(flow) = self.try_build_array_is_array(instruction)? {
+                    return Ok(Some(flow));
+                }
                 if let Some(flow) = self.try_build_has_own_property(instruction)? {
                     return Ok(Some(flow));
                 }
@@ -1864,6 +1868,18 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 value,
             } => return self.build_create_data_property(object, property, value),
             Instruction::In { dst, lhs, rhs } => return self.try_build_in(dst, lhs, rhs),
+            // NB: The code makes no array then, and the slot of the parameter keeps the argument it holds in frame
+            //     memory (see `ExecutableSnapshot::rest_parameter_is_only_forwarded`). The destination is that slot,
+            //     or a temporary that is copied back to it when the slot is out of reach of the operand.
+            Instruction::CreateRestParams { dst, rest_index }
+                if self.function.executable.rest_parameter_is_only_forwarded =>
+            {
+                let slot = self.function.layout.arguments_base() + rest_index;
+                if dst.raw() != slot {
+                    let argument = self.emit(Op::LoadSlot { slot }, &[], Some(Repr::Tagged));
+                    self.write(dst, argument)?;
+                }
+            }
             Instruction::Typeof { dst, src } if self.runtime.layout.typeof_strings.number != 0 => {
                 let value = self.read(src)?;
                 self.assume_no_htmldda_objects();
@@ -1900,10 +1916,16 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 }
             }
             Instruction::GetById { dst, base, cache, .. } => {
+                if self.try_build_primitive_method(dst, base, cache)? {
+                    return Ok(Some(Flow::Continue));
+                }
                 if self.try_build_cached_getter(dst, base, cache)? {
                     return Ok(Some(Flow::Continue));
                 }
                 if let Some(flow) = self.try_inline_getter(dst, base, cache)? {
+                    return Ok(Some(flow));
+                }
+                if let Some(flow) = self.try_inline_polymorphic_getter(instruction, dst, base, cache)? {
                     return Ok(Some(flow));
                 }
                 if self.try_build_native_getter(dst, base, cache)? {

@@ -17,39 +17,15 @@
 #include <AK/Weakable.h>
 #include <LibCore/Forward.h>
 #include <LibRequests/Forward.h>
+#include <LibURL/URL.h>
 #include <LibWebView/Export.h>
+#include <LibWebView/SystemDescription.h>
 
 namespace WebView {
 
-enum class InstallMethod : u8 {
-    MacOSApp,
-    DEB,
-    RPM,
-    Flatpak,
-    AppImage,
-    Source,
-};
-
-enum class Architecture : u8 {
-    X86_64,
-    AArch64,
-    Other,
-};
-
-struct OSRelease {
-    Optional<String> id;
-    Optional<String> version_id;
-};
-
-struct SystemDescription {
-    InstallMethod install_method { InstallMethod::Source };
-    Architecture architecture { Architecture::Other };
-    OSRelease os_release;
-    Optional<String> macos_version;
-};
-
 struct AvailableUpdate {
     String version;
+    Optional<URL::URL> release_notes;
     InstallMethod install_method { InstallMethod::Source };
 };
 
@@ -71,19 +47,16 @@ struct UpdateCheckResult {
     Optional<AvailableUpdate> update;
 };
 
-WEBVIEW_API OSRelease parse_os_release(StringView);
-WEBVIEW_API Optional<InstallMethod> parse_package_format(StringView);
-WEBVIEW_API SystemDescription describe_current_system();
-
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
 
 constexpr StringView RELEASES_FEED_URL = "https://download.ladybird.org/releases.json"sv;
 
 WEBVIEW_API Optional<Vector<u64>> parse_version(StringView);
 WEBVIEW_API bool is_newer_version(StringView candidate, StringView current);
-WEBVIEW_API ErrorOr<Optional<String>> newest_release_for_system(StringView releases_json, SystemDescription const&, Optional<UnixDateTime> published_before = {});
+WEBVIEW_API ErrorOr<Optional<AvailableUpdate>> newest_release_for_system(StringView releases_json, SystemDescription const&);
 WEBVIEW_API AK::Duration time_until_next_update_check(UnixDateTime last_check, UnixDateTime now, AK::Duration interval);
 WEBVIEW_API String release_page_url(StringView version);
+WEBVIEW_API bool is_valid_release_notes_url(URL::URL const&);
 
 class WEBVIEW_API UpdateChecker : public Weakable<UpdateChecker> {
     AK_MAKE_NONCOPYABLE(UpdateChecker);

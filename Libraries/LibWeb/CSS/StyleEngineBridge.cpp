@@ -11,6 +11,7 @@
 #include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/FontComputer.h>
 #include <LibWeb/CSS/FontResolution.h>
+#include <LibWeb/CSS/Invalidation/FormControlInvalidator.h>
 #include <LibWeb/CSS/RustDeclarationBlock.h>
 #include <LibWeb/CSS/SharedCompiledStyleSheet.h>
 #include <LibWeb/CSS/StyleComputer.h>
@@ -33,6 +34,8 @@ namespace Web::CSS {
 static_assert(StyleEngineFFI::FIRST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND == to_underlying(first_element_reference_pseudo_element));
 static_assert(StyleEngineFFI::LAST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND == to_underlying(last_element_reference_pseudo_element));
 static_assert(!IsMoveConstructible<StyleEngine>);
+// NB: The engine reads the nodes a GC::Ref<DOM::Node> names as the pointers they hold.
+static_assert(sizeof(GC::Ref<DOM::Node>) == sizeof(DOM::Node*));
 static_assert(!IsMoveAssignable<StyleEngine>);
 
 StyleEngine::StyleEngine(StyleComputer* style_computer)
@@ -92,9 +95,15 @@ void StyleEngine::list_arrival(DOM::Node& node)
     if (m_arrivals_unlisted)
         return;
     if (m_listed_arrivals.size() == max_listed_arrivals) {
-        m_arrivals_unlisted = true;
-        m_listed_arrivals.clear();
-        return;
+        m_listed_arrivals.remove_all_matching([](auto const& weak_node) {
+            auto pointer = weak_node.ptr();
+            return !pointer || !pointer->is_connected() || !pointer->style_arrival_pending();
+        });
+        if (m_listed_arrivals.size() == max_listed_arrivals) {
+            m_arrivals_unlisted = true;
+            m_listed_arrivals.clear();
+            return;
+        }
     }
     m_listed_arrivals.append(GC::Weak<DOM::Node> { node });
 }
@@ -187,15 +196,15 @@ void StyleEngine::set_element_inline_style_properties(StyleNodeID node, Parser::
         note_css_transitions_may_observe_style_changes();
 }
 
-void StyleEngine::set_element_presentational_hint_properties(StyleNodeID node, StyleEngineFFI::FfiElementDeclarationKind kind, ReadonlySpan<StyleProperty> properties)
+void StyleEngine::set_element_presentational_hint_properties(StyleNodeID node, StyleEngineFFI::FfiElementDeclarationKind kind, ReadonlySpan<PresentationalHint> hints)
 {
     Vector<Parser::ValueParserFFI::FfiDeclaredProperty> declarations;
-    declarations.ensure_capacity(properties.size());
-    for (auto const& property : properties) {
+    declarations.ensure_capacity(hints.size());
+    for (auto const& hint : hints) {
         declarations.unchecked_append({
-            .property_id = to_underlying(property.property_id),
-            .important = property.important == Important::Yes,
-            .value = property.value->rust_style_value_data(),
+            .property_id = to_underlying(hint.property_id),
+            .important = false,
+            .value = hint.value.data(),
             .name = {},
         });
     }
@@ -208,7 +217,7 @@ StyleRecordID StyleEngine::install_host_style_record(Layout::BegunRead const& re
     return StyleRecordID { StyleEngineFFI::style_engine_install_host_style_record(host(), &read, payloads.data(), payloads.size(), inherited.bits, inherited.effective_zoom_bits, reset, custom_property_environment, counter_style_environment_identity, source_record, custom_property_store) };
 }
 
-void const* StyleEngine::host_record(Layout::BegunRead const& read, StyleRecordID style_record) const
+StyleEngineFFI::Record const* StyleEngine::host_record(Layout::BegunRead const& read, StyleRecordID style_record) const
 {
     return StyleEngineFFI::style_engine_host_record(host(), &read, style_record.value());
 }
@@ -262,7 +271,23 @@ Optional<StyleEngine::DemandedPseudoElement> StyleEngine::demanded_pseudo_elemen
 
 StyleEngineFFI::FfiRecordDemandAnswer StyleEngine::answer_record_demand(Layout::BegunRead const& read, StyleNodeID node, RecordDemand demand)
 {
-    return StyleEngineFFI::style_engine_answer_record_demand(m_render_document->host(), &read, node.value(), demand);
+    return StyleEngineFFI::style_engine_answer_record_demand(m_render_document->host(), &read, node.value(), to_underlying(demand));
+}
+
+// Whether a style scope of the document holds a @starting-style rule, without which every element's starting style is
+// its after-change style.
+// OPTIMIZATION: Only a change to the document's style sheets or shadow roots moves the answer.
+bool StyleEngine::has_starting_style_rules()
+{
+    auto& document = m_style_computer->document();
+    if (m_starting_style_rules_checked_generation != document.style_sheet_set_generation()) {
+        m_starting_style_rules_checked_generation = document.style_sheet_set_generation();
+        m_document_has_starting_style_rules = document.style_scope().rule_cache().has_starting_style_rules();
+        document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) {
+            m_document_has_starting_style_rules = m_document_has_starting_style_rules || shadow_root.style_scope().rule_cache().has_starting_style_rules();
+        });
+    }
+    return m_document_has_starting_style_rules;
 }
 
 StyleAtomID StyleEngine::intern_atom(Utf16FlyString const& name)
@@ -306,23 +331,23 @@ void StyleEngine::publish_html_element_namespace(StyleAtomID namespace_atom)
 StyleEngine::WithheldFeaturesNowRead StyleEngine::take_withheld_features_now_read(Layout::BegunRead const& read)
 {
     WithheldFeaturesNowRead now_read;
-    if (!m_local_link_state_is_withheld && !m_validity_state_is_withheld && m_withheld_attribute_names.is_empty())
-        return now_read;
-    StyleEngineFFI::document_host_learn_selector_requirements(host(), &read);
-    if (m_local_link_state_is_withheld && !local_link_is_known_untested()) {
-        m_local_link_state_is_withheld = false;
-        now_read.local_link_state = true;
+    if (m_local_link_state_is_withheld || m_validity_state_is_withheld) {
+        StyleEngineFFI::document_host_learn_selector_requirements(host(), &read);
+        if (m_local_link_state_is_withheld && !local_link_is_known_untested()) {
+            m_local_link_state_is_withheld = false;
+            now_read.local_link_state = true;
+        }
+        if (m_validity_state_is_withheld && !validity_is_known_untested()) {
+            m_validity_state_is_withheld = false;
+            now_read.validity_state = true;
+        }
     }
-    if (m_validity_state_is_withheld && !validity_is_known_untested()) {
-        m_validity_state_is_withheld = false;
-        now_read.validity_state = true;
-    }
-    for (auto const& name : m_withheld_attribute_names) {
-        if (!attribute_is_known_unread(intern_attribute_name(name.local_name, name.namespace_uri)))
-            now_read.attributes.append(name);
-    }
-    for (auto const& name : now_read.attributes)
-        m_withheld_attribute_names.remove(name);
+    StyleEngineFFI::document_host_take_withheld_attribute_names_now_read(host(), &read, &now_read.attributes, [](void* context, size_t local_name, size_t namespace_uri) {
+        static_cast<Vector<WithheldAttributeName>*>(context)->append({
+            .local_name = Utf16FlyString::from_raw(local_name),
+            .namespace_uri = namespace_uri ? Optional<Utf16FlyString> { Utf16FlyString::from_raw(namespace_uri) } : OptionalNone {},
+        });
+    });
     return now_read;
 }
 
@@ -344,6 +369,15 @@ static void request_frame_for_first_recorded_input(StyleEngine const& style_engi
     style_computer->document().page().client().request_frame();
 }
 
+// The same, after the fact, for an entry that answers whether it staged the host's first input since its last barrier.
+static void request_frame_for_staged_first_input(StyleEngine const& style_engine, GC::Ptr<StyleComputer> style_computer, bool staged_first_input)
+{
+    if (!staged_first_input || style_engine.has_pending_arrivals() || !style_computer)
+        return;
+    set_rendering_pending(style_computer->document(), RenderingPendingReason::NeedsRenderingUpdate, 1);
+    style_computer->document().page().client().request_frame();
+}
+
 static void flush_deferred_geometry_transaction_before_non_replayable_input(StyleEngine const& style_engine, GC::Ptr<StyleComputer> style_computer)
 {
     // The flush asks the engine whether the transaction a geometry read deferred is still deferred, only where one may
@@ -359,12 +393,34 @@ void StyleEngine::note_pending_arrivals(size_t count)
     flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
     request_frame_for_first_recorded_input(*this, m_style_computer);
     m_pending_arrival_count += count;
+    publish_arrival_state();
+}
+
+void StyleEngine::forget_pending_arrivals()
+{
+    m_pending_arrival_count = 0;
+    publish_arrival_state();
+}
+
+void StyleEngine::set_may_have_waiting_children(bool value)
+{
+    m_may_have_waiting_children = value;
+    publish_arrival_state();
 }
 
 void StyleEngine::note_waiting_arrivals_may_arrive()
 {
     request_frame_for_first_recorded_input(*this, m_style_computer);
     ++m_pending_arrival_count;
+    publish_arrival_state();
+}
+
+// NB: libweb_rust reads from the document whether a connecting node that waits to arrive with its parent element needs
+//     an arrival of its own recorded, see Node::inserted().
+void StyleEngine::publish_arrival_state() const
+{
+    if (m_style_computer)
+        m_style_computer->document().set_style_engine_notes_arrivals_without_waiting_children(has_pending_arrivals() && !m_may_have_waiting_children);
 }
 
 void StyleEngine::note_waiting_arrivals_if_keys_moved(Layout::BegunRead const& read)
@@ -402,6 +458,28 @@ void StyleEngine::record_tree_delta(StyleEngineFFI::FfiTreeDelta const& delta)
     StyleEngineFFI::style_engine_stage_tree_delta(host(), &delta);
 }
 
+void StyleEngine::record_element_departure(DOM::Element const& element, PreviousSiblings previous_siblings, StyleNodeID assigned_slot)
+{
+    flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
+    request_frame_for_first_recorded_input(*this, m_style_computer);
+    StyleEngineFFI::style_engine_stage_element_departure(host(), &element, previous_siblings == PreviousSiblings::Departed, assigned_slot.value());
+}
+
+void StyleEngine::record_element_relinked(DOM::Element const& element, StyleNodeID assigned_slot, StyleNodeID old_assigned_slot, Optional<TreeScopeID> old_tree_scope)
+{
+    flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
+    request_frame_for_first_recorded_input(*this, m_style_computer);
+    auto old_tree_scope_value = old_tree_scope.map([](TreeScopeID tree_scope) { return tree_scope.value(); });
+    StyleEngineFFI::style_engine_stage_element_relinked(host(), &element, assigned_slot.value(), old_assigned_slot.value(), old_tree_scope_value.has_value() ? &old_tree_scope_value.value() : nullptr);
+}
+
+void StyleEngine::record_shadow_root_departure(DOM::ShadowRoot const& shadow_root)
+{
+    flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
+    request_frame_for_first_recorded_input(*this, m_style_computer);
+    StyleEngineFFI::style_engine_stage_shadow_root_departure(host(), &shadow_root);
+}
+
 void StyleEngine::record_element_arrivals(ReadonlySpan<StyleEngineFFI::FfiArrivingElement> elements)
 {
     if (elements.is_empty())
@@ -411,19 +489,31 @@ void StyleEngine::record_element_arrivals(ReadonlySpan<StyleEngineFFI::FfiArrivi
     StyleEngineFFI::style_engine_stage_element_arrivals(host(), elements);
 }
 
-void StyleEngine::record_element_arrival_rows(ReadonlySpan<StyleEngineFFI::FfiElementArrivalRow> rows, ReadonlySpan<u32> atoms)
+void StyleEngine::record_element_arrival_rows(ReadonlySpan<StyleEngineFFI::FfiElementArrivalRow> rows, ReadonlySpan<u32> custom_states, bool fold_ids_and_classes)
 {
     if (rows.is_empty())
         return;
     flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
     request_frame_for_first_recorded_input(*this, m_style_computer);
-    StyleEngineFFI::style_engine_stage_element_arrival_rows(host(), rows, atoms);
+    StyleEngineFFI::style_engine_stage_element_arrival_rows(host(), rows, custom_states, fold_ids_and_classes);
 }
 
 void StyleEngine::record_local_feature_delta(StyleEngineFFI::FfiLocalFeatureDelta const& delta)
 {
     request_frame_for_first_recorded_input(*this, m_style_computer);
     StyleEngineFFI::style_engine_stage_local_feature_delta(host(), &delta);
+}
+
+void StyleEngine::record_element_attribute_change(DOM::Element const& element, bool is_published, Utf16FlyString const& local_name, Optional<Utf16FlyString> const& namespace_uri, Optional<Utf16String> const& value)
+{
+    auto namespace_identity = namespace_uri.has_value() && !namespace_uri->is_empty() ? namespace_uri->raw_identity() : 0;
+    auto staged_first_input = StyleEngineFFI::style_engine_stage_element_attribute_change(host(), element.style_node_id().value(), is_published, local_name.raw_identity(), namespace_identity, value.has_value() ? &*value : nullptr);
+    request_frame_for_staged_first_input(*this, m_style_computer, staged_first_input);
+}
+
+void StyleEngine::note_staged_first_input()
+{
+    request_frame_for_staged_first_input(*this, m_style_computer, true);
 }
 
 void StyleEngine::record_state_delta(StyleEngineFFI::FfiStateDelta const& delta)
@@ -508,13 +598,67 @@ Vector<StyleNodeID> StyleEngine::viewport_dependent_style_nodes(Layout::BegunRea
 
 bool StyleEngine::has_recorded_input() const
 {
-    return m_pending_arrival_count > 0 || StyleEngineFFI::style_engine_has_staged_input(host());
+    return m_pending_arrival_count > 0 || !m_nodes_with_deferred_validity_states.is_empty() || StyleEngineFFI::style_engine_has_staged_input(host());
+}
+
+// A form's or fieldset's validity is a statement about each control under it, so recording it as each of its controls
+// moves would check every control of the form again for each one. The parser inserting a form's controls one by one
+// into a styled document would check them a quadratic number of times.
+void StyleEngine::defer_element_validity_states(DOM::Element& element)
+{
+    request_frame_for_first_recorded_input(*this, m_style_computer);
+    m_nodes_with_deferred_validity_states.set(element.style_node_id());
+}
+
+void StyleEngine::record_deferred_validity_states()
+{
+    for (auto node : exchange(m_nodes_with_deferred_validity_states, {})) {
+        if (auto element = m_style_computer->element_for_style_node(node))
+            Invalidation::record_validity_states(*element);
+    }
+}
+
+bool StyleEngine::pending_arrivals_cannot_affect_chain(Layout::BegunRead const& read, ReadonlySpan<u32> chain_style_nodes) const
+{
+    if (m_arrivals_unlisted || m_may_have_waiting_children
+        || !m_nodes_with_pending_initial_features.is_empty()
+        || !m_nodes_awaiting_preparation_for_style_computation.is_empty())
+        return false;
+    auto chain_contains = [&](DOM::Node const& node) {
+        auto id = node.style_node_id();
+        return id != 0 && chain_style_nodes.contains_slow(id.value());
+    };
+    // NB: An arrival can change whether its parent is :empty, which a sibling combinator reads from the parent's
+    //     following siblings and their subtrees.
+    Vector<u32, 8> parents_whose_emptiness_may_move_the_chain;
+    for (auto const& weak_node : m_listed_arrivals) {
+        auto node = weak_node.ptr();
+        if (!node || !node->is_connected() || !node->style_arrival_pending())
+            continue;
+        if (is<DOM::ShadowRoot>(node->root()))
+            return false;
+        auto const* parent = node->parent_or_shadow_host();
+        if (!parent)
+            return false;
+        if (chain_contains(*node) || chain_contains(*parent))
+            return false;
+        auto const* grandparent = parent->parent_element().ptr();
+        if (!grandparent || !chain_contains(*grandparent))
+            continue;
+        if (parent->style_node_id() == 0)
+            return false;
+        parents_whose_emptiness_may_move_the_chain.append(parent->style_node_id().value());
+    }
+    return parents_whose_emptiness_may_move_the_chain.is_empty()
+        || !StyleEngineFFI::style_engine_any_element_read_emptiness(host(), &read, parents_whose_emptiness_may_move_the_chain.data(), parents_whose_emptiness_may_move_the_chain.size());
 }
 
 void StyleEngine::submit_recorded_input()
 {
-    if (m_style_computer)
+    if (m_style_computer) {
         m_style_computer->document().assign_slottables_if_needed();
+        record_deferred_validity_states();
+    }
     Layout::ForcedReadScope read { render_document() };
     if (m_style_computer) {
         take_in_and_publish_pending_style_arrivals(m_style_computer->document(), HiddenChildArrivals::MayWait, read);
@@ -600,9 +744,11 @@ Vector<CollectedStyleSheetResourceContext> collect_style_sheet_resource_contexts
 // What a style update's document computation inputs lend the engine for the call that takes them, which copies
 // what it keeps.
 struct StyleEngine::LentComputationInputs {
+    ~LentComputationInputs() { StyleEngineFFI::style_engine_lent_custom_functions_release(custom_functions); }
+
     StyleEngineFFI::FfiDocumentStyleComputationInputs inputs {};
     String document_base_url;
-    Vector<StyleEngineFFI::FfiCustomFunctionEntry> custom_functions;
+    StyleEngineFFI::LentCustomFunctions* custom_functions { nullptr };
 };
 
 void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
@@ -645,32 +791,18 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
     //               visits them only after one, and a document with many shadow trees pays nothing per update.
     if (m_function_rules_checked_generation != document.style_sheet_set_generation()) {
         m_function_rules_checked_generation = document.style_sheet_set_generation();
-        auto has_function_rules = [](StyleScope const& scope) { return !scope.rule_cache().function_rules.is_empty(); };
+        auto has_function_rules = [](StyleScope const& scope) { return scope.rule_cache().has_functions(); };
         m_document_has_function_rules = has_function_rules(document.style_scope());
         document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) {
             m_document_has_function_rules = m_document_has_function_rules || has_function_rules(shadow_root.style_scope());
         });
     }
     if (m_document_has_function_rules) {
-        auto& style_engine = m_style_computer->style_engine();
+        lent.custom_functions = StyleEngineFFI::style_engine_lent_custom_functions_create();
         auto publish_scope = [&](StyleScope const& scope) {
-            StyleEngineFFI::FfiCustomFunctionEntry entry {
-                .function = nullptr,
-                .scope = bit_cast<FlatPtr>(&scope),
-                .parent_scope = bit_cast<FlatPtr>(scope.parent_style_scope()),
-                .tree_scope = scope.style_engine_tree_scope().value(),
-                .layer = 0,
-                .origin = 0,
-            };
-            auto const& rules = scope.rule_cache().function_rules;
-            if (rules.is_empty())
-                lent.custom_functions.append(entry);
-            for (auto const& rule : rules) {
-                entry.function = rule.rule.handle();
-                entry.layer = rule.qualified_layer_name.is_empty() ? 0 : style_engine.intern_atom(rule.qualified_layer_name).value();
-                entry.origin = cascade_origin_precedence(rule.cascade_origin);
-                lent.custom_functions.append(entry);
-            }
+            StyleEngineFFI::style_engine_lent_custom_functions_add_scope(
+                lent.custom_functions, host(), scope.rule_cache().handle(), bit_cast<FlatPtr>(&scope),
+                bit_cast<FlatPtr>(scope.parent_style_scope()), scope.style_engine_tree_scope().value());
         };
         publish_scope(document.style_scope());
         document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) { publish_scope(shadow_root.style_scope()); });
@@ -712,8 +844,9 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
         .media_feature_values = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(media_environment.values),
         .media_feature_value_count = media_environment.value_count,
         .media_length_resolution_context = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(media_environment.length_resolution_context),
-        .custom_functions = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(lent.custom_functions.data()),
-        .custom_function_count = lent.custom_functions.size(),
+        .custom_functions = lent.custom_functions ? reinterpret_cast<StyleEngineFFI::FfiHostHandle>(StyleEngineFFI::style_engine_lent_custom_functions_entries(lent.custom_functions)) : StyleEngineFFI::FfiHostHandle {},
+        .custom_function_count = lent.custom_functions ? StyleEngineFFI::style_engine_lent_custom_functions_count(lent.custom_functions) : 0,
+        .has_starting_style_rules = has_starting_style_rules(),
     };
     if (auto supported = m_style_computer->document().supported_color_schemes(); supported.has_value()) {
         lent.inputs.has_document_supported_schemes = true;
@@ -839,14 +972,22 @@ bool StyleEngine::has_deferred_geometry_transaction(Layout::BegunRead const& rea
     // question.
     if (!m_geometry_read_deferred_transaction)
         return false;
-    m_geometry_read_deferred_transaction = StyleEngineFFI::style_engine_has_deferred_geometry_transaction(m_render_document->host(), &read);
+    set_geometry_read_deferred_transaction(StyleEngineFFI::style_engine_has_deferred_geometry_transaction(m_render_document->host(), &read));
     return m_geometry_read_deferred_transaction;
+}
+
+void StyleEngine::set_geometry_read_deferred_transaction(bool value) const
+{
+    m_geometry_read_deferred_transaction = value;
+    // NB: libweb_rust reads from the document whether a mutation has a deferred style change event to consume.
+    if (m_style_computer)
+        m_style_computer->document().set_may_have_deferred_style_change_event(value);
 }
 
 void StyleEngine::defer_pending_transaction_for_geometry_read(Layout::BegunRead const& read)
 {
     submit_recorded_input();
-    m_geometry_read_deferred_transaction = true;
+    set_geometry_read_deferred_transaction(true);
     StyleEngineFFI::style_engine_defer_pending_transaction_for_geometry_read(m_render_document->host(), &read);
 }
 
@@ -866,7 +1007,7 @@ bool StyleEngine::matched_rules(Layout::BegunRead const& read, StyleNodeID node,
     auto raw_node = node.value();
     matches.resize(64);
     auto match = [&] {
-        return StyleEngineFFI::style_engine_matched_rules(host(), &read, &raw_node, 1, matches.data(), matches.size(), true);
+        return StyleEngineFFI::style_engine_matched_rules(host(), &read, { &raw_node, 1 }, matches.span(), true);
     };
     auto count = match();
     if (count > matches.size()) {
@@ -948,8 +1089,6 @@ void StyleEngine::publish_font_faces(FontComputer const& font_computer)
     if (m_published_font_environment_generation == font_computer.environment_generation())
         return;
     m_published_font_environment_generation = font_computer.environment_generation();
-    // The engine resolves against this table from here on, and nothing it named from an older one is read again.
-    font_computer.font_cascade_memo().release_retired();
     auto snapshot = font_computer.font_face_snapshot();
     auto shadow_scopes = snapshot->font_feature_values_shadow_scopes();
     StyleEngineFFI::style_engine_publish_font_faces(m_render_document->host(), &snapshot.leak_ref(), &NonnullRefPtr { font_computer.font_cascade_memo() }.leak_ref(), reinterpret_cast<u32 const*>(shadow_scopes.data()), shadow_scopes.size());

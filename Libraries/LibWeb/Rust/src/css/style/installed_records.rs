@@ -109,6 +109,21 @@ pub(super) struct InstalledRecords {
     /// How many of the records may have an effect on generated content elsewhere (see
     /// [`record_may_affect_generated_content`]).
     records_affecting_generated_content: u32,
+    /// How many of the records that an assignment or a pin holds open or close quotes in `content`. A record that
+    /// nothing holds styles no element and no box, though it keeps its slot until a sweep frees it.
+    held_records_opening_or_closing_quotes: u32,
+    /// How many of the records depend on viewport metrics.
+    records_depending_on_viewport_metrics: u32,
+}
+
+/// Whether the view of the installed record `installed` depends on viewport metrics.
+fn record_depends_on_viewport_metrics(installed: &InstalledRecord) -> bool {
+    installed.dependency_flags() & crate::css::computed_longhand_table::DEPENDS_ON_VIEWPORT_METRICS != 0
+}
+
+/// Whether a box styled with `record` opens or closes quotes in `content`.
+fn record_opens_or_closes_quotes(record: &Record) -> bool {
+    crate::css::computed_value_views::ComputedValuesView::of(&record.payloads).content_opens_or_closes_quotes()
 }
 
 /// Whether a box styled with `record` may change what generated content elsewhere shows: it changes a counter, as a
@@ -179,11 +194,16 @@ impl InstalledRecords {
         if record_may_affect_generated_content(&record) {
             self.records_affecting_generated_content += 1;
         }
-        self.slots[id.slot.index()] = Some(InstalledRecord {
+        let installed = InstalledRecord {
             record,
             holders: 0,
             released_in: self.lease_epoch,
-        });
+        };
+        // NB: Count what the view of the record depends on as the slot holding it reads it, as releasing the slot does.
+        if record_depends_on_viewport_metrics(&installed) {
+            self.records_depending_on_viewport_metrics += 1;
+        }
+        self.slots[id.slot.index()] = Some(installed);
         // NB: A slot nothing holds yet is freed by the next sweep unless an assignment takes it.
         self.released.push(id);
         id
@@ -269,6 +289,9 @@ impl InstalledRecords {
             .as_mut()
             .filter(|_| self.generations[id.slot.index()] == id.generation)
             .expect("installed style record is live");
+        if entry.holders == 0 && times != 0 && record_opens_or_closes_quotes(entry.record()) {
+            self.held_records_opening_or_closing_quotes += 1;
+        }
         entry.holders = entry
             .holders
             .checked_add(times)
@@ -287,6 +310,9 @@ impl InstalledRecords {
         if entry.holders == 0 {
             entry.released_in = self.lease_epoch;
             self.released.push(id);
+            if record_opens_or_closes_quotes(entry.record()) {
+                self.held_records_opening_or_closing_quotes -= 1;
+            }
         }
     }
 
@@ -334,6 +360,9 @@ impl InstalledRecords {
             if record_may_affect_generated_content(entry.record()) {
                 self.records_affecting_generated_content -= 1;
             }
+            if record_depends_on_viewport_metrics(&entry) {
+                self.records_depending_on_viewport_metrics -= 1;
+            }
             entry.record().forget_installed_record();
             // NB: A slot whose generations ran out is never taken again.
             if self.generations[index] < InstalledRecordID::MAX_GENERATION {
@@ -354,6 +383,16 @@ impl InstalledRecords {
     /// Whether no installed record may have an effect on generated content elsewhere.
     pub(super) fn holds_no_records_affecting_generated_content(&self) -> bool {
         self.records_affecting_generated_content == 0
+    }
+
+    /// Whether no installed record that an assignment or a pin holds opens or closes quotes in `content`.
+    pub(super) fn holds_no_records_opening_or_closing_quotes(&self) -> bool {
+        self.held_records_opening_or_closing_quotes == 0
+    }
+
+    /// Whether no installed record depends on viewport metrics.
+    pub(super) fn holds_no_records_depending_on_viewport_metrics(&self) -> bool {
+        self.records_depending_on_viewport_metrics == 0
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &InstalledRecord> {

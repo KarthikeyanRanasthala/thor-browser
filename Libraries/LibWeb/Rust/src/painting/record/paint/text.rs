@@ -5,21 +5,27 @@
  */
 
 use crate::painting::paint_read::{GeometryRead, PaintRead};
+use crate::painting::record::paint::text_decoration::TextDecorationSet;
 use crate::painting::record::trace::Observer;
 
 use crate::css::css_pixels::{CssPixelRect, CssPixels};
+use crate::css::svg_paint::svg_paint_color;
 use crate::layout::node_data::{NodeFlag, NodeSlotId};
 use crate::painting::display_list::builder::PendingInlineClip;
-use crate::painting::display_list::commands::{DisplayListGlyph, FontResourceId, TextShadowLayer};
-use crate::painting::display_list::recorder::GlyphRunForRecording;
+use crate::painting::display_list::commands::{DisplayListGlyph, FontResourceId, PaintOuterBoxShadow, TextShadowLayer};
+use crate::painting::display_list::device_pixels::DevicePixelConverter;
+use crate::painting::display_list::recorder::{FillPathParams, GlyphRunForRecording, PaintStyleOrColor};
 use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::paintable_data::{FragmentRecord, SELECTION_STATE_START_AND_END};
 use crate::painting::record::PaintRecorder;
 use crate::painting::record::inputs::CaretTarget;
-use crate::painting::selection::{HighlightPseudoElement, SelectionRange};
+use crate::painting::selection::{HighlightPseudoElement, SearchTextHighlights, SelectionRange};
 use crate::painting::text_fragment::{self, SelectionOffsets};
 use libgfx_rust::path::Path;
-use libgfx_rust::{Color, FloatPoint, GlyphRunOrientation, IntPoint, IntRect, WindingRule};
+use libgfx_rust::{
+    AffineTransform, Color, CornerRadii, FloatPoint, GlyphRunOrientation, IntPoint, IntRect, ShouldAntiAlias,
+    WindingRule,
+};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -37,6 +43,7 @@ pub(crate) struct HighlightShadowLayer {
     pub color_is_current_color: bool,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct SpanTextDecoration {
     pub lines: [u8; 8],
     pub line_count: u32,
@@ -261,16 +268,7 @@ fn highlight_offsets_for_fragment<O: Observer>(
         HighlightPseudoElement::SearchText | HighlightPseudoElement::SearchTextCurrent => {
             let is_current = highlight == HighlightPseudoElement::SearchTextCurrent;
             let highlights = &recorder.paint_state.search_text;
-            let Some(touching) = highlights.by_node.get(&fragment.layout_node) else {
-                return Vec::new();
-            };
-            let offsets_in_node =
-                |&(match_index, state): &(u32, u8)| highlights.matches[match_index as usize].offsets_in_node(state);
-            // A match that ends before the fragment starts, or starts after it ends, has no part in it.
-            let first = touching.partition_point(|entry| offsets_in_node(entry).1 < fragment.dom_start_offset_in_node);
-            let end = touching
-                .partition_point(|entry| offsets_in_node(entry).0 <= fragment.dom_end_offset_with_trailing_whitespace);
-            touching[first..end.max(first)]
+            search_text_matches_touching_fragment(highlights, fragment)
                 .iter()
                 .filter_map(|&(match_index, state)| {
                     let found = &highlights.matches[match_index as usize];
@@ -294,6 +292,22 @@ fn highlight_offsets_for_fragment<O: Observer>(
         .collect()
 }
 
+pub(crate) fn search_text_matches_touching_fragment<'a>(
+    highlights: &'a SearchTextHighlights,
+    fragment: &FragmentRecord,
+) -> &'a [(u32, u8)] {
+    let Some(touching) = highlights.by_node.get(&fragment.layout_node) else {
+        return &[];
+    };
+    let offsets_in_node =
+        |&(match_index, state): &(u32, u8)| highlights.matches[match_index as usize].offsets_in_node(state);
+    // A match that ends before the fragment starts, or starts after it ends, has no part in it.
+    let first = touching.partition_point(|entry| offsets_in_node(entry).1 < fragment.dom_start_offset_in_node);
+    let end =
+        touching.partition_point(|entry| offsets_in_node(entry).0 <= fragment.dom_end_offset_with_trailing_whitespace);
+    &touching[first..end.max(first)]
+}
+
 fn highlight_style<O: Observer>(
     recorder: &mut PaintRecorder<'_, O>,
     layer: HighlightLayer,
@@ -303,7 +317,7 @@ fn highlight_style<O: Observer>(
         HighlightLayer::BuiltIn(HighlightPseudoElement::Selection) => recorder.selection_style(node),
         HighlightLayer::BuiltIn(
             highlight @ (HighlightPseudoElement::SearchText | HighlightPseudoElement::SearchTextCurrent),
-        ) => recorder.search_text_style(node, highlight),
+        ) => recorder.search_text_style(node, highlight)?,
         HighlightLayer::BuiltIn(HighlightPseudoElement::SpellingError) => recorder.spelling_error_style(node),
         HighlightLayer::Custom(layer) => recorder.custom_highlight_style(node, layer)?,
         HighlightLayer::TextFragmentIndication => Arc::new(SelectionStyleAnswer {
@@ -325,6 +339,7 @@ fn compute_render_spans<O: Observer>(
     recorder: &mut PaintRecorder<'_, O>,
     block: NodeSlotId,
     owned_fragment_indices: &[u32],
+    paints_under_own_effects: bool,
 ) -> Vec<RenderSpan> {
     let arena = recorder.source;
     let layout_arena = recorder.source;
@@ -341,7 +356,7 @@ fn compute_render_spans<O: Observer>(
         let parent_retains_animated_content =
             arena.node_flags_if_live(fragment.style_source) & NodeFlag::HasAnimatedOpacityOrTransform as u32 != 0;
         if parent_style.visibility() != crate::css::css_enums::visibility::VISIBLE
-            || (parent_style.effects().opacity == 0.0 && !parent_retains_animated_content)
+            || (paints_under_own_effects && parent_style.effects().opacity == 0.0 && !parent_retains_animated_content)
         {
             continue;
         }
@@ -526,7 +541,7 @@ pub(crate) fn glyph_run_emission(
     scale: f64,
 ) -> GlyphRunEmission {
     let bounds = run.bounding_box;
-    let baseline_start = FloatPoint {
+    let mut baseline_start = FloatPoint {
         x: (fragment_absolute_rect.x.to_float() as f64 * scale) as f32,
         y: ((fragment_absolute_rect.y.to_float() + fragment.baseline.to_float()) as f64 * scale) as f32,
     };
@@ -537,6 +552,28 @@ pub(crate) fn glyph_run_emission(
         crate::css::css_enums::writing_mode::SIDEWAYS_LR => GlyphRunOrientation::VerticalCounterclockwise,
         _ => GlyphRunOrientation::Vertical,
     };
+    // NB: The player turns a vertical run about the corners of the fragment's device rect, which is rounded out to
+    //     whole pixels. Offset the run by the rounding, so that its glyphs land where the fragment's exact rect puts
+    //     them, and a run that a fragment boundary splits lines up with the unsplit one.
+    let exact = |value: CssPixels| (value.to_float() as f64 * scale) as f32;
+    let (exact_x, exact_y) = (exact(fragment_absolute_rect.x), exact(fragment_absolute_rect.y));
+    let (exact_width, exact_height) = (
+        exact(fragment_absolute_rect.width),
+        exact(fragment_absolute_rect.height),
+    );
+    let (device_x, device_y) = (fragment_device_rect.x as f32, fragment_device_rect.y as f32);
+    let (device_width, device_height) = (fragment_device_rect.width as f32, fragment_device_rect.height as f32);
+    match orientation {
+        GlyphRunOrientation::Horizontal => {}
+        GlyphRunOrientation::Vertical => {
+            baseline_start.x += (exact_y - device_y) - (exact_x - device_x);
+            baseline_start.y += (device_x + device_width + device_y) - (exact_x + exact_width + exact_y);
+        }
+        GlyphRunOrientation::VerticalCounterclockwise => {
+            baseline_start.x += (device_y + device_height + device_x) - (exact_y + exact_height + exact_x);
+            baseline_start.y += (exact_x - device_x) - (exact_y - device_y);
+        }
+    }
     let horizontal_bounds = IntRect::new(
         (bounds.x * scale as f32 + baseline_start.x).round_ties_even() as i32,
         (bounds.y * scale as f32 + baseline_start.y).round_ties_even() as i32,
@@ -566,7 +603,7 @@ pub(crate) fn paint_fragments_foreground<O: Observer>(recorder: &mut PaintRecord
 }
 
 pub(crate) fn paint_fragments<O: Observer>(recorder: &mut PaintRecorder<'_, O>, block: NodeSlotId, indices: &[u32]) {
-    let spans = compute_render_spans(recorder, block, indices);
+    let spans = compute_render_spans(recorder, block, indices, true);
 
     // https://drafts.csswg.org/css-pseudo-4/#highlight-painting
     // A highlight pseudo-element suppresses the normal drawing of any associated text, and the text
@@ -574,7 +611,7 @@ pub(crate) fn paint_fragments<O: Observer>(recorder: &mut PaintRecorder<'_, O>, 
     // highlight overlay redraws that text (and those decorations) over all the highlight overlay
     // backgrounds using that highlight's own color.
     for span in &spans {
-        paint_text_shadow(recorder, block, span, &span.shadow_layers);
+        paint_text_shadow(recorder, block, span, &span.shadow_layers, None);
     }
     // Glyph strokes can extend beyond a highlight rectangle. Keep the normal glyphs outside the highlights, then
     // let each overlay redraw the text inside its rectangle without a stroke.
@@ -621,23 +658,30 @@ pub(crate) fn paint_fragments<O: Observer>(recorder: &mut PaintRecorder<'_, O>, 
             });
             highlight_path.close();
         }
+        for other in fragment_spans.iter().filter(|other| other.highlights.is_empty()) {
+            let sets = crate::painting::record::paint::text_decoration::decoration_sets_for_span(
+                recorder.source,
+                block,
+                other,
+            );
+            paint_decorations(recorder, block, other, &sets, TextDecorationSet::lines_under_text);
+        }
         let clip = PendingInlineClip::subtracting_path(&highlight_path, WindingRule::Nonzero);
         let clip_depth = recorder.recorder.ambient_inline_clip_depth();
         recorder.recorder.push_ambient_inline_clips(&[clip]);
-        paint_text_fragment(recorder, block, &normal_span, &[], true);
+        paint_text_fragment(recorder, block, &normal_span, &[], true, None);
         recorder.recorder.truncate_ambient_inline_clips(clip_depth);
         stroked_highlights.insert(span.fragment_index);
     }
     for span in spans.iter().filter(|span| span.highlights.is_empty()) {
-        let sets =
+        let mut sets =
             crate::painting::record::paint::text_decoration::decoration_sets_for_span(recorder.source, block, span);
-        paint_text_fragment(
-            recorder,
-            block,
-            span,
-            &sets,
-            !stroked_highlights.contains(&span.fragment_index),
-        );
+        // NB: The glyphs of a stroked fragment were painted above, with its underlines and overlines under them.
+        let glyphs_were_painted = stroked_highlights.contains(&span.fragment_index);
+        if glyphs_were_painted {
+            sets = sets.iter().filter_map(TextDecorationSet::lines_over_text).collect();
+        }
+        paint_text_fragment(recorder, block, span, &sets, !glyphs_were_painted, None);
     }
 
     let highlight_backdrop = recorder
@@ -650,6 +694,11 @@ pub(crate) fn paint_fragments<O: Observer>(recorder: &mut PaintRecorder<'_, O>, 
         .collect();
     layers.sort_unstable_by_key(|layer| layer.stacking_order());
     layers.dedup();
+    // AD-HOC: While find-in-page dims the page, its current match is painted over the dim.
+    let paints_current_search_text = !recorder.paint_state.search_text.current_match_is_painted_over_dim;
+    if !paints_current_search_text {
+        layers.retain(|layer| *layer != HighlightLayer::BuiltIn(HighlightPseudoElement::SearchTextCurrent));
+    }
     for highlight in layers {
         let overlays = || {
             spans.iter().flat_map(move |span| {
@@ -680,15 +729,258 @@ pub(crate) fn paint_fragments<O: Observer>(recorder: &mut PaintRecorder<'_, O>, 
         // Any text-shadow applying to a highlight pseudo-element is drawn over its corresponding
         // highlight overlay background.
         for (span, overlay) in overlays() {
-            paint_text_shadow(recorder, block, span, &overlay.shadow_layers);
+            paint_text_shadow(recorder, block, span, &overlay.shadow_layers, Some(overlay));
         }
     }
 
-    for span in spans.iter().filter(|span| !span.highlights.is_empty()) {
+    for span in spans
+        .iter()
+        .filter(|span| !span.highlights.is_empty())
+        .filter(|span| paints_current_search_text || current_search_text_overlay(span).is_none())
+    {
         let sets =
             crate::painting::record::paint::text_decoration::decoration_sets_for_span(recorder.source, block, span);
-        paint_text_fragment(recorder, block, span, &sets, true);
+        paint_text_fragment(recorder, block, span, &sets, true, None);
     }
+}
+
+fn current_search_text_overlay(span: &RenderSpan) -> Option<&HighlightOverlay> {
+    span.highlights
+        .iter()
+        .find(|overlay| overlay.highlight == HighlightLayer::BuiltIn(HighlightPseudoElement::SearchTextCurrent))
+}
+
+pub(crate) fn joined_along_lines<Key: Copy + PartialEq>(mut rects: Vec<(IntRect, Key)>) -> Vec<(IntRect, Key)> {
+    rects.sort_by_key(|(rect, _)| (rect.x, rect.y));
+    let mut joined: Vec<(IntRect, Key)> = Vec::new();
+    let mut joinable: Vec<usize> = Vec::new();
+    for (rect, key) in rects {
+        joinable.retain(|&index| joined[index].0.right() >= rect.x);
+        let continued = joinable.iter().copied().find(|&index| {
+            let (other, other_key) = joined[index];
+            let overlap = other.bottom().min(rect.bottom()) - other.y.max(rect.y);
+            // Text of two font sizes on one line gives rects of different heights.
+            other_key == key && overlap * 2 >= other.height.min(rect.height)
+        });
+        match continued {
+            Some(index) => joined[index].0 = joined[index].0.united(rect),
+            None => {
+                joinable.push(joined.len());
+                joined.push((rect, key));
+            }
+        }
+    }
+    joined.sort_by_key(|(rect, _)| (rect.y, rect.x));
+    joined
+}
+
+pub(crate) fn search_text_match_rects<O: Observer>(
+    recorder: &mut PaintRecorder<'_, O>,
+    fragments: &[(NodeSlotId, u32)],
+) -> Vec<IntRect> {
+    let converter = recorder.converter;
+    let source = recorder.source;
+    let mut rects: Vec<(IntRect, ())> = Vec::new();
+    for &(block, fragment_index) in fragments {
+        let side = source.committed_side_data(block);
+        let fragment = &side.fragments()[fragment_index as usize];
+        for highlight in [
+            HighlightPseudoElement::SearchText,
+            HighlightPseudoElement::SearchTextCurrent,
+        ] {
+            for offsets in highlight_offsets_for_fragment(recorder, HighlightLayer::BuiltIn(highlight), fragment) {
+                for rect in text_fragment::rects_for_selection_offsets(source, fragment, offsets) {
+                    let rect = converter.rounded_device_rect(rect);
+                    if !rect.is_empty() {
+                        rects.push((rect, ()));
+                    }
+                }
+            }
+        }
+    }
+    joined_along_lines(rects).into_iter().map(|(rect, ())| rect).collect()
+}
+
+pub(crate) fn search_text_corner_radius(converter: DevicePixelConverter) -> i32 {
+    converter.rounded_device_pixels(CssPixels::from_integer(3))
+}
+
+pub(crate) fn paint_search_text_ring<O: Observer>(
+    recorder: &mut PaintRecorder<'_, O>,
+    rect: IntRect,
+    color: Color,
+    blur_radius: i32,
+    offset_y: i32,
+) {
+    let ring_width = recorder.converter.rounded_device_pixels(CssPixels::from_integer(1));
+    let radius = search_text_corner_radius(recorder.converter);
+    let mut shadow_rect = rect.inflated_edges(ring_width, ring_width, ring_width, ring_width);
+    shadow_rect.y += offset_y;
+    recorder.recorder.paint_outer_box_shadow(
+        PaintOuterBoxShadow {
+            color,
+            blur_radius,
+            device_content_rect: rect,
+            content_corner_radii: CornerRadii::uniform(radius),
+            shadow_rect,
+            shadow_corner_radii: CornerRadii::uniform(radius + ring_width),
+        },
+        ForceDarkRole::None,
+    );
+}
+
+struct CurrentMatchBackground {
+    rect: IntRect,
+    color: Color,
+}
+
+fn paint_current_match_backgrounds<O: Observer>(
+    recorder: &mut PaintRecorder<'_, O>,
+    background_rects: Vec<(IntRect, Color)>,
+) {
+    let converter = recorder.converter;
+    let device_pixels = |css_pixels: i64| converter.rounded_device_pixels(CssPixels::from_integer(css_pixels));
+    let outset = device_pixels(2);
+    let backgrounds: Vec<CurrentMatchBackground> = joined_along_lines(background_rects)
+        .into_iter()
+        .map(|(rect, background_color)| CurrentMatchBackground {
+            rect: rect.inflated_edges(outset, outset, outset, outset),
+            color: background_color,
+        })
+        .collect();
+    let scale = recorder.inputs.find_in_page_current_match_scale;
+    if scale != 1.0
+        && let Some(bounds) = backgrounds
+            .iter()
+            .map(|background| background.rect)
+            .reduce(IntRect::united)
+    {
+        let center_x = bounds.x as f32 + bounds.width as f32 / 2.0;
+        let center_y = bounds.y as f32 + bounds.height as f32 / 2.0;
+        let unscaled_transform = recorder.recorder.ambient_inline_transform();
+        recorder.recorder.set_ambient_inline_transform(Some(
+            unscaled_transform
+                .unwrap_or_else(AffineTransform::identity)
+                .translated(center_x, center_y)
+                .scaled(scale, scale)
+                .translated(-center_x, -center_y),
+        ));
+    }
+    for (color, blur_radius, offset_y) in [
+        (Color::from_rgba(0, 0, 0, 102), device_pixels(4), device_pixels(1)),
+        (Color::from_rgb(255, 255, 255), 0, 0),
+    ] {
+        for background in &backgrounds {
+            paint_search_text_ring(recorder, background.rect, color, blur_radius, offset_y);
+        }
+    }
+    let background_radii = CornerRadii::uniform(search_text_corner_radius(converter));
+    for background in &backgrounds {
+        recorder.recorder.fill_rect_with_rounded_corners(
+            background.rect,
+            background.color,
+            background_radii,
+            ForceDarkRole::Selection,
+        );
+    }
+}
+
+pub(crate) fn paint_current_search_text_match<O: Observer>(
+    recorder: &mut PaintRecorder<'_, O>,
+    fragments: &[(NodeSlotId, u32)],
+) {
+    let converter = recorder.converter;
+    let mut background_rects: Vec<(IntRect, Color)> = Vec::new();
+    let mut matched_spans = Vec::new();
+    for &(block, fragment_index) in fragments {
+        for span in compute_render_spans(recorder, block, &[fragment_index], false) {
+            let Some(overlay) = current_search_text_overlay(&span) else {
+                continue;
+            };
+            let background_color = Color(overlay.background_color);
+            for rect in highlight_rects(recorder, block, &span) {
+                let rect = converter.rounded_device_rect(rect);
+                if !rect.is_empty() {
+                    background_rects.push((rect, background_color));
+                }
+            }
+            matched_spans.push((block, span));
+        }
+    }
+
+    let unscaled_transform = recorder.recorder.ambient_inline_transform();
+    paint_current_match_backgrounds(recorder, background_rects);
+    let scale_transform = recorder.recorder.ambient_inline_transform();
+    for (block, span) in &matched_spans {
+        if let Some(overlay) = current_search_text_overlay(span) {
+            paint_text_shadow(recorder, *block, span, &overlay.shadow_layers, Some(overlay));
+        }
+    }
+    for (block, span) in &matched_spans {
+        let sets =
+            crate::painting::record::paint::text_decoration::decoration_sets_for_span(recorder.source, *block, span);
+        paint_text_fragment(recorder, *block, span, &sets, true, scale_transform);
+    }
+    recorder.recorder.set_ambient_inline_transform(unscaled_transform);
+}
+
+pub(crate) fn current_svg_search_text_colors<O: Observer>(
+    recorder: &mut PaintRecorder<'_, O>,
+    text_box: NodeSlotId,
+    text_node: NodeSlotId,
+) -> Option<(Color, Color)> {
+    let own_color = recorder
+        .source
+        .node_style_if_live(text_box)
+        .and_then(|style| svg_paint_color(&style.inherited_svg().fill, style.current_color()))
+        .map_or(Color::from_rgb(0, 0, 0), Color);
+    let answer = recorder.search_text_style(text_node, HighlightPseudoElement::SearchTextCurrent)?;
+    let facts = &answer.facts;
+    let text_color = if facts.text_color.has_value {
+        facts.text_color.value
+    } else {
+        own_color
+    };
+    let background_color = if facts.background_color_is_current_color {
+        text_color
+    } else {
+        facts.background_color
+    };
+    Some((background_color, text_color))
+}
+
+pub(crate) fn paint_current_svg_search_text_match<O: Observer>(
+    recorder: &mut PaintRecorder<'_, O>,
+    backgrounds: &[(IntRect, Color)],
+    glyphs: &[(Path, Color)],
+) {
+    let unscaled_transform = recorder.recorder.ambient_inline_transform();
+    paint_current_match_backgrounds(recorder, backgrounds.to_vec());
+    let transform = recorder
+        .recorder
+        .ambient_inline_transform()
+        .unwrap_or_else(AffineTransform::identity);
+    let rects = joined_along_lines(backgrounds.iter().map(|&(rect, _)| (rect, ())).collect());
+    for (rect, ()) in rects {
+        recorder.recorder.record_with_inline_clips(
+            &[PendingInlineClip::intersecting_float_rect(
+                transform.map_rect(rect.to_float()),
+            )],
+            |recorder| {
+                for (path, color) in glyphs {
+                    recorder.fill_path(FillPathParams {
+                        force_dark_role: ForceDarkRole::Foreground,
+                        path,
+                        opacity: 1.0,
+                        paint_style_or_color: PaintStyleOrColor::Color(*color),
+                        winding_rule: WindingRule::Nonzero,
+                        should_anti_alias: ShouldAntiAlias::Yes,
+                    });
+                }
+            },
+        );
+    }
+    recorder.recorder.set_ambient_inline_transform(unscaled_transform);
 }
 
 fn highlight_rects<O: Observer>(
@@ -749,6 +1041,7 @@ fn paint_text_shadow<O: Observer>(
     block: NodeSlotId,
     span: &RenderSpan,
     shadow_layers: &[ShadowLayer],
+    shadowed_highlight: Option<&HighlightOverlay>,
 ) {
     if shadow_layers.is_empty() {
         return;
@@ -806,32 +1099,146 @@ fn paint_text_shadow<O: Observer>(
     // shadow filter that TextShadowPainter puts on the text's layer.
     // Shadow layers are ordered front-to-back, so we paint them in reverse.
     let (layers, shadows_bounding_rect) = text_shadow_layers_and_bounds(shadow_layers, fragment_device_rect, scale);
-    recorder.recorder.paint_text_shadow(
-        &layers,
-        shadows_bounding_rect,
-        fragment_device_rect,
-        baseline_start,
-        GlyphRunForRecording {
-            font_smoothing: recorder
-                .source
-                .node_style_if_live(fragment.style_source)
-                .unwrap()
-                .inherited_text()
-                .font_smoothing,
-            font_id: FontResourceId(font_id),
-            glyphs: run
-                .glyphs
-                .placed()
-                .skip(span_glyphs.start)
-                .take(span_glyphs.len())
-                .filter(|placed| placed.glyph.should_paint())
-                .map(DisplayListGlyph::from),
-        },
-        scale,
-        orientation,
-        ForceDarkRole::None,
+    let font_smoothing = recorder
+        .source
+        .node_style_if_live(fragment.style_source)
+        .unwrap()
+        .inherited_text()
+        .font_smoothing;
+    let paint_glyph_shadows = |recorder: &mut PaintRecorder<'_, O>, layers: &[TextShadowLayer]| {
+        recorder.recorder.paint_text_shadow(
+            layers,
+            shadows_bounding_rect,
+            fragment_device_rect,
+            baseline_start,
+            GlyphRunForRecording {
+                font_smoothing,
+                font_id: FontResourceId(font_id),
+                glyphs: run
+                    .glyphs
+                    .placed()
+                    .skip(span_glyphs.start)
+                    .take(span_glyphs.len())
+                    .filter(|placed| placed.glyph.should_paint())
+                    .map(DisplayListGlyph::from),
+            },
+            scale,
+            orientation,
+            ForceDarkRole::None,
+        );
+    };
+
+    // https://drafts.csswg.org/css-text-decor-4/#text-shadow-property
+    // Each layer shadows the element's text and all its text decorations (composited together). The shadow effects
+    // are applied front-to-back: the first shadow is on top.
+    // The decorations a highlight adds belong to its overlay, so only the overlay's own shadows shadow them, and the
+    // text's own shadows shadow none of them.
+    let shadowed_span = RenderSpan {
+        fragment_index: span.fragment_index,
+        start_code_unit: span.start_code_unit,
+        end_code_unit: span.end_code_unit,
+        text_color: span.text_color,
+        shadow_layers: Vec::new(),
+        highlights: shadowed_highlight
+            .map(|overlay| HighlightOverlay {
+                highlight: overlay.highlight,
+                background_color: overlay.background_color,
+                shadow_layers: Vec::new(),
+                text_decoration: overlay.text_decoration,
+            })
+            .into_iter()
+            .collect(),
+        decoration_color: span.decoration_color,
+    };
+    let decoration_sets = crate::painting::record::paint::text_decoration::decoration_sets_for_span(
+        recorder.source,
+        block,
+        &shadowed_span,
     );
+    if decoration_sets.is_empty() {
+        paint_glyph_shadows(recorder, &layers);
+    } else {
+        let decoration_box = span_decoration_box(recorder.source, fragment, span);
+        for layer in &layers {
+            paint_glyph_shadows(recorder, std::slice::from_ref(layer));
+            paint_decoration_shadow(
+                recorder,
+                block,
+                span.fragment_index,
+                decoration_box,
+                &decoration_sets,
+                layer,
+            );
+        }
+    }
     recorder.recorder.set_glyph_run_text(None);
+}
+
+/// Paints the shadow that `layer` casts from the decoration lines of `sets`: the lines in the shadow's color, moved by
+/// its offset and blurred by its blur radius.
+fn paint_decoration_shadow<O: Observer>(
+    recorder: &mut PaintRecorder<'_, O>,
+    block: NodeSlotId,
+    fragment_index: u32,
+    decoration_box: CssPixelRect,
+    sets: &[crate::painting::record::paint::text_decoration::TextDecorationSet],
+    layer: &TextShadowLayer,
+) {
+    let paint_lines = |recorder: &mut PaintRecorder<'_, O>| {
+        for set in sets {
+            let mut set = *set;
+            set.color = layer.color.0;
+            crate::painting::record::paint::text_decoration::paint_decoration_lines(
+                recorder,
+                block,
+                fragment_index,
+                decoration_box,
+                &set,
+                layer.rounded_offset,
+                ForceDarkRole::None,
+            );
+        }
+    };
+    if layer.blur_radius <= 0 {
+        paint_lines(recorder);
+        return;
+    }
+
+    let side = recorder.source.committed_side_data(block);
+    let fragment = &side.fragments()[fragment_index as usize];
+    let fragment_rect = text_fragment::absolute_rect(recorder.source, fragment);
+    let mut ink_bounds = IntRect::default();
+    for set in sets {
+        let bounds =
+            crate::painting::record::paint::text_decoration::decoration_ink_bounds(fragment, fragment_rect, set);
+        ink_bounds = ink_bounds.united(recorder.converter.enclosing_device_rect(bounds));
+    }
+    // NB: A blur reaches about three standard deviations, which is one and a half blur radii.
+    let margin = layer.blur_radius * 2;
+    let clip_rect = IntRect::new(
+        ink_bounds.x + layer.rounded_offset.x - margin,
+        ink_bounds.y + layer.rounded_offset.y - margin,
+        ink_bounds.width + margin * 2,
+        ink_bounds.height + margin * 2,
+    );
+    // https://drafts.csswg.org/css-backgrounds-3/#shadow-blur
+    // [...] the resulting shadow must approximate [...] the image that would be generated by applying to the shadow a
+    // Gaussian blur with a standard deviation equal to half the blur radius.
+    let standard_deviation = layer.blur_radius as f32 / 2.0;
+    let group = recorder.recorder.begin_isolated_group();
+    paint_lines(recorder);
+    recorder.recorder.finish_group_with_effects(
+        group,
+        crate::painting::display_list::recorder::IsolatedGroupEffects {
+            clip_rect: clip_rect.to_float(),
+            opacity: 1.0,
+            filter: Some(Arc::new(
+                libgfx_rust::filter::Filter::gaussian_blur(standard_deviation, standard_deviation, None).serialize(),
+            )),
+            compositing_and_blending_operator: libgfx_rust::CompositingAndBlendingOperator::Normal,
+            mask_kind: libgfx_rust::MaskKind::Alpha,
+        },
+    );
 }
 
 /// The text a fragment holds between code unit offsets into it.
@@ -854,6 +1261,7 @@ fn paint_text_fragment<O: Observer>(
     span: &RenderSpan,
     decoration_sets: &[crate::painting::record::paint::text_decoration::TextDecorationSet],
     draw_glyphs: bool,
+    inline_transform: Option<AffineTransform>,
 ) {
     if span.start_code_unit == span.end_code_unit {
         return;
@@ -947,50 +1355,105 @@ fn paint_text_fragment<O: Observer>(
         .recorder
         .notes_record_origins()
         .then(|| fragment_text(recorder.source, fragment, span.start_code_unit..span.end_code_unit));
+    // https://drafts.csswg.org/css-text-decor-4/#painting-order
+    // As in [CSS2], text decorations are drawn immediately over/under the text they decorate, in the following order
+    // (bottommost first):
+    // - shadows (text-shadow)
+    // - underlines (text-decoration)
+    // - overlines (text-decoration)
+    // - text
+    // - emphasis marks (text-emphasis)
+    // - line-through (text-decoration)
+    paint_decorations(
+        recorder,
+        block,
+        span,
+        decoration_sets,
+        TextDecorationSet::lines_under_text,
+    );
     recorder.recorder.set_glyph_run_text(text);
     // Paint text, clipped to span range if not full fragment.
     let is_full_fragment = span.start_code_unit == 0 && span.end_code_unit == fragment.length_in_code_units;
-    let mut decoration_box = fragment_absolute_rect;
     if is_full_fragment {
         if draw_glyphs {
             paint_glyphs(&mut recorder.recorder);
         }
-    } else {
+    } else if draw_glyphs {
         let offsets = SelectionOffsets {
             start: span.start_code_unit,
             end: span.end_code_unit,
         };
-        let range_rects = text_fragment::rects_for_selection_offsets(recorder.source, fragment, offsets);
-        for range_rect in &range_rects {
-            let span_rect = converter.rounded_device_rect(*range_rect);
-            if draw_glyphs {
-                recorder.recorder.record_clipped_to(span_rect, paint_glyphs);
+        for range_rect in text_fragment::rects_for_selection_offsets(recorder.source, fragment, offsets) {
+            let span_rect = converter.rounded_device_rect(range_rect);
+            // An ambient inline transform does not move inline clips.
+            match inline_transform {
+                Some(transform) => recorder.recorder.record_with_inline_clips(
+                    &[PendingInlineClip::intersecting_float_rect(
+                        transform.map_rect(span_rect.to_float()),
+                    )],
+                    paint_glyphs,
+                ),
+                None => recorder.recorder.record_clipped_to(span_rect, paint_glyphs),
             }
-        }
-        let range_rect = text_fragment::rect_for_selection_offsets(recorder.source, fragment, offsets);
-        // NB: The span of vertical text runs down the fragment.
-        if fragment.writing_mode == crate::css::css_enums::writing_mode::HORIZONTAL_TB
-            && !fragment.glyph_run.as_ref().is_some_and(|run| run.is_upright)
-        {
-            decoration_box.x = range_rect.x;
-            decoration_box.width = range_rect.width;
-        } else {
-            decoration_box.y = range_rect.y;
-            decoration_box.height = range_rect.height;
         }
     }
 
     recorder.recorder.set_glyph_run_text(None);
 
-    for set in decoration_sets {
+    paint_decorations(
+        recorder,
+        block,
+        span,
+        decoration_sets,
+        TextDecorationSet::lines_over_text,
+    );
+}
+
+fn paint_decorations<O: Observer>(
+    recorder: &mut PaintRecorder<'_, O>,
+    block: NodeSlotId,
+    span: &RenderSpan,
+    decoration_sets: &[TextDecorationSet],
+    lines: fn(&TextDecorationSet) -> Option<TextDecorationSet>,
+) {
+    let side = recorder.source.committed_side_data(block);
+    let fragment = &side.fragments()[span.fragment_index as usize];
+    let decoration_box = span_decoration_box(recorder.source, fragment, span);
+    for set in decoration_sets.iter().filter_map(lines) {
         crate::painting::record::paint::text_decoration::paint_decoration_lines(
             recorder,
             block,
             span.fragment_index,
             decoration_box,
-            set,
+            &set,
+            IntPoint::default(),
+            ForceDarkRole::Foreground,
         );
     }
+}
+
+/// The part of a fragment that the decorations of `span` run along: the whole fragment, or the span's range of it.
+fn span_decoration_box(source: &impl PaintRead, fragment: &FragmentRecord, span: &RenderSpan) -> CssPixelRect {
+    let mut decoration_box = text_fragment::absolute_rect(source, fragment);
+    if span.start_code_unit == 0 && span.end_code_unit == fragment.length_in_code_units {
+        return decoration_box;
+    }
+    let offsets = SelectionOffsets {
+        start: span.start_code_unit,
+        end: span.end_code_unit,
+    };
+    let range_rect = text_fragment::rect_for_selection_offsets(source, fragment, offsets);
+    // NB: The span of vertical text runs down the fragment.
+    if fragment.writing_mode == crate::css::css_enums::writing_mode::HORIZONTAL_TB
+        && !fragment.glyph_run.as_ref().is_some_and(|run| run.is_upright)
+    {
+        decoration_box.x = range_rect.x;
+        decoration_box.width = range_rect.width;
+    } else {
+        decoration_box.y = range_rect.y;
+        decoration_box.height = range_rect.height;
+    }
+    decoration_box
 }
 
 // Paints the caret when it sits in a fragment owned by `owner`; the block itself

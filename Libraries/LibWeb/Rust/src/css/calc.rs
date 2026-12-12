@@ -517,7 +517,6 @@ impl FfiNumericType {
 pub enum FfiNumericTypeMatch {
     Dimension,
     Percentage,
-    DimensionPercentage,
     Number,
 }
 
@@ -535,9 +534,6 @@ pub extern "C" fn rust_numeric_type_matches(
     match match_kind {
         FfiNumericTypeMatch::Dimension => numeric_type.matches_dimension(base_type as usize, resolve_as),
         FfiNumericTypeMatch::Percentage => numeric_type.matches_percentage(),
-        FfiNumericTypeMatch::DimensionPercentage => {
-            numeric_type.matches_dimension_percentage(base_type as usize, resolve_as)
-        }
         FfiNumericTypeMatch::Number => numeric_type.matches_number(resolve_as),
     }
 }
@@ -1259,12 +1255,6 @@ pub(crate) fn calc_node_create_numeric_dimension(kind: u8, value: f64, unit: u8)
     handle(CalcNode::Numeric(numeric))
 }
 
-/// Whether any leaf of the calculation is a percentage.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_calc_node_contains_percentage(node: &CalcNode) -> bool {
-    node.contains_percentage()
-}
-
 /// What percentages resolve against in the surrounding context.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ResolveAs {
@@ -1614,8 +1604,27 @@ impl CalcNode {
             CalcNode::Log { value, base } => {
                 let number = value.try_number()?;
                 let base_number = base.try_number()?;
+                // In log(A, B), if B is 1 or negative, the result is NaN. If A is negative, the result is NaN. If A is
+                // 0⁺ or 0⁻, the result is −∞. If A is 1, the result is 0⁺. If A is +∞, the result is +∞.
+                // NB: A base of 0⁺ or 0⁻, which has no finite logarithm, is NaN as well, as WPT expects.
+                let result = if number.is_nan()
+                    || base_number.is_nan()
+                    || base_number == 1.0
+                    || base_number <= 0.0
+                    || number < 0.0
+                {
+                    f64::NAN
+                } else if number == 0.0 {
+                    f64::NEG_INFINITY
+                } else if number == 1.0 {
+                    0.0
+                } else if number == f64::INFINITY {
+                    f64::INFINITY
+                } else {
+                    math::log(number) / math::log(base_number)
+                };
                 Some(CalcResult {
-                    value: math::log(number) / math::log(base_number),
+                    value: result,
                     numeric_type: CalcNumericType::default().made_consistent_with(&value.numeric_type(leaf_type)?),
                 })
             }

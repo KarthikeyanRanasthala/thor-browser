@@ -20,7 +20,7 @@ gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi  # noqa: E402
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
-DEFAULT_BINARY = REPO_ROOT / "Build" / "release" / "bin" / "Ladybird"
+DEFAULT_BINARY = REPO_ROOT / "Build" / "release" / "bin" / "ladybird"
 FIXTURE_DIR = pathlib.Path(__file__).resolve().parents[1] / "input"
 
 
@@ -50,12 +50,8 @@ def wait_for(
 def _make_profile_directory() -> str:
     """A self-contained profile for one launch, marked past its first run.
 
-    Ladybird shows about:welcome ahead of any launch URL until the profile has completed its first run
-    (Application::initialize), and a --temporary-profile never has — so the test page would open as a second tab behind
-    the welcome page. A --profile-path profile whose Settings.json already says the first run is complete opens the
-    test page as the only tab. And it isolates the launch the same way --temporary-profile does: without a profile of
-    its own, the launch hands its URL to any browser already running on the default profile and exits, and the tests
-    would read (and write) whoever's real profile. The caller removes the directory when it stops the browser.
+    This keeps the launch and the test's settings separate from any browser running on the default profile.
+    The caller removes the directory when it stops the browser.
     """
     root = tempfile.mkdtemp(prefix="ladybird-a11y-profile-")
     config = os.path.join(root, "config")

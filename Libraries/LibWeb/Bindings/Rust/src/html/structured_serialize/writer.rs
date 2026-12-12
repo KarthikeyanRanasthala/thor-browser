@@ -18,13 +18,15 @@ use std::sync::Arc;
 
 use ak::{Utf16String, Utf16StringUnits};
 use libjs_rust::api::{
-    ArrayBuffer, BigInt, DataBlockStorage, DeferGc, Gc, MarkedVec, SharedBackingStore, SharedStorePin, Vm,
+    ArrayBuffer, BigInt, DataBlockStorage, DeferGc, Gc, MarkedVec, SharedByMessage, SharedStorePin, Vm,
 };
 use libwebcommon_rust::html::serialization_records::{RecordEncoder, SerializationType};
 
+use crate::file_api::blob::SharedBytes;
 use crate::html::structured_serialize::cpp::{IPCSerializationRecord, StorageSerializationRecord};
 use crate::html::structured_serialize::message_record::{MessageRecord, SharedMemory};
 use crate::html::structured_serialize::serializable::serializable_interface_storage_identifier;
+use crate::web_assembly::memory::shared_memory_of_buffer;
 
 /// The record of a structured serialization, which the serialization writes its values to.
 pub(crate) struct StructuredSerializeWriter<'vm> {
@@ -34,8 +36,12 @@ pub(crate) struct StructuredSerializeWriter<'vm> {
     shared_array_buffers: MarkedVec<'vm, Gc<ArrayBuffer>>,
     /// The shared memory that a MessageRecord, which may reach agents in other processes, hands over beside its bytes.
     shared_memory: Option<RefCell<Vec<SharedMemory>>>,
-    /// The stores that a message names, which only a record that may reach an agent on another thread has.
-    stores_of_message: Option<RefCell<Vec<Arc<SharedBackingStore>>>>,
+    /// The immutable bytes of Blobs that a MessageRecord carries beside its bytes, which only a record that every route
+    /// out of the process copies them from has.
+    shared_bytes: Option<RefCell<Vec<SharedBytes>>>,
+    /// The stores and the shared WebAssembly memories that a message names, which only a record that may reach an agent
+    /// on another thread has.
+    stores_of_message: Option<RefCell<Vec<SharedByMessage>>>,
     shared_store_pin: RefCell<Option<SharedStorePin>>,
 }
 
@@ -45,6 +51,7 @@ impl<'vm> StructuredSerializeWriter<'vm> {
             encoder: RefCell::new(RecordEncoder::new(serialization_type)),
             shared_array_buffers: MarkedVec::new(vm),
             shared_memory: None,
+            shared_bytes: None,
             stores_of_message: None,
             shared_store_pin: RefCell::new(None),
         }
@@ -57,6 +64,14 @@ impl<'vm> StructuredSerializeWriter<'vm> {
             shared_memory: Some(RefCell::new(Vec::new())),
             stores_of_message: Some(RefCell::new(Vec::new())),
             ..Self::new(vm, SerializationType::Ipc)
+        }
+    }
+
+    /// The writer of a message whose MessageRecord carries the immutable bytes of Blobs beside its bytes.
+    pub(crate) fn new_for_message_sharing_bytes(vm: &'vm Vm) -> Self {
+        Self {
+            shared_bytes: Some(RefCell::new(Vec::new())),
+            ..Self::new_for_message(vm)
         }
     }
 
@@ -164,6 +179,22 @@ impl<'vm> StructuredSerializeWriter<'vm> {
         index
     }
 
+    pub(crate) fn shares_bytes(&self) -> bool {
+        self.shared_bytes.is_some()
+    }
+
+    /// Carries the immutable bytes beside the record, and returns their index there.
+    pub(crate) fn append_shared_bytes(&self, bytes: SharedBytes) -> u32 {
+        let mut list = self
+            .shared_bytes
+            .as_ref()
+            .expect("the record carries shared bytes")
+            .borrow_mut();
+        let index = u32::try_from(list.len()).expect("a record shares fewer than 2^32 byte sequences");
+        list.push(bytes);
+        index
+    }
+
     /// The index that the next shared memory handed over beside the record gets.
     pub(crate) fn next_shared_memory_index(&self) -> u32 {
         let list = self
@@ -184,6 +215,16 @@ impl<'vm> StructuredSerializeWriter<'vm> {
         })?;
         let id = store.id();
         stores.borrow_mut().push(store);
+        Some(id)
+    }
+
+    /// Has the message keep the shared WebAssembly memory alive that the SharedArrayBuffer is a buffer of, and returns
+    /// the id that names the memory, if the buffer is one of a memory, and the record is a message.
+    pub(crate) fn name_web_assembly_memory_of(&self, array_buffer: Gc<ArrayBuffer>) -> Option<u64> {
+        let stores = self.stores_of_message.as_ref()?;
+        let memory = shared_memory_of_buffer(array_buffer)?;
+        let id = memory.id();
+        stores.borrow_mut().push(memory);
         Some(id)
     }
 
@@ -211,6 +252,7 @@ impl<'vm> StructuredSerializeWriter<'vm> {
             bytes: self.encoder.into_inner().into_bytes(),
             shared_array_buffers: self.shared_array_buffers.values().to_vec(),
             shared_memory: shared_memory.into_inner(),
+            shared_bytes: self.shared_bytes.map(RefCell::into_inner).unwrap_or_default(),
         }
     }
 

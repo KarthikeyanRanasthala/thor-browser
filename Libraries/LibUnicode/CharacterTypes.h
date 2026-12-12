@@ -19,8 +19,6 @@ namespace Unicode {
 Optional<GeneralCategory> general_category_from_string(StringView);
 bool code_point_has_general_category(u32 code_point, GeneralCategory general_category, CaseSensitivity case_sensitivity = CaseSensitivity::CaseSensitive);
 
-bool code_point_is_printable(u32 code_point);
-bool code_point_has_control_general_category(u32 code_point);
 bool code_point_has_letter_general_category(u32 code_point);
 bool code_point_has_mark_general_category(u32 code_point);
 bool code_point_has_number_general_category(u32 code_point);
@@ -28,6 +26,7 @@ bool code_point_has_punctuation_general_category(u32 code_point);
 bool code_point_has_separator_general_category(u32 code_point);
 bool code_point_has_space_separator_general_category(u32 code_point);
 bool code_point_has_symbol_general_category(u32 code_point);
+bool code_point_extends_grapheme_cluster(u32 code_point);
 
 Optional<Property> property_from_string(StringView);
 bool code_point_has_property(u32 code_point, Property property, CaseSensitivity case_sensitivity = CaseSensitivity::CaseSensitive);
@@ -36,6 +35,8 @@ bool code_point_has_emoji_property(u32 code_point);
 bool code_point_has_emoji_presentation_property(u32 code_point);
 bool code_point_has_emoji_modifier_base_property(u32 code_point);
 bool code_point_has_extended_pictographic_property(u32 code_point);
+bool code_point_has_regional_indicator_property(u32 code_point);
+bool code_point_has_variation_selector_property(u32 code_point);
 bool code_point_has_default_ignorable_code_point_property(u32 code_point);
 bool code_point_has_identifier_start_property(u32 code_point);
 bool code_point_has_identifier_continue_property(u32 code_point);
@@ -104,6 +105,9 @@ enum class LineBreakClass {
 
 LineBreakClass line_break_class(u32 code_point);
 
+// Returns the UTF-16 offset of the first forced line break, or the length if there is none.
+size_t find_forced_line_break(Utf16View const&, bool preserve_line_feeds);
+
 enum class JoiningType {
     NonJoining,   // U
     Transparent,  // T
@@ -123,6 +127,19 @@ enum class VerticalOrientation : u8 {
     Upright,
 };
 VerticalOrientation vertical_orientation(u32 code_point);
+
+// Whether a code point is in one of the CJK scripts (Han, Hiragana, Katakana, Bopomofo, or Hangul), or is a character of
+// the Common or Inherited script that takes its script from the text around it.
+enum class CJKScriptClass : u8 {
+    Other,
+    CJK,
+    Neutral,
+};
+CJKScriptClass cjk_script_class(u32 code_point);
+
+// The opening bracket that a bracket pairs with, as the Bidi_Paired_Bracket property gives it: the code point itself for
+// an opening bracket, its negation for the opening bracket of a closing one, and 0 for any other code point.
+i32 paired_bracket_key(u32 code_point);
 
 struct CodePointRange {
     u32 from { 0 };

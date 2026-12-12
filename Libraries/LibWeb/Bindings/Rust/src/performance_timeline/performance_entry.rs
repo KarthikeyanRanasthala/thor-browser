@@ -8,14 +8,14 @@
 //! PerformanceEntry, https://w3c.github.io/performance-timeline/#the-performanceentry-interface
 
 use core::cell::Cell;
-use core::ffi::c_void;
 
 use ak::Utf16String;
 use libjs_rust::api::{MarkedVec, ThrowCompletionOr, Trace, Value};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::ToJs;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, cell_from_abi, cell_if_abi, wrap};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrappable, wrap};
+use crate::bindings::world::BrandedCallContext;
 use crate::event_timing::performance_event_timing::PerformanceEventTiming;
 use crate::html::visibility_state_entry::VisibilityStateEntry;
 use crate::largest_contentful_paint::largest_contentful_paint::LargestContentfulPaint;
@@ -28,7 +28,6 @@ use crate::user_timing::performance_measure::PerformanceMeasure;
 
 /// https://w3c.github.io/performance-timeline/#dom-performanceentry
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct PerformanceEntry {
     name: Utf16String,
     entry_type: Utf16String,
@@ -75,19 +74,19 @@ impl PerformanceEntry {
             .expect("every entry is part of an object of an interface that inherits from PerformanceEntry")
     }
 
-    pub(crate) fn name(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn name(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.object().name())
     }
 
-    pub(crate) fn entry_type(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn entry_type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.object().entry_type())
     }
 
-    pub(crate) fn start_time(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn start_time(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.object().start_time())
     }
 
-    pub(crate) fn duration(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn duration(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.object().duration())
     }
 
@@ -97,7 +96,6 @@ impl PerformanceEntry {
 }
 
 #[derive(Clone, Copy, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum AnyPerformanceEntry {
     LargestContentfulPaint(Ref<LargestContentfulPaint>),
     PerformanceEventTiming(Ref<PerformanceEventTiming>),
@@ -125,41 +123,35 @@ macro_rules! for_each_entry {
 }
 
 impl ToJs for AnyPerformanceEntry {
-    fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
+    fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
         Ok(Value::from_object(for_each_entry!(self, object => wrap(cx, object))))
     }
 }
 
 impl AnyPerformanceEntry {
-    /// # Safety
-    ///
-    /// `cell` must be the live cell of an object of an interface that inherits from PerformanceEntry.
-    pub(crate) unsafe fn from_abi(cell: *mut c_void) -> Self {
-        // SAFETY: The caller passes a live cell.
-        unsafe {
-            if let Some(object) = cell_if_abi(cell) {
-                return Self::LargestContentfulPaint(object);
-            }
-            if let Some(object) = cell_if_abi(cell) {
-                return Self::PerformanceEventTiming(object);
-            }
-            if let Some(object) = cell_if_abi(cell) {
-                return Self::PerformanceMark(object);
-            }
-            if let Some(object) = cell_if_abi(cell) {
-                return Self::PerformanceMeasure(object);
-            }
-            if let Some(object) = cell_if_abi(cell) {
-                return Self::PerformanceNavigationTiming(object);
-            }
-            if let Some(object) = cell_if_abi(cell) {
-                return Self::PerformancePaintTiming(object);
-            }
-            if let Some(object) = cell_if_abi(cell) {
-                return Self::PerformanceResourceTiming(object);
-            }
-            Self::VisibilityStateEntry(cell_from_abi(cell))
+    pub(crate) fn from_abi(cell: &InterfaceCell) -> Self {
+        if let Some(object) = cell.object_if() {
+            return Self::LargestContentfulPaint(object);
         }
+        if let Some(object) = cell.object_if() {
+            return Self::PerformanceEventTiming(object);
+        }
+        if let Some(object) = cell.object_if() {
+            return Self::PerformanceMark(object);
+        }
+        if let Some(object) = cell.object_if() {
+            return Self::PerformanceMeasure(object);
+        }
+        if let Some(object) = cell.object_if() {
+            return Self::PerformanceNavigationTiming(object);
+        }
+        if let Some(object) = cell.object_if() {
+            return Self::PerformancePaintTiming(object);
+        }
+        if let Some(object) = cell.object_if() {
+            return Self::PerformanceResourceTiming(object);
+        }
+        Self::VisibilityStateEntry(cell.object())
     }
 
     pub(crate) fn entry(&self) -> &PerformanceEntry {
@@ -233,7 +225,7 @@ pub(crate) fn sort_in_chronological_order(entries: &MarkedVec<'_, AnyPerformance
 
 // https://w3c.github.io/performance-timeline/#dfn-filter-buffer-by-name-and-type
 pub(crate) fn filter_buffer_by_name_and_type<'vm>(
-    cx: &CallContext<'vm>,
+    cx: &BrandedCallContext<'vm>,
     buffer: &[AnyPerformanceEntry],
     name: Option<&Utf16String>,
     r#type: Option<&Utf16String>,

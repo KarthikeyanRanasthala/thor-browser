@@ -181,6 +181,12 @@ describe("in- and exports", () => {
         const result = expectModulePassed("./module-with-default.mjs");
         expect(result).toHaveProperty("defaultValue");
         expect(result.default).toBe(result.defaultValue);
+        expect(result.liveValue).toBe("updated");
+    });
+
+    test("an import or re-export can have an empty module specifier", () => {
+        const result = expectModulePassed("./empty-specifier/index.mjs");
+        expect(result.reexported).toBe(42);
     });
 
     test("can re-export an imported binding as default", () => {
@@ -190,6 +196,10 @@ describe("in- and exports", () => {
 
     test("declaration exports which can be used in the module it self", () => {
         expectModulePassed("./declarations-tests.mjs");
+    });
+
+    test("functions called by the name of an import or declaration get undefined as this", () => {
+        expectModulePassed("./call-imported-function.mjs");
     });
 
     test("var declarations can repeat a name", () => {
@@ -221,6 +231,16 @@ describe("in- and exports", () => {
         expect(result).not.toHaveProperty("only");
         expect(result.readB()).toBe(4);
         expectModulePassed("./trailing-nul-import-names.mjs");
+    });
+
+    test("string module names decode escape sequences", () => {
+        const result = expectModulePassed("./escaped-export-names.mjs");
+        expect(result.A).toBe(1);
+        expect(result["C\nD"]).toBe(2);
+        expect(result["😀"]).toBe(3);
+        expect(result["😀\t"]).toBe(4);
+        expect(result.linecontinuation).toBe(5);
+        expect(result).not.toHaveProperty("x41");
     });
 
     test("can combine string and default exports", () => {
@@ -417,5 +437,52 @@ describe("top-level await", () => {
     test("for await at the top level", () => {
         const result = expectModulePassed("./top-level-for-await.mjs");
         expect(result.result).toEqual([1, 2, "a", "b", "closed", "first", "iterator failed", "1x", "2x"]);
+    });
+});
+
+describe("synchronous throw after an async dependency", () => {
+    function importAndCollectError(filename) {
+        let thrownError = null;
+        let moduleLoaded = false;
+
+        import(filename)
+            .then(() => {
+                moduleLoaded = true;
+            })
+            .catch(error => {
+                thrownError = error;
+            });
+
+        runQueuedPromiseJobs();
+
+        expect(moduleLoaded).toBeFalse();
+        return thrownError;
+    }
+
+    test("async dependency fulfills after a later dependency threw", () => {
+        const error = importAndCollectError("./throw-after-async-dependency.mjs");
+        expect(error).toBeInstanceOf(TypeError);
+        expect(error.message).toBe("thrown after async dependency");
+        expect(globalThis.throwAfterAsyncDependencyLeafDone).toBeTrue();
+
+        expect(importAndCollectError("./throw-after-async-dependency.mjs")).toBe(error);
+    });
+
+    test("async dependency rejects after a later dependency threw", () => {
+        const error = importAndCollectError("./throw-after-async-dependency-rejecting.mjs");
+        expect(error).toBeInstanceOf(TypeError);
+        expect(error.message).toBe("thrown after async dependency");
+
+        const leafError = importAndCollectError("./throw-after-async-dependency-rejecting-leaf.mjs");
+        expect(leafError).toBeInstanceOf(RangeError);
+    });
+
+    test("async dependency fulfills after a cycle member threw", () => {
+        const error = importAndCollectError("./throw-after-async-dependency-cycle-entry.mjs");
+        expect(error).toBeInstanceOf(TypeError);
+        expect(globalThis.throwAfterAsyncDependencyCycleLeafDone).toBeTrue();
+
+        expect(importAndCollectError("./throw-after-async-dependency-cycle-a.mjs")).toBe(error);
+        expect(importAndCollectError("./throw-after-async-dependency-cycle-b.mjs")).toBe(error);
     });
 });

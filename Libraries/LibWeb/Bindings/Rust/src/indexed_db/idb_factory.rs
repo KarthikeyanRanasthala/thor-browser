@@ -15,19 +15,20 @@ use libjs_rust::api::{Array, Gc, Must, Object, PrimitiveString, PropertyKey, Rea
 use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::promise::{WebIdlPromise, create_promise, reject_promise, resolve_promise};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
-use crate::indexed_db::cpp::run_in_parallel;
+use crate::bindings::world::with_call_context;
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::indexed_db::idb_open_db_request::IDBOpenDBRequest;
 use crate::indexed_db::idb_request::AnyIDBRequest;
 use crate::indexed_db::internal::algorithms::{
     DeleteResult, OpenResult, convert_a_value_to_a_key, delete_a_database, fire_a_version_change_event,
     open_a_database_connection, queue_a_database_task, set_idb_request_result,
 };
-use crate::indexed_db::internal::database::{Database, DatabaseRef};
 use crate::indexed_db::internal::function::{NoCells, create_function, create_function_with};
 use crate::indexed_db::internal::key::Key;
+use crate::indexed_db::remote;
 use crate::storage_api::storage_key::obtain_a_storage_key;
+use libwebcommon_rust::indexed_db::backend::{DatabaseInfo, Error as BackendError};
 
 /// The dictionary IDBDatabaseInfo of IndexedDB/IDBFactory.idl.
 pub(crate) struct IDBDatabaseInfo {
@@ -37,7 +38,6 @@ pub(crate) struct IDBDatabaseInfo {
 
 // https://w3c.github.io/IndexedDB/#idbfactory
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct IDBFactory {
     realm: Gc<Realm>,
 }
@@ -56,7 +56,7 @@ impl IDBFactory {
     // https://w3c.github.io/IndexedDB/#dom-idbfactory-open
     pub(crate) fn open(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         name: Utf16String,
         version: Option<u64>,
     ) -> WebIdlResult<Ref<IDBOpenDBRequest>> {
@@ -151,39 +151,46 @@ impl IDBFactory {
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbfactory-cmp
-    pub(crate) fn cmp(&self, cx: &mut CallContext, first: Value, second: Value) -> WebIdlResult<i16> {
-        let cx = CallContext::new(cx.vm(), self.realm);
+    pub(crate) fn cmp(
+        &self,
+        cx: &mut BrandedCallContext<'_>,
+        first: world::Value<'_>,
+        second: world::Value<'_>,
+    ) -> WebIdlResult<i16> {
+        // NB: The keys are converted from the values, and no value is kept.
+        let (first, second) = (first.raw(), second.raw());
+        with_call_context(cx.vm(), self.realm, |cx| {
+            // 1. Let a be the result of converting a value to a key with first. Rethrow any exceptions.
+            let a = convert_a_value_to_a_key(cx, first, None)?;
 
-        // 1. Let a be the result of converting a value to a key with first. Rethrow any exceptions.
-        let a = convert_a_value_to_a_key(&cx, first, None)?;
+            // 2. If a is "invalid value" or "invalid type", throw a "DataError" DOMException.
+            if a.is_invalid() {
+                return Err(Exception::Dom(
+                    "DataError",
+                    Utf16String::from_utf8("Failed to convert a value to a key"),
+                ));
+            }
 
-        // 2. If a is "invalid value" or "invalid type", throw a "DataError" DOMException.
-        if a.is_invalid() {
-            return Err(Exception::Dom(
-                "DataError",
-                Utf16String::from_utf8("Failed to convert a value to a key"),
-            ));
-        }
+            // 3. Let b be the result of converting a value to a key with second. Rethrow any exceptions.
+            let b = convert_a_value_to_a_key(cx, second, None)?;
 
-        // 3. Let b be the result of converting a value to a key with second. Rethrow any exceptions.
-        let b = convert_a_value_to_a_key(&cx, second, None)?;
+            // 4. If b is "invalid value" or "invalid type", throw a "DataError" DOMException.
+            if b.is_invalid() {
+                return Err(Exception::Dom(
+                    "DataError",
+                    Utf16String::from_utf8("Failed to convert a value to a key"),
+                ));
+            }
 
-        // 4. If b is "invalid value" or "invalid type", throw a "DataError" DOMException.
-        if b.is_invalid() {
-            return Err(Exception::Dom(
-                "DataError",
-                Utf16String::from_utf8("Failed to convert a value to a key"),
-            ));
-        }
-
-        // 5. Return the results of comparing two keys with a and b.
-        Ok(i16::from(Key::compare_two_keys(&a, &b)))
+            // 5. Return the results of comparing two keys with a and b.
+            Ok(i16::from(Key::compare_two_keys(&a, &b)))
+        })
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbfactory-deletedatabase
     pub(crate) fn delete_database(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         name: Utf16String,
     ) -> WebIdlResult<Ref<IDBOpenDBRequest>> {
         let vm = cx.vm();
@@ -254,86 +261,109 @@ impl IDBFactory {
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbfactory-databases
-    pub(crate) fn databases(&self, cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
+    pub(crate) fn databases<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Promise<'w>> {
         let vm = cx.vm();
         let realm = self.realm;
-        let promise = create_promise(vm, realm);
+        // NB: The promise, its result and its errors are of the realm of the call, which is that of the world of the
+        //     caller, where this's relevant realm is that of the main world.
+        let call_realm = cx.realm();
+        let promise = StoredPromise::create(vm, call_realm);
 
         // 1. Let environment be this's relevant settings object.
         // 2. Let storageKey be the result of running obtain a storage key given environment.
         //    If failure is returned, then return a promise rejected with a "SecurityError" DOMException
         let Some(storage_key) = obtain_a_storage_key(&relevant_settings_object(realm.global_object())) else {
-            let cx = CallContext::new(vm, realm);
-            let error = Exception::Dom(
-                "SecurityError",
-                Utf16String::from_utf8("Failed to obtain a storage key"),
-            )
-            .throw(&cx);
-            reject_promise(vm, promise, error.value());
-            return Ok(promise);
+            promise.reject_with_exception(
+                vm,
+                Exception::Dom(
+                    "SecurityError",
+                    Utf16String::from_utf8("Failed to obtain a storage key"),
+                ),
+            );
+            return Ok(promise.load(cx));
         };
 
         // 3. Let p be a new promise.
         // NB: p is the promise created above.
 
         // 4. Run these steps in parallel:
-        run_in_parallel(
-            vm,
-            create_function(
+        let _ = storage_key;
+        let Some(client_id) = remote::client_for(vm, realm) else {
+            promise.reject_with_exception(
                 vm,
-                (realm, NoCells(storage_key), promise),
-                |vm, &(realm, ref storage_key, promise), ()| {
-                    crate::bindings::interface::with_temporary_execution_context_and_callbacks(realm, || {
-                        // 1. Let databases be the set of databases in storageKey.
-                        //    If this cannot be determined for any reason, then queue a database task to reject p with an appropriate error (e.g. an "UnknownError" DOMException) and terminate these steps.
-                        let databases = Database::for_key(vm, &storage_key.0);
-
-                        // 2. Let result be a new list.
-                        // 3. For each db of databases:
-                        //     1. If db's version is 0, then continue.
-                        //     2. Let info be a new IDBDatabaseInfo dictionary.
-                        //     3. Set info's name dictionary member to db's name.
-                        //     4. Set info's version dictionary member to db's version.
-                        //     5. Append info to result.
-                        // 4. Queue a database task to resolve p with result.
-                        // AD-HOC: p is resolved directly in a deferred invocation, not in a database task.
-                        resolve_database_info_list_promise(vm, realm, promise, &databases.values());
-                    });
+                Exception::Dom("UnknownError", Utf16String::from_utf8("The databases can't be reached")),
+            );
+            return Ok(promise.load(cx));
+        };
+        // NB: The backend determines the database set in step 4.1 and filters version 0 in step 4.3.1.
+        remote::list_databases(
+            vm,
+            client_id,
+            create_function_with(
+                vm,
+                (call_realm, promise),
+                |vm, &(realm, promise), databases: Result<Vec<DatabaseInfo>, BackendError>| {
+                    // 4.1. Let databases be the set of databases in storageKey. If this cannot be determined for
+                    //      any reason, then queue a database task to reject p with an appropriate error (e.g. an
+                    //      "UnknownError" DOMException) and terminate these steps.
+                    // 4.4. Queue a database task to resolve p with result.
+                    queue_a_database_task(
+                        vm,
+                        create_function(
+                            vm,
+                            (realm, promise, NoCells(databases)),
+                            |vm, &(realm, promise, ref databases), ()| {
+                                crate::bindings::interface::with_temporary_execution_context_and_callbacks(
+                                    realm,
+                                    || match &databases.0 {
+                                        Ok(databases) => {
+                                            resolve_database_info_list_promise(vm, realm, promise, databases);
+                                        }
+                                        Err(error) => {
+                                            with_call_context(vm, realm, |cx| {
+                                                let message = Utf16String::from_utf8(&error.message);
+                                                let error = Exception::Dom("UnknownError", message).throw(cx);
+                                                promise.reject(vm, error.value());
+                                            });
+                                        }
+                                    },
+                                );
+                            },
+                        ),
+                    );
                 },
             ),
         );
 
         // 5. Return p.
-        Ok(promise)
+        Ok(promise.load(cx))
     }
 }
 
 // NB: The generated conversion of IDBDatabaseInfo is only built with the bindings, so the dictionaries are built here.
-fn resolve_database_info_list_promise(vm: &Vm, realm: Gc<Realm>, promise: WebIdlPromise, databases: &[DatabaseRef]) {
+// https://w3c.github.io/IndexedDB/#dom-idbfactory-databases
+fn resolve_database_info_list_promise(vm: &Vm, realm: Gc<Realm>, promise: StoredPromise, databases: &[DatabaseInfo]) {
+    // 4.2. Let result be a new list.
     let result = Array::create(vm, realm, 0, None).must();
 
-    let mut result_index: u64 = 0;
-    for db in databases {
-        // INTEROP: A database's version is not reported until its upgrade transaction commits, so that databases()
-        //          does not pick up changes that have not been committed.
-        let mut version = db.version();
-        if let Some(upgrade_transaction) = db.upgrade_transaction() {
-            version = upgrade_transaction.original_version();
-        }
+    // 4.3. For each db of databases:
+    for (result_index, db) in (0u64..).zip(databases) {
+        // NB: Step 4.3.1 runs in the backend.
+        let version = db.version;
+        let name = remote::string_from(&db.name);
 
-        if version == 0 {
-            continue;
-        }
-
+        // 4.3.2. Let info be a new IDBDatabaseInfo dictionary.
         let info = Object::create(vm, realm, Some(realm.intrinsics().object_prototype(vm)));
+        // 4.3.3. Set info’s name dictionary member to db’s name.
         info.create_data_property(
             vm,
             &PropertyKey::from_utf8("name"),
-            Value::from_string(PrimitiveString::create(vm, db.name())),
+            Value::from_string(PrimitiveString::create(vm, name)),
             None,
             None,
         )
         .must();
+        // 4.3.4. Set info’s version dictionary member to db’s version.
         #[allow(
             clippy::cast_precision_loss,
             reason = "the C++ converted the version to a double as well"
@@ -346,11 +376,11 @@ fn resolve_database_info_list_promise(vm: &Vm, realm: Gc<Realm>, promise: WebIdl
             None,
         )
         .must();
+        // 4.3.5. Append info to result.
         result
             .create_data_property_or_throw(vm, &PropertyKey::from_number(result_index), Value::from_object(info))
             .must();
-        result_index += 1;
     }
 
-    resolve_promise(vm, promise, Value::from_object(result));
+    promise.resolve(vm, Value::from_object(result));
 }

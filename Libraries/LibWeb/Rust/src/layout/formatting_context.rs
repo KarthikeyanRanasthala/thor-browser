@@ -481,6 +481,12 @@ impl PlacedChild {
         self
     }
 
+    /// The child with what the formatting context that places it holds of its sizes and its place.
+    pub(crate) fn with_size_held(mut self, size_held: fragment_tree::SizeHeld) -> Self {
+        self.facts_decided_by_parent.fragment_facts.show.size_held = size_held;
+        self
+    }
+
     /// The child, a block-level box, with the offset the relative positioning of the inline boxes it interrupts gives
     /// it.
     pub(crate) fn with_offset_from_relatively_positioned_inline_ancestors(mut self, offset: FfiCssPixelPoint) -> Self {
@@ -501,10 +507,9 @@ pub(crate) fn place_child(
     fragment_arrival: Option<fragment_tree::RunRootFragment>,
 ) -> Option<fragment_tree::PlacedFragment> {
     let abspos_layout_inputs = placed_child.abspos_layout_inputs;
-    let containing_block = abspos_layout_inputs.as_ref().map_or_else(
-        || run.pass.in_flow_containing_block(node),
-        |inputs| inputs.containing_block,
-    );
+    let containing_block = abspos_layout_inputs
+        .as_ref()
+        .map_or_else(|| run.in_flow_containing_block(node), |inputs| inputs.containing_block);
     let pass = &run.pass;
     let placement = run_state::BoxPlacement {
         content_offset_in_containing_block: offset,
@@ -518,7 +523,7 @@ pub(crate) fn place_child(
         return None;
     };
     let PlacedChild {
-        mut geometry,
+        geometry,
         facts_decided_by_parent,
         offset_from_relatively_positioned_inline_ancestors,
         contents_shift,
@@ -539,6 +544,85 @@ pub(crate) fn place_child(
         "a box is placed with fragments handed to it for another box, or after it was left unplaced"
     );
     let physical_contents_shift = pass.frame.offset_to_physical(contents_shift);
+    let node_facts = NodeFacts::new(pass, node);
+    // NB: An outermost svg element is laid out as a CSS box, so its clip path is laid out as a CSS box's is.
+    let has_url_clip_path = node_facts.is_box()
+        && (!crate::painting::style_queries::kind_is_svg_element_box(node_facts.data().kind.get())
+            || is_outermost_svg_box(pass, node))
+        && node_facts
+            .computed_values_view_if_styled()
+            .is_some_and(|style| crate::painting::style_queries::clip_path_is_url(style.mask()));
+    let is_anchor_candidate = node_facts.is_box() && node_facts.is_anchor_candidate();
+    if physical_contents_shift == FfiCssPixelPoint::default()
+        && abspos_layout_inputs.is_none()
+        && !has_url_clip_path
+        && !is_anchor_candidate
+        && fragment_arrival
+            .as_ref()
+            .is_some_and(|root| fragments.can_fast_place_child_root(node, root, placement.containing_block))
+    {
+        let root = fragment_arrival.expect("checked above");
+        let committed_offset = point_add(
+            offset,
+            committed_offset_delta_at_placement(
+                pass,
+                node,
+                facts_decided_by_parent.used_insets,
+                offset_from_relatively_positioned_inline_ancestors,
+            ),
+        );
+        let cells_for_abspos = cells_kept_for_contained_abspos(run, node, || geometry.cells);
+        let line_box_index = resolve_containing_line_box_index(pass, node, containing_line_box_fragment);
+        return Some(fragments.fast_place_child_root(
+            pass,
+            node,
+            root,
+            placement,
+            geometry,
+            facts_decided_by_parent,
+            line_box_index,
+            committed_offset,
+            cells_for_abspos,
+        ));
+    }
+    Some(place_child_slow(
+        run,
+        fragments,
+        node,
+        containing_block,
+        placement,
+        geometry,
+        facts_decided_by_parent,
+        abspos_layout_inputs,
+        offset_from_relatively_positioned_inline_ancestors,
+        offset,
+        containing_line_box_fragment,
+        fragment_arrival,
+        physical_contents_shift,
+        has_url_clip_path,
+        is_anchor_candidate,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_child_slow(
+    run: &FormattingContextRun,
+    fragments: &fragment_tree::RunFragmentBuilder,
+    node: Node,
+    containing_block: Node,
+    placement: run_state::BoxPlacement,
+    mut geometry: fragment_tree::FragmentGeometry,
+    facts_decided_by_parent: run_state::FactsDecidedByParent,
+    abspos_layout_inputs: Option<std::sync::Arc<abspos_inputs::AbsposLayoutInputs>>,
+    offset_from_relatively_positioned_inline_ancestors: FfiCssPixelPoint,
+    offset: FfiCssPixelPoint,
+    containing_line_box_fragment: Option<used_values::LineBoxFragmentCoordinate>,
+    fragment_arrival: Option<fragment_tree::RunRootFragment>,
+    physical_contents_shift: FfiCssPixelPoint,
+    has_url_clip_path: bool,
+    is_anchor_candidate: bool,
+) -> fragment_tree::PlacedFragment {
+    let pass = &run.pass;
     let fragment_arrival = if physical_contents_shift == FfiCssPixelPoint::default() {
         fragment_arrival
     } else {
@@ -568,7 +652,18 @@ pub(crate) fn place_child(
         }
         abspos_boxes_placed_with_it.extend(lay_out_pending_abspos_children(run, batch));
     }
-    let node_facts = NodeFacts::new(pass, node);
+    if has_url_clip_path {
+        let metrics = &geometry.cells;
+        let collapsed = metrics.uses_collapsing_borders_model();
+        svg_formatting_context::lay_out_clip_path_of_css_box(
+            run,
+            node,
+            pass.frame.size_to_physical(
+                metrics.border_box_inline_size(collapsed),
+                metrics.border_box_block_size(collapsed),
+            ),
+        );
+    }
     let committed_offset = point_add(
         offset,
         committed_offset_delta_at_placement(
@@ -578,7 +673,7 @@ pub(crate) fn place_child(
             offset_from_relatively_positioned_inline_ancestors,
         ),
     );
-    let own_anchor_candidate_border_box_rect = (node_facts.is_box() && node_facts.is_anchor_candidate()).then(|| {
+    let own_anchor_candidate_border_box_rect = is_anchor_candidate.then(|| {
         let metrics = &geometry.cells;
         let collapsed = metrics.uses_collapsing_borders_model();
         CssPixelRect {
@@ -600,10 +695,10 @@ pub(crate) fn place_child(
         own_anchor_candidate_border_box_rect,
         physical_contents_shift,
     );
-    Some(fragment_tree::PlacedFragment {
+    fragment_tree::PlacedFragment {
         abspos_boxes_placed_with_it,
         ..placed
-    })
+    }
 }
 
 /// The sizes and box sides `cells_in_run_frame` of `node`, which `run` is placing, where the box may be the containing
@@ -640,7 +735,7 @@ fn resolve_containing_line_box_index(
         .then(|| u32::try_from(coordinate.line_box_index).expect("a line box index fits in 32 bits"))
 }
 
-fn committed_offset_delta_at_placement(
+pub(super) fn committed_offset_delta_at_placement(
     pass: &LayoutPass<'_>,
     node: Node,
     used_insets: run_state::UsedInsets,
@@ -881,6 +976,15 @@ fn box_baseline_for_purpose(
             // Specifies last-baseline alignment.
             baseline_source::LAST => baseline_set = BaselineSet::Last,
             _ if flex_or_grid_baseline || inline_table_baseline => baseline_set = BaselineSet::First,
+            _ if facts.is_block_container()
+                && (display.is_flow_inside() || display.is_flow_root_inside())
+                && !facts.uses_button_layout() =>
+            {
+                // A block container with no contributing line has no inline-alignment baseline, even when its
+                // contents provide table baselines for other alignment contexts.
+                // https://www.w3.org/TR/CSS22/visudet.html#leading
+                content_baselines.last = content_baselines.inline_alignment;
+            }
             _ => content_baselines.last = content_baselines.inline_alignment.or(content_baselines.last),
         }
     }
@@ -967,6 +1071,15 @@ impl DerivedBaselines {
         self.last = child.last.or(self.last);
         self.inline_alignment = child.inline_alignment.or(self.inline_alignment);
     }
+
+    /// These baselines, `offset` further along the block axis.
+    pub(crate) fn moved_down_by(self, offset: CssPixels) -> Self {
+        Self {
+            first: self.first.map(|baseline| offset + baseline),
+            last: self.last.map(|baseline| offset + baseline),
+            inline_alignment: self.inline_alignment.map(|baseline| offset + baseline),
+        }
+    }
 }
 
 /// Whether `container`, a block container with block-level children, derives its baselines from those of `child`.
@@ -990,6 +1103,24 @@ pub(crate) fn baselines_laid_out_child_gives_container(
     child: LaidOutChild<'_, impl BoxMetricCells>,
 ) -> DerivedBaselines {
     let baseline = |baseline_set, purpose| {
+        if purpose == BaselinePurpose::InlineAlignment {
+            let facts = NodeFacts::new(pass, child.node);
+            let display = facts.display();
+            // Block-level tables don't contribute line baselines to their containing block. Ordinary blocks
+            // preserve that absence through nesting; scroll containers can synthesize a margin-edge baseline.
+            // https://www.w3.org/TR/CSS22/visudet.html#leading
+            if facts.is_table_wrapper()
+                || (facts.is_block_container()
+                    && (display.is_flow_inside() || display.is_flow_root_inside())
+                    && !facts.uses_button_layout()
+                    && !facts.is_scroll_container()
+                    && StyleValues::for_node(pass, child.node).baseline_source()
+                        == crate::css::css_enums::baseline_source::AUTO
+                    && child.content_baselines.inline_alignment.is_none())
+            {
+                return None;
+            }
+        }
         baseline_of_laid_out_child_for_purpose(pass, child, baseline_set, ChildBaselineSource::Own, purpose)
     };
     DerivedBaselines {
@@ -1098,6 +1229,9 @@ pub(crate) struct ChildLayoutResult {
     /// For a table wrapper, the inline size its table box gives it.
     pub table_wrapper_content_inline_size: Option<CssPixels>,
     pub table_box_in_wrapper_border_box_block_size: Option<CssPixels>,
+    /// For the wrapper of a table that establishes an orthogonal flow, the extent of its table box along the inline
+    /// axis of the parent, which is the table's own block axis.
+    pub orthogonal_table_box_in_wrapper_border_box_inline_size: Option<CssPixels>,
     /// For a box with a preferred aspect ratio, the block size of its laid out content.
     pub content_block_size_for_aspect_ratio_minimum: Option<CssPixels>,
     /// For a flex or grid container with a preferred aspect ratio, the block size of the margin boxes of its in-flow
@@ -1328,12 +1462,17 @@ impl FfiLayoutHostCallbacks {
     /// Hands the document the scroll containers a build gave a style, in `read`.
     pub(crate) fn take_built_scroll_containers(
         &self,
-        _: &crate::stage::MainThread,
+        main_thread: &crate::stage::MainThread,
         read: &crate::render_state::BegunRead,
         built: &[FfiBuiltScrollContainer],
     ) {
         if built.is_empty() {
             return;
+        }
+        if let Some(host_tables) = main_thread.host_tables() {
+            for scroll_container in built.iter().filter(|built| built.is_scroll_snap_container) {
+                host_tables.register_scroll_snap_container(scroll_container.slot);
+            }
         }
         // The document registered the host with the arena and outlives this call.
         (self.take_built_scroll_containers)(self.context, read, built.as_ptr(), built.len());
@@ -1354,6 +1493,7 @@ pub unsafe extern "C" fn document_host_set_layout_host_callbacks(
 
 #[derive(Clone)]
 pub(crate) struct FormattingContextRun<'pass> {
+    pub(super) last_in_flow_containing_block: std::cell::Cell<Option<(Node, Node)>>,
     pub(crate) state: &'pass RunState,
     pub(crate) box_: Node,
     pub(crate) pass: LayoutPass<'pass>,
@@ -1380,6 +1520,7 @@ impl<'pass> FormattingContextRun<'pass> {
             "the run of {box_:?} builds fragments where its mode does not, or the other way around"
         );
         Self {
+            last_in_flow_containing_block: Default::default(),
             state,
             box_,
             pass,
@@ -1389,6 +1530,23 @@ impl<'pass> FormattingContextRun<'pass> {
             fragmentainer: fragmentainer
                 .map(|space| fragmentation::Fragmentainer::new(space, state.fragmentainer_outcome())),
         }
+    }
+
+    /// Siblings share the ancestor walk. The tree and the styles that establish containing
+    /// blocks stay fixed during a run. Its root alone gets its containing block from the caller.
+    pub(crate) fn in_flow_containing_block(&self, node: Node) -> Node {
+        if node == self.state.root() {
+            return self.pass.in_flow_containing_block(node);
+        }
+        let parent = self.pass.parent(node);
+        if let Some((previous_parent, containing_block)) = self.last_in_flow_containing_block.get()
+            && previous_parent == parent
+        {
+            return containing_block;
+        }
+        let containing_block = self.pass.in_flow_containing_block(node);
+        self.last_in_flow_containing_block.set(Some((parent, containing_block)));
+        containing_block
     }
 
     pub(crate) fn collects_devtools_layout_data(&self) -> bool {
@@ -1406,6 +1564,7 @@ impl<'pass> FormattingContextRun<'pass> {
         'pass: 'view,
     {
         FormattingContextRun {
+            last_in_flow_containing_block: Default::default(),
             state: self.state,
             box_: self.box_,
             pass,
@@ -1687,6 +1846,8 @@ pub(crate) fn register_table_abspos_descendants(run: &FormattingContextRun, pare
                         inline_alignment: AxisEdge::Start,
                         block_alignment: AxisEdge::Start,
                         alignment_derives_from_own_computed_values: false,
+                        inline_safe_fallback: None,
+                        block_safe_fallback: None,
                     },
                     None,
                 );
@@ -1745,7 +1906,18 @@ pub(crate) fn flex_self_block_size_resolution_space(
 ) -> Option<AvailableSpace> {
     let node = sized.node;
     let style = sizing.style(node);
-    if !style.display().is_flex_inside() || !crate::layout::sizing_context::is_plain_auto(style.min_height()) {
+    if !style.display().is_flex_inside() {
+        return None;
+    }
+    // NB: A multi-line column container resolves its block size, floored by its min-height, before it collects its
+    //     items into lines, so they wrap at that size. Other containers with a min-height keep the eager resolution,
+    //     whose block size their lines stretch into.
+    let is_multi_line_column = matches!(
+        style.effective_flex_direction(),
+        flex_direction::COLUMN | flex_direction::COLUMN_REVERSE
+    ) && style.flex_wrap() != flex_wrap::NOWRAP
+        && style.display().inside != display_inside::_WEBKIT_BOX;
+    if !is_multi_line_column && !crate::layout::sizing_context::is_plain_auto(style.min_height()) {
         return None;
     }
     if sizing.facts(node).document_in_quirks_mode() {
@@ -1932,6 +2104,11 @@ fn size_block_level_root_ahead_of_its_contents(
     sized_root: sizing_context::SizedCells<'_>,
     input: &LayoutInput,
 ) -> Option<AvailableSpace> {
+    // A root whose block size its parent forces (the anonymous content box of a fieldset, e.g.) takes that size, which
+    // dimension_block_level_root() installs, rather than one resolved from its own auto block size.
+    if input.sizing.forced_content_block_size.get().is_some() {
+        return None;
+    }
     let node = run.box_;
     let root = sized_root.cells;
     let constraints = input.containing_block_constraints;
@@ -1944,18 +2121,38 @@ fn size_block_level_root_ahead_of_its_contents(
     let block_size_is_definite_from_aspect_ratio = root.has_definite_inline_size()
         && facts.has_preferred_aspect_ratio()
         && sizing.box_is_sized_as_replaced_element(sized_root.sized_box(), resolution_space, constraints);
+    let style = StyleValues::for_node(&run.pass, node);
     if facts.has_auto_content_box_size()
         || block_size_is_definite_from_aspect_ratio
-        || (StyleValues::for_node(&run.pass, node).display().is_flex_inside() && flex_self_resolution_space.is_none())
+        || (style.display().is_flex_inside() && flex_self_resolution_space.is_none())
     {
-        sizing.resolve_used_block_size_if_treated_as_auto(sized_root, resolution_space, constraints, None, || {
-            block_formatting_context::automatic_block_size_of_independent_root_ahead_of_its_contents(
-                &sizing,
-                sized_root.sized_box(),
-                root.available_inner_space_or_constraints_from(resolution_space),
-                constraints,
-            )
-        });
+        // INTEROP: Like Chrome and Firefox, a column flex container lays its items out in the block size its content
+        //          gives it, and only grows to fill the html element as a quirks-mode body once they are laid out. So,
+        //          its items don't flex, justify or take auto margins against the grown size.
+        let body_quirk = if style.display().is_flex_inside()
+            && matches!(
+                style.effective_flex_direction(),
+                flex_direction::COLUMN | flex_direction::COLUMN_REVERSE
+            ) {
+            sizing_context::BodyFillsHtmlElementQuirk::Defer
+        } else {
+            sizing_context::BodyFillsHtmlElementQuirk::Apply
+        };
+        sizing.resolve_used_block_size_if_treated_as_auto_with_body_quirk(
+            sized_root,
+            resolution_space,
+            constraints,
+            None,
+            || {
+                block_formatting_context::automatic_block_size_of_independent_root_ahead_of_its_contents(
+                    &sizing,
+                    sized_root.sized_box(),
+                    root.available_inner_space_or_constraints_from(resolution_space),
+                    constraints,
+                )
+            },
+            body_quirk,
+        );
     }
     flex_self_resolution_space
 }
@@ -2010,6 +2207,7 @@ fn lays_out_content_against_min_block_size(facts: NodeFacts<'_>, fc_type: Format
     fc_type != FormattingContextType::Block
         || facts.uses_button_layout()
         || facts.lays_out_text_input_content_as_ordinary_box()
+        || facts.is_select_box()
 }
 
 /// The content block size of a laid out box, for growing a block size transferred through its aspect ratio. Chrome
@@ -2455,6 +2653,30 @@ fn sizes_and_box_sides(cells: used_values::RootInputCells) -> used_values::RootI
     }
 }
 
+/// The size of the contents of a box with size containment in its block axis, which it takes as if it had no content.
+/// https://drafts.csswg.org/css-contain-2/#containment-size
+pub(crate) fn size_containment_content_block_size(facts: &NodeFacts<'_>) -> Option<CssPixels> {
+    if !facts.node_has_size_containment() {
+        return None;
+    }
+    let style = facts.style();
+    // Giving an element size containment makes its principal box a size containment box and has the following effects:
+    // 1. The intrinsic sizes of the size containment box are determined as if the element had no content, following the
+    //    same logic as when sizing as if empty.
+    // https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override
+    // If an element has an explicit intrinsic inner size in an axis, then after laying out the element as normal for
+    // size containment, the size of the contents in that axis are instead treated as being the explicit intrinsic inner
+    // size instead of what was calculated in layout, and layout is performed again if necessary.
+    Some(if style.contain_intrinsic_height_has_length() {
+        CssPixels::nearest_value_for(style.contain_intrinsic_height_px())
+    } else if facts.is_select_box() {
+        // NB: A select with no options still shows its empty label, which is one line high.
+        style.line_height()
+    } else {
+        CssPixels::default()
+    })
+}
+
 fn lay_out_run_root_and_contents<'pass>(
     state: &'pass RunState,
     pass: LayoutPass<'pass>,
@@ -2569,6 +2791,15 @@ fn lay_out_run_root_and_contents<'pass>(
             },
         )
     };
+    // https://drafts.csswg.org/css-contain-2/#containment-layout
+    // "For the purpose of the vertical-align property, or any other property whose effects need to relate the position
+    //  of the layout-contained element's baseline to something other than its descendants, the containment box is
+    //  treated as having no baseline."
+    // NB: A fragmentainer run lays out one fragment of the box, whose baselines the run of the whole box still uses for
+    //     things inside it, such as an outside list marker.
+    if fragmentainer.is_none() && NodeFacts::new(&pass, box_).node_has_layout_containment() {
+        result.baselines = DerivedBaselines::default();
+    }
     let baselines_in_own_frame = result.baselines;
     // https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override
     // If an element has an explicit intrinsic inner size in an axis, then after laying out the element as normal for
@@ -2579,18 +2810,8 @@ fn lay_out_run_root_and_contents<'pass>(
     // rather than one context's root-height path.
     let containment_facts = NodeFacts::new(&body_run.pass, run.box_);
     let lays_out_own_content = run.fragmentainer.is_none();
-    if lays_out_own_content && containment_facts.node_has_size_containment() {
-        let style = containment_facts.style();
-        // https://drafts.csswg.org/css-contain-2/#containment-size
-        // Giving an element size containment makes its principal box a size containment box and has the following
-        // effects:
-        // 1. The intrinsic sizes of the size containment box are determined as if the element had no content, following
-        //    the same logic as when sizing as if empty.
-        result.automatic_content_block_size = if style.contain_intrinsic_height_has_length() {
-            CssPixels::nearest_value_for(style.contain_intrinsic_height_px())
-        } else {
-            CssPixels::default()
-        };
+    if lays_out_own_content && let Some(block_size) = size_containment_content_block_size(&containment_facts) {
+        result.automatic_content_block_size = block_size;
     }
 
     // NB: Intrinsic size overrides use the box's own writing mode, before its sizes are projected into the
@@ -2607,7 +2828,9 @@ fn lay_out_run_root_and_contents<'pass>(
     }
     root.set(own_root_after_body.in_frame(own_frame, parent_frame));
 
-    if containment_facts.has_preferred_aspect_ratio() {
+    // NB: The content block size of a box that establishes an orthogonal flow is its inline size in its own frame,
+    //     which is the size transferred through its ratio rather than its content's, so the content is measured.
+    if containment_facts.has_preferred_aspect_ratio() && !parent_frame.is_orthogonal_to(own_frame) {
         result.content_block_size_for_aspect_ratio_minimum =
             content_block_size_for_aspect_ratio_minimum(&run.pass, run.box_, &result);
     }
@@ -2813,7 +3036,11 @@ pub(super) fn empty_root_needs_no_formatting_context_algorithm(
         return false;
     }
     match fc_type {
-        FormattingContextType::Block => !NodeFacts::new(pass, box_).display().is_math_inside(),
+        // NB: A box that has the baselines of an empty line while it has no content takes them from the algorithm.
+        FormattingContextType::Block => {
+            let facts = NodeFacts::new(pass, box_);
+            !facts.display().is_math_inside() && !facts.produces_line_box_fragment_when_empty()
+        }
         FormattingContextType::Flex => {
             !float_flex_container_resolves_its_own_automatic_block_size(input)
                 && !input.sizing.root_is_measured_for_its_content_block_size
@@ -2850,7 +3077,7 @@ fn lay_out_abspos_contained_by_run_root(
     let Some(fragments) = body_run.fragments else {
         return false;
     };
-    let mut batch = fragments.take_abspos_contained_by_root(&body_run.pass);
+    let batch = fragments.take_abspos_contained_by_root(&body_run.pass);
     if batch.is_empty() {
         return false;
     }
@@ -2859,10 +3086,25 @@ fn lay_out_abspos_contained_by_run_root(
         frame: own_frame,
     });
     // NB: Laying out an absolutely positioned box can hand the root more, such as a fixed-position descendant of one
-    //     whose containing block is the root.
-    while !batch.is_empty() {
-        lay_out_pending_abspos_children(body_run, batch);
-        batch = fragments.take_abspos_contained_by_root(&body_run.pass);
+    //     whose containing block is the root. The boxes are laid out one at a time in tree order with those, so that
+    //     each finds the boxes before it placed, which its anchor functions may refer to. A box in the top layer comes
+    //     after all of them.
+    // NB: What a box hands the root lies inside it, so it comes right after the box in tree order, before every box still
+    //     to lay out.
+    let mut ready = std::collections::VecDeque::from(batch);
+    while let Some(entry) = ready.pop_front() {
+        let handed_by = entry.child_box;
+        lay_out_pending_abspos_children(body_run, vec![entry]);
+        let mut handed = fragments.take_abspos_contained_by_root(&body_run.pass);
+        debug_assert!(handed.iter().all(|handed| {
+            body_run.pass.is_before(handed_by, handed.child_box)
+                && ready
+                    .front()
+                    .is_none_or(|queued| body_run.pass.is_before(handed.child_box, queued.child_box))
+        }));
+        while let Some(handed) = handed.pop() {
+            ready.push_front(handed);
+        }
     }
     true
 }
@@ -2900,6 +3142,7 @@ fn body_input_in_own_frame(
             .treat_block_axis_percentage_insets_as_auto_beyond_root,
         forced_min_border_box_block_size: input.sizing.forced_min_border_box_block_size,
         forced_table_box_border_box_inline_size: input.sizing.forced_table_box_border_box_inline_size,
+        table_ignores_specified_block_size: input.sizing.table_ignores_specified_block_size,
         ..RootSizingDirectives::default()
     };
     std::mem::swap(
@@ -2976,6 +3219,8 @@ fn result_in_parent_frame(
         result.content_block_size_for_aspect_ratio_minimum = None;
         // NB: The block size of a table box in its parent's frame is its inline size in the frame of its wrapper.
         if result.table_box_in_wrapper_border_box_block_size.is_some() {
+            result.orthogonal_table_box_in_wrapper_border_box_inline_size =
+                result.table_box_in_wrapper_border_box_block_size;
             result.table_box_in_wrapper_border_box_block_size = table_box_border_box_inline_size;
         }
     }
@@ -3750,6 +3995,7 @@ pub(crate) fn lay_out_root(
     root: NodeSlotId,
     stage: LayoutStageFacts,
     should_collect_devtools_layout_data: bool,
+    measures_max_content_inline_size: bool,
 ) -> commit::CommitNotifications {
     assert!(!root.is_invalid());
     // The style rewrites enroll the affected boxes' text children for content sync, so the sync
@@ -3765,6 +4011,7 @@ pub(crate) fn lay_out_root(
     LayoutStageJob {
         kind: LayoutStageKind::Root {
             should_collect_devtools_layout_data,
+            measures_max_content_inline_size,
         },
         root,
         stage,
@@ -3815,6 +4062,8 @@ struct LayoutStageInput<'a> {
 struct LayoutStageOutput {
     fragments: fragment_tree::CompletedPassFragments,
     host_findings: super::run_state::HostFindings,
+    /// The max-content inline size of the document's content, if the stage was asked to measure it.
+    max_content_inline_size: Option<CssPixels>,
 }
 
 /// One layout stage: computes the fragments of the whole document from its viewport, or of one
@@ -3827,8 +4076,15 @@ struct LayoutStageJob {
 
 #[derive(Clone, Copy)]
 enum LayoutStageKind {
-    Root { should_collect_devtools_layout_data: bool },
-    Boundary { containing_block: NodeSlotId },
+    Root {
+        should_collect_devtools_layout_data: bool,
+        /// Whether the stage measures the max-content inline size of the document's content, as for a page that is
+        /// as big as its content.
+        measures_max_content_inline_size: bool,
+    },
+    Boundary {
+        containing_block: NodeSlotId,
+    },
 }
 
 impl LayoutStageJob {
@@ -3848,7 +4104,12 @@ impl LayoutStageJob {
         let output = match kind {
             LayoutStageKind::Root {
                 should_collect_devtools_layout_data,
-            } => compute_root_layout(input, should_collect_devtools_layout_data),
+                measures_max_content_inline_size,
+            } => compute_root_layout(
+                input,
+                should_collect_devtools_layout_data,
+                measures_max_content_inline_size,
+            ),
             LayoutStageKind::Boundary { containing_block } => compute_subtree_layout_fragments(input, containing_block),
         };
         let mut notifications = commit::commit_replacing(root, state.arena_mut(), &output.fragments);
@@ -3866,6 +4127,11 @@ impl LayoutStageJob {
             .arena_mut()
             .note_container_bases_read_by_committed_layout(container_length_reads);
         notifications.prepend_layout_messages(messages);
+        if matches!(kind, LayoutStageKind::Root { .. }) {
+            state
+                .arena_mut()
+                .note_max_content_inline_size(output.max_content_inline_size);
+        }
         let (arena, scratch) = state.arena_mut_and_layout_scratch();
         scratch.layout_trace.hand_back_to(&mut arena.layout_trace);
         scratch.end_layout_pass(arena);
@@ -3889,7 +4155,11 @@ impl LayoutStageJob {
 
 /// The full layout stage: computes the fragments of the document from its viewport, without the
 /// host.
-fn compute_root_layout(input: LayoutStageInput<'_>, should_collect_devtools_layout_data: bool) -> LayoutStageOutput {
+fn compute_root_layout(
+    input: LayoutStageInput<'_>,
+    should_collect_devtools_layout_data: bool,
+    measures_max_content_inline_size: bool,
+) -> LayoutStageOutput {
     let LayoutStageInput {
         arena,
         scratch,
@@ -3962,6 +4232,17 @@ fn compute_root_layout(input: LayoutStageInput<'_>, should_collect_devtools_layo
                     &mut root_cells,
                 );
             }
+            // NB: The svg element of an SVG document is as wide as its width, or as the viewport if that is not a
+            //     length, which is the width that its content asks for.
+            let svg_root_inline_size = (root_for_layout != root).then(|| {
+                root_cells.content_inline_size
+                    + root_cells.padding_left
+                    + root_cells.padding_right
+                    + root_cells.border_left
+                    + root_cells.border_right
+                    + root_cells.margin_left
+                    + root_cells.margin_right
+            });
             let input = LayoutInput::new(
                 AvailableSpace {
                     inline_size: AvailableSize::definite(viewport_inline_size),
@@ -3991,13 +4272,24 @@ fn compute_root_layout(input: LayoutStageInput<'_>, should_collect_devtools_layo
                 None,
                 root_layout.into_fragment_arrival(&entry_run),
             );
-            finish_entry_pass(
+            // NB: The content's max-content inline size does not depend on the viewport's, so a page that is as big as
+            //     its content is measured in whatever viewport it has now. An SVG document is as wide as its svg
+            //     element.
+            let max_content_inline_size = measures_max_content_inline_size.then(|| {
+                svg_root_inline_size.unwrap_or_else(|| {
+                    sizing_context::SizingContext::new(entry_run_state, pass)
+                        .calculate_max_content_inline_size(sizing_context::SizedBox::unheld(root), root_constraints)
+                })
+            });
+            let mut output = finish_entry_pass(
                 entry_run_state,
                 entry_fragments,
                 &pass,
                 &host_findings_outside_runs,
                 should_collect_devtools_layout_data,
-            )
+            );
+            output.max_content_inline_size = max_content_inline_size;
+            output
         },
     )
 }
@@ -4040,6 +4332,7 @@ fn finish_entry_pass(
     LayoutStageOutput {
         fragments: pass_fragments,
         host_findings,
+        max_content_inline_size: None,
     }
 }
 
@@ -4149,6 +4442,14 @@ fn layout_subtree_with_frozen_root_geometry(run: &FormattingContextRun<'_>) {
         "the run of {root:?} changed the committed geometry of its root"
     );
     let root_geometry = root_layout.placed_child().geometry;
+    let root_border_box_size = {
+        let metrics = &root_geometry.cells;
+        let collapsed = metrics.uses_collapsing_borders_model();
+        pass.frame.size_to_physical(
+            metrics.border_box_inline_size(collapsed),
+            metrics.border_box_block_size(collapsed),
+        )
+    };
     let fragment_arrival = root_layout.into_fragment_arrival(run);
     let facts_decided_by_parent = run_state::FactsDecidedByParent::of_committed_link(
         &committed_root_link,
@@ -4182,6 +4483,15 @@ fn layout_subtree_with_frozen_root_geometry(run: &FormattingContextRun<'_>) {
         None,
         FfiCssPixelPoint::default(),
     );
+    // NB: An outermost svg element is clipped as a CSS box is, and its run does not lay out its clip path, so the
+    //     relayout lays it out again as the placement of the box would.
+    if is_outermost_svg_box(pass, root)
+        && facts
+            .computed_values_view_if_styled()
+            .is_some_and(|style| crate::painting::style_queries::clip_path_is_url(style.mask()))
+    {
+        svg_formatting_context::lay_out_clip_path_of_css_box(run, root, root_border_box_size);
+    }
 }
 
 #[cfg(test)]
@@ -4266,4 +4576,13 @@ mod baseline_tests {
             .free_subtree(parent)
             .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
     }
+}
+
+/// Whether `node` is the box of an outermost svg element, one that no SVG box contains.
+fn is_outermost_svg_box(pass: &LayoutPass<'_>, node: Node) -> bool {
+    if pass.node_data(node).kind.get() != NodeKind::SVGSVGBox {
+        return false;
+    }
+    let parent = pass.parent(node);
+    parent.is_invalid() || !crate::painting::style_queries::kind_is_svg_element_box(pass.node_data(parent).kind.get())
 }

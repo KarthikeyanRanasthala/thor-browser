@@ -16,13 +16,13 @@ use libjs_rust::api::{
 
 use crate::bindings::conversions::{ArrayBufferView, BufferSource};
 use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::crypto::subtle_crypto::SubtleCrypto;
 use crate::webidl::dom_exception::DOMExceptionFields;
 use crate::webidl::quota_exceeded_error::{self, QuotaExceededErrorFields};
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Crypto {
     subtle: Ref<SubtleCrypto>,
 }
@@ -34,14 +34,14 @@ impl Wrappable for Crypto {}
     reason = "the generated bindings can propagate exceptions from every getter"
 )]
 impl Crypto {
-    pub(crate) fn subtle(&self, _: &mut CallContext) -> WebIdlResult<Ref<SubtleCrypto>> {
+    pub(crate) fn subtle(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<SubtleCrypto>> {
         Ok(self.subtle)
     }
 
     // https://w3c.github.io/webcrypto/#dfn-Crypto-method-getRandomValues
     pub(crate) fn get_random_values(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         array: ArrayBufferView,
     ) -> WebIdlResult<ArrayBufferView> {
         let array_view = BufferSource::from(array);
@@ -101,7 +101,7 @@ impl Crypto {
         let extent = array_view.extent();
         let mut random_bytes = vec![0; extent.byte_length];
         // 5. Fill bytes with cryptographically secure random bytes.
-        libcrypto_rust::fill_with_random(&mut random_bytes);
+        libcrypto_rust::fill_with_random(&mut random_bytes).expect("OpenSSL produces random bytes");
         // 6. Write bytes into array.
         extent.buffer.overwrite(extent.byte_offset, &random_bytes);
 
@@ -110,18 +110,18 @@ impl Crypto {
     }
 
     // https://w3c.github.io/webcrypto/#dfn-Crypto-method-randomUUID
-    pub(crate) fn random_uuid(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn random_uuid(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(generate_random_uuid())
     }
 }
 
 // https://w3c.github.io/webcrypto/#dfn-generate-a-random-uuid
-fn generate_random_uuid() -> Utf16String {
+pub(crate) fn generate_random_uuid() -> Utf16String {
     // 1. Let bytes be a byte sequence of length 16.
     let mut bytes = [0u8; 16];
 
     // 2. Fill bytes with cryptographically secure random bytes.
-    libcrypto_rust::fill_with_random(&mut bytes);
+    libcrypto_rust::fill_with_random(&mut bytes).expect("OpenSSL produces random bytes");
 
     // 3. Set the 4 most significant bits of bytes[6], which represent the UUID version, to 0100.
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -155,13 +155,9 @@ fn generate_random_uuid() -> Utf16String {
     Utf16String::from_ascii(&uuid)
 }
 
-/// # Safety
-///
-/// The VM must be live.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_crypto_create(vm: *const c_void) -> *mut c_void {
-    // SAFETY: The caller passes a live VM.
-    let vm = unsafe { &*vm.cast::<Vm>() };
+pub extern "C" fn web_rust_crypto_create() -> *mut c_void {
+    let vm = Vm::of_this_thread();
     cell_into_abi(allocate(vm, |_| Crypto {
         subtle: allocate(vm, |_| SubtleCrypto),
     }))

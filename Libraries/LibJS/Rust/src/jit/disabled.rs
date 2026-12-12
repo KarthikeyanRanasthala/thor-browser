@@ -51,6 +51,8 @@ impl JitState {
     pub fn abandon_compile_jobs(&self) {}
 
     pub fn flush_coverage(&self) {}
+
+    pub fn print_hint_stats(&self) {}
 }
 
 unsafe impl Trace for JitState {
@@ -68,7 +70,7 @@ pub mod options {
             if let Ok(value) = std::env::var("LIBJS_JIT")
                 && value.trim() != "off"
             {
-                WARNING.call_once(|| eprintln!("LIBJS_JIT: This build has no JIT, ignoring LIBJS_JIT={value}"));
+                WARNING.call_once(|| ak::warnln!("LIBJS_JIT: This build has no JIT, ignoring LIBJS_JIT={value}"));
             }
             Self
         }
@@ -106,6 +108,8 @@ pub mod code {
         pub fn allocate_jit_entry_slot(&self, _vm: &Vm) {}
 
         pub fn free_jit_entry_slot(&self, _vm: &Vm, _sweep: &Sweep<'_>) {}
+
+        pub fn record_jit_entry_slot_owner(&self, _vm: &Vm, _sweep: &Sweep<'_>) {}
 
         pub fn trace_jit_code(&self, _visitor: &mut Visitor) {}
 
@@ -177,7 +181,7 @@ pub mod translate {
     use crate::layout::function_object::FunctionObject;
     use crate::layout::value::Value;
 
-    #[derive(Clone, libjs_runtime_macros::Trace)]
+    #[derive(Clone, libgc_api::Trace)]
     pub struct CallSiteFrame {
         pub function: Gc<FunctionObject>,
         pub executable: Gc<Executable>,
@@ -242,8 +246,15 @@ pub mod dependencies {
     use super::Vm;
     use crate::layout::object::Object;
 
+    /// A cell that JIT code depends on, which nothing reads without the JIT.
     #[derive(Clone, Copy)]
-    pub struct CellId(pub u64);
+    pub struct CellId;
+
+    impl CellId {
+        pub const fn from_address(_address: u64) -> CellId {
+            CellId
+        }
+    }
 
     /// What JIT code may depend on, which the runtime notes when it stops holding.
     pub enum Dependency {

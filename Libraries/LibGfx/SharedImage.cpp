@@ -69,7 +69,7 @@ WindowsD3DHandle duplicate_windows_d3d_handle(D3DSharedTexture const& texture)
 {
     return WindowsD3DHandle {
         .size = texture.size(),
-        .file = MUST(texture.clone_handle()),
+        .shared_handle = MUST(texture.clone_handle()),
     };
 }
 #    endif
@@ -90,7 +90,7 @@ template<>
 ErrorOr<void> encode(Encoder& encoder, Gfx::WindowsD3DHandle const& d3d_handle)
 {
     TRY(encoder.encode(d3d_handle.size));
-    TRY(encoder.encode(TRY(IPC::File::clone_fd(d3d_handle.file.fd()))));
+    TRY(encoder.encode(IPC::File::adopt_handle(TRY(d3d_handle.shared_handle.duplicate()))));
     return {};
 }
 
@@ -99,7 +99,7 @@ ErrorOr<Gfx::WindowsD3DHandle> decode(Decoder& decoder)
 {
     return Gfx::WindowsD3DHandle {
         .size = TRY(decoder.decode<Gfx::IntSize>()),
-        .file = TRY(decoder.decode<IPC::File>()),
+        .shared_handle = TRY(decoder.decode<IPC::File>()).take_handle(),
     };
 }
 #endif
@@ -145,9 +145,9 @@ ErrorOr<Gfx::SharedImage> decode(Decoder& decoder)
         return Gfx::SharedImage { TRY(decoder.decode<Gfx::LinuxDmaBufHandle>()) };
     case SharedImageBackingType::WindowsD3DTexture:
         return Gfx::SharedImage { TRY(decoder.decode<Gfx::WindowsD3DHandle>()) };
-    default:
-        VERIFY_NOT_REACHED();
     }
+
+    return Error::from_string_literal("IPC decode: Invalid shared image backing type");
 #endif
 }
 

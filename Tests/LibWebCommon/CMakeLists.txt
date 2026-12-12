@@ -3,6 +3,7 @@ ladybird_test_suite(LibWebCommon)
 set(TEST_SOURCES
     TestCSSPixels.cpp
     TestConsoleOutputBuffer.cpp
+    TestDownloadFilename.cpp
     TestGamepadSharedState.cpp
     TestGamepadStateBuffer.cpp
     TestInsecureRequestsPolicy.cpp
@@ -11,6 +12,7 @@ set(TEST_SOURCES
     TestPermissionsPolicy.cpp
     TestProhibitsMixedSecurityContexts.cpp
     TestRemoteViolationDirective.cpp
+    TestServiceWorkerTypes.cpp
     TestSiteCompatibility.cpp
     TestStorageEndpoint.cpp
     TestStorageKey.cpp

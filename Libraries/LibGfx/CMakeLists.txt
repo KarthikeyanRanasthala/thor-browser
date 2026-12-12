@@ -22,7 +22,9 @@ set(SOURCES
     Font/WOFF/Loader.cpp
     Font/WOFF2/Loader.cpp
     FontCascadeList.cpp
+    GainMap.cpp
     GlyphOutlines.cpp
+    DrmRenderNode.cpp
     GpuDeviceIdentity.cpp
     LinuxDmaBufHandle.cpp
     DecodedImageFrame.cpp
@@ -53,6 +55,9 @@ endif()
 
 if (HAS_VULKAN)
     list(APPEND SOURCES ImportedYCbCrVulkanImage.cpp VulkanContext.cpp VulkanImage.cpp)
+    if (USE_VULKAN_DMABUF_IMAGES)
+        list(APPEND SOURCES GBMAllocation.cpp)
+    endif()
 endif()
 
 if (HAS_FONTCONFIG)
@@ -71,9 +76,9 @@ compile_ipc(Size.ipc SizeCodecs.h)
 
 ladybird_lib(LibGfx gfx)
 
-target_link_libraries(LibGfx PRIVATE LibCompress LibCore LibCrypto LibFileSystem LibTextCodec LibIPC LibUnicode)
+target_link_libraries(LibGfx PRIVATE LibCore LibCrypto LibFileSystem LibTextCodec LibIPC LibUnicode)
 
-target_link_libraries(LibGfx PRIVATE PkgConfig::WOFF2 JPEG::JPEG PNG::PNG harfbuzz)
+target_link_libraries(LibGfx PRIVATE JPEG::JPEG harfbuzz)
 
 import_rust_crate(
     MANIFEST_PATH Rust/Cargo.toml
@@ -82,20 +87,14 @@ import_rust_crate(
     FFI_HEADER RustFFI.h
     KEEP_SYMBOLS ladybird_gfx_register_rust_crate_copy
 )
+# The crate calls HarfBuzz and leaves linking it to whatever links the crate, so that a process has one HarfBuzz. The
+# imports of the crates that bundle a copy of this one link it too. They take the library alone, not the include
+# directories of HarfBuzz, which only C++ that includes its headers needs.
+target_link_libraries(libgfx_rust INTERFACE $<LINK_ONLY:harfbuzz>)
 target_link_libraries(LibGfx PRIVATE libgfx_rust)
 
 if (HAS_FONTCONFIG)
     target_link_libraries(LibGfx PRIVATE Fontconfig::Fontconfig)
-endif()
-
-# FIXME: Build vcpkg libraries with clang-cl so they can also build in sanitize.
-# https://github.com/LadybirdBrowser/ladybird/issues/5224
-#   lld-link: error: /failifmismatch: mismatch detected for 'annotate_string':
-#   >>> LibGfx.dir\Font\WOFF2\Loader.cpp.obj has value 1
-#   >>> woff2dec.lib(woff2_dec.cc.obj) has value 0
-# Every TU that includes the standard library carries the value, so the whole target has to go without ASAN.
-if (WIN32 AND ENABLE_ADDRESS_SANITIZER)
-    target_compile_options(LibGfx PRIVATE -fno-sanitize=address)
 endif()
 
 if (APPLE)
@@ -104,10 +103,12 @@ endif()
 
 if (HAS_DIRECTX)
     target_link_libraries(LibGfx PRIVATE d3d12 dxgi d3dcompiler)
+    ladybird_delay_load(LibGfx d3d12.dll dxgi.dll)
 endif()
 
 if (WIN32)
     target_link_libraries(LibGfx PRIVATE dwrite)
+    ladybird_delay_load(LibGfx dwrite.dll)
 endif()
 
 if (HAS_VULKAN)
@@ -118,5 +119,6 @@ if (HAS_VULKAN)
     if (USE_VULKAN_DMABUF_IMAGES)
         pkg_check_modules(LibDRM REQUIRED libdrm)
         target_include_directories(LibGfx PUBLIC ${LibDRM_INCLUDE_DIRS})
+        target_link_libraries(LibGfx PRIVATE ${CMAKE_DL_LIBS})
     endif()
 endif()

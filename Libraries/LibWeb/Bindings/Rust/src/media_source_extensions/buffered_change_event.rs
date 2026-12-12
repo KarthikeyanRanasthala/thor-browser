@@ -13,24 +13,24 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 use libjs_rust::api::Trace;
 
-use crate::bindings::conversions::CppInterface;
+use crate::bindings::WebIdlResult;
 use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::EventInit;
+use crate::html::time_ranges::TimeRanges;
 
 /// The dictionary BufferedChangeEventInit of MediaSourceExtensions/BufferedChangeEvent.idl.
 pub(crate) struct BufferedChangeEventInit {
     pub(crate) parent: EventInit,
     #[allow(dead_code, reason = "the attributes that return the ranges are not implemented")]
-    pub(crate) added_ranges: Option<CppInterface>,
+    pub(crate) added_ranges: Option<Ref<TimeRanges>>,
     #[allow(dead_code, reason = "the attributes that return the ranges are not implemented")]
-    pub(crate) removed_ranges: Option<CppInterface>,
+    pub(crate) removed_ranges: Option<Ref<TimeRanges>>,
 }
 
 // https://w3c.github.io/media-source/#bufferedchangeevent-interface
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct BufferedChangeEvent {
     event: CppEvent,
 }
@@ -43,7 +43,7 @@ impl Wrappable for BufferedChangeEvent {
 
 impl BufferedChangeEvent {
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: BufferedChangeEventInit,
     ) -> WebIdlResult<Ref<BufferedChangeEvent>> {
@@ -58,5 +58,9 @@ impl BufferedChangeEvent {
         let object = allocate(cx.vm(), |_| BufferedChangeEvent { event });
         object.event.set_owner(object);
         Ok(object)
+    }
+
+    pub(crate) fn event(&self) -> &CppEvent {
+        &self.event
     }
 }

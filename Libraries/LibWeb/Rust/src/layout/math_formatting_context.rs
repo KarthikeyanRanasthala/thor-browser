@@ -10,10 +10,10 @@ use super::*;
 use crate::layout::formatting_context::ChildLayoutResult;
 use crate::layout::geometry::MathStretchSizeConstraint;
 use libgfx_rust::font::FontHandle;
-use libgfx_rust::math_table::{FfiGlyphMetrics, FfiMathData, FfiMathGlyphPart, MathConstant, StretchAxis};
+use libgfx_rust::math_table::{GlyphMetrics, MathConstant, MathData, MathGlyphPart, StretchAxis};
 
 /// The layout algorithm a MathML element's tag name selects when its computed display is block math or inline math.
-/// Mirrors the C++ `MathMLLayoutKind`, which the element's construction facts carry.
+/// The element's construction facts carry it, see `dom::element_kind_facts`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum MathLayoutKind {
@@ -125,8 +125,8 @@ pub(super) fn table_baseline(style: &StyleValues<'_>, cells: used_values::RootIn
         - cells.border_box_top(collapsed)
 }
 
-/// The unit of a MathML attribute value that is a `<length-percentage>`. Mirrors the C++ `MathLengthUnit`, where 0
-/// stands for an attribute that is absent or invalid.
+/// The unit of a MathML attribute value that is a `<length-percentage>`, where 0 stands for an attribute that is absent
+/// or invalid.
 pub(crate) mod math_length_unit {
     pub(crate) const PX: u8 = 1;
     pub(crate) const EM: u8 = 2;
@@ -134,16 +134,15 @@ pub(crate) mod math_length_unit {
     pub(crate) const PERCENTAGE: u8 = 4;
 }
 
-/// A MathML attribute value that is a `<length-percentage>`, as the host parsed it. Font-relative lengths are kept
-/// in their unit, as they resolve against the font of the box that reads them.
+/// A MathML attribute value that is a `<length-percentage>`, as the element's attribute parses. Font-relative lengths
+/// are kept in their unit, as they resolve against the font of the box that reads them.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
-pub struct FfiMathLength {
+pub struct MathLength {
     pub unit: u8,
     pub value: f32,
 }
 
-impl FfiMathLength {
+impl MathLength {
     fn is_percentage(self) -> bool {
         self.unit == math_length_unit::PERCENTAGE
     }
@@ -161,8 +160,8 @@ impl FfiMathLength {
     }
 }
 
-/// The value of a MathML attribute that is a boolean. Mirrors the C++ `MathBoolean`, where 0 stands for an attribute
-/// that is absent or invalid and 2 for false.
+/// The value of a MathML attribute that is a boolean, where 0 stands for an attribute that is absent or invalid and 2
+/// for false.
 pub(crate) mod math_boolean {
     pub(crate) const TRUE: u8 = 1;
     pub(crate) const FALSE: u8 = 2;
@@ -177,20 +176,19 @@ fn math_boolean_or(value: u8, default: bool) -> bool {
     }
 }
 
-/// The MathML attributes of an element that its layout reads, as the host parsed them. Every element publishes all
+/// The MathML attributes of an element that its layout reads, as its attributes parse. Every element publishes all
 /// of them; the layout of its box reads those its tag name gives a meaning to.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
-pub struct FfiMathAttributeFacts {
-    pub width: FfiMathLength,
-    pub height: FfiMathLength,
-    pub depth: FfiMathLength,
-    pub lspace: FfiMathLength,
-    pub rspace: FfiMathLength,
-    pub voffset: FfiMathLength,
-    pub linethickness: FfiMathLength,
-    pub minsize: FfiMathLength,
-    pub maxsize: FfiMathLength,
+pub struct MathAttributeFacts {
+    pub width: MathLength,
+    pub height: MathLength,
+    pub depth: MathLength,
+    pub lspace: MathLength,
+    pub rspace: MathLength,
+    pub voffset: MathLength,
+    pub linethickness: MathLength,
+    pub minsize: MathLength,
+    pub maxsize: MathLength,
     /// The form attribute: 1 for infix, 2 for prefix and 3 for postfix, or 0 if it is absent or invalid.
     pub form: u8,
     pub stretchy: u8,
@@ -824,7 +822,7 @@ impl GlyphRun {
 
 /// The size of a glyph along a stretch axis: its advance width along the inline axis, and its height along the block
 /// axis.
-fn glyph_size_along(metrics: &FfiGlyphMetrics, axis: StretchAxis) -> f32 {
+fn glyph_size_along(metrics: &GlyphMetrics, axis: StretchAxis) -> f32 {
     match axis {
         StretchAxis::Inline => metrics.advance,
         StretchAxis::Block => metrics.ascent + metrics.descent,
@@ -851,7 +849,7 @@ impl GlyphAssembly {
     /// The GlyphAssembly table of a glyph along an axis, if it is valid.
     fn new(font: &FontHandle, assembly: libgfx_rust::math_table::MathGlyphAssembly, axis: StretchAxis) -> Option<Self> {
         let minimum_overlap = font.math_data().min_connector_overlap(axis);
-        let (extenders, non_extenders): (Vec<&FfiMathGlyphPart>, Vec<&FfiMathGlyphPart>) =
+        let (extenders, non_extenders): (Vec<&MathGlyphPart>, Vec<&MathGlyphPart>) =
             assembly.parts.iter().partition(|part| part.is_extender);
         let glyph_assembly = Self {
             minimum_overlap,
@@ -1091,7 +1089,7 @@ pub(crate) struct MathGlyph {
 /// The layout constants of the first available font of a box.
 // https://w3c.github.io/mathml-core/#layout-constants-mathconstants
 struct MathConstants {
-    data: FfiMathData,
+    data: MathData,
     default_rule_thickness: CssPixels,
     x_height: CssPixels,
     em: CssPixels,
@@ -1591,6 +1589,7 @@ impl<'pass> MathFormattingContext<'pass> {
                 let facts = self.facts(child);
                 facts.is_box()
                     && !facts.is_absolutely_positioned()
+                    && !facts.is_svg_resource_box()
                     && !self.run.pass.can_skip_is_anonymous_text_run(child)
             })
             .collect()
@@ -2521,7 +2520,7 @@ impl<'pass> MathFormattingContext<'pass> {
     // https://w3c.github.io/mathml-core/#adjust-space-around-content-mpadded
     fn layout_padded(&self, inner: MathContent, style: &StyleValues<'_>) -> MathContent {
         let attributes = self.run.pass.arena().math_attribute_facts(self.run.box_);
-        let resolve = |length: FfiMathLength| {
+        let resolve = |length: MathLength| {
             (!length.is_percentage())
                 .then(|| length.resolve(style, CssPixels::default()))
                 .flatten()
@@ -2717,6 +2716,8 @@ impl<'pass> MathFormattingContext<'pass> {
                 inline_alignment: AxisEdge::Start,
                 block_alignment: AxisEdge::Start,
                 alignment_derives_from_own_computed_values: false,
+                inline_safe_fallback: None,
+                block_safe_fallback: None,
             };
             formatting_context::register_contained_abspos_child(
                 &self.run.pass,

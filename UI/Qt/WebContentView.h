@@ -33,6 +33,7 @@
 #include <UI/Qt/ScreenshotSelectionOverlay.h>
 
 #include <LibWebCommon/Page/QueuedInputEvent.h>
+#include <QCursor>
 #include <QImage>
 #include <QPixmap>
 #include <QPointer>
@@ -44,17 +45,12 @@
 #ifdef AK_OS_MACOS
 #    define LADYBIRD_QT_USE_IOSURFACE_LAYER 1
 #elif defined(USE_DIRECTX)
-#    define LADYBIRD_QT_USE_D3D_RHI_WIDGET 1
-#    define LADYBIRD_QT_USE_RHI_WIDGET 1
+#    define LADYBIRD_QT_USE_WIN32_PAGE_WINDOW 1
 #elif defined(USE_VULKAN_DMABUF_IMAGES)
 #    define LADYBIRD_QT_USE_VULKAN_WINDOW 1
 #endif
 
-#ifdef LADYBIRD_QT_USE_RHI_WIDGET
-#    include <QRhiWidget>
-#else
-#    include <QWidget>
-#endif
+#include <QWidget>
 
 #if !defined(Q_OS_WIN)
 #    include <QAccessible>
@@ -73,29 +69,17 @@ class QShortcut;
 class QSinglePointEvent;
 class QCursor;
 
-#ifdef LADYBIRD_QT_USE_D3D_RHI_WIDGET
-struct ID3D11Texture2D;
-
-namespace Gfx {
-
-struct WindowsD3DHandle;
-
-}
-#endif
-
 namespace Ladybird {
 
 class WaylandPageSurface;
+class WaylandPointerLock;
+enum class LayerUpdateStage : u8;
 
 }
 
 namespace Ladybird {
 
-#ifdef LADYBIRD_QT_USE_RHI_WIDGET
-using WebContentViewBase = QRhiWidget;
-#else
 using WebContentViewBase = QWidget;
-#endif
 
 class CrashOverlayUrlLabel;
 class CrashReportReviewWidget;
@@ -113,7 +97,7 @@ struct WebContentViewInitialState {
     WebView::IsPrivate is_private { WebView::IsPrivate::No };
     double maximum_frames_per_second { 60.0 };
     Optional<u64> display_id;
-    bool screen_shows_high_dynamic_range { false };
+    Optional<float> high_dynamic_range_headroom;
     Optional<u64> owner_view_id;
     bool is_tab { true };
 };
@@ -143,9 +127,7 @@ public:
     bool show_image_over_page(QImage const&, QPoint position);
     void hide_image_over_page();
 
-#if !defined(LADYBIRD_QT_USE_RHI_WIDGET)
     virtual void paintEvent(QPaintEvent*) override;
-#endif
     virtual void resizeEvent(QResizeEvent*) override;
     virtual void leaveEvent(QEvent* event) override;
     virtual void mouseMoveEvent(QMouseEvent*) override;
@@ -178,7 +160,11 @@ public:
     void set_page_dim(qreal);
     // A card that floats over the page, such as the find bar. Qt paints it above the page, so whatever presents the
     // page above Qt's painting steps aside while it shows.
-    void add_floating_surface(QWidget&);
+    enum class FloatingSurfaceStay : u8 {
+        Briefly,
+        UntilDismissed,
+    };
+    void add_floating_surface(QWidget&, FloatingSurfaceStay = FloatingSurfaceStay::Briefly);
     void remove_floating_surface(QWidget&);
     // The address field's suggestions float over the page as such a card does, but outlive the view, as they belong to
     // the window.
@@ -196,6 +182,11 @@ public:
     Function<void(WebCompatReportCapture)> on_request_web_compat_report_review;
     Function<void(Function<void(QImage)> on_selected)> on_request_web_compat_report_screenshot;
     Function<void()> on_close_web_compat_report_tab;
+    // The view locked or unlocked the pointer, which the user is told of.
+    Function<void()> on_pointer_lock_notice;
+    // The host of the page that has the pointer locked, empty for an opaque origin, while the view keeps it locked.
+    Optional<QString> const& pointer_lock_host() const { return m_pointer_lock_host; }
+    bool pointer_is_locked() const { return m_pointer_lock_host.has_value(); }
 
     enum class PaletteMode {
         Default,
@@ -208,6 +199,8 @@ public:
 
 #if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
     QAccessibleInterface* accessibility_interface_for_node(i64 node_id);
+    // The node of an interface this view made, if it made that one.
+    Optional<i64> accessibility_node_id_of(QAccessibleInterface const*) const;
 #endif
 
     QPoint map_point_to_global_position(Gfx::IntPoint) const;
@@ -223,19 +216,13 @@ signals:
 
 private:
     // ^RemoteView
-    virtual void show_context_menu(Menu&, Gfx::IntPoint widget_position) override;
+    virtual void did_request_context_menu(WebView::ContextMenuRequest const&) override;
     virtual Optional<ScreenRects> screen_rects() const override;
     virtual void update_zoom() override;
+    virtual void did_open_view() override;
     virtual void did_accept_presented_backing_store(i32, Gfx::IntRect) override;
 
     Web::DevicePixelSize viewport_size() const;
-
-#ifdef LADYBIRD_QT_USE_RHI_WIDGET
-    // ^QRhiWidget
-    virtual void initialize(QRhiCommandBuffer*) override;
-    virtual void render(QRhiCommandBuffer*) override;
-    virtual void releaseResources() override;
-#endif
 
     struct Paintable {
         Gfx::SharedImageBuffer const* shared_image_buffer { nullptr };
@@ -259,9 +246,6 @@ private:
     void update_viewport_size();
     void update_cursor(Gfx::Cursor cursor);
     void schedule_repaint();
-#ifdef LADYBIRD_QT_USE_RHI_WIDGET
-    void schedule_frame_damage_repaint();
-#endif
     Web::DevicePixelPoint node_picker_position_for(QSinglePointEvent const&) const;
 
     // The platform may report a phase of a wheel event's gesture that Qt does not pass on.
@@ -273,6 +257,15 @@ private:
 
     void enqueue_native_event(Web::KeyEvent::Type, QKeyEvent const& event);
     void finish_handling_key_event(Web::KeyEvent const&);
+
+    // https://w3c.github.io/pointerlock/#dfn-pointer-lock-state
+    void lock_pointer(QString host);
+    void unlock_pointer();
+    void give_up_pointer_lock();
+    void enqueue_locked_pointer_event(Web::MouseEvent, QPointF movement);
+    void send_locked_pointer_move(QPointF movement);
+    void recenter_locked_cursor(QPointF cursor_position);
+    static void warp_cursor(QPoint global_position);
 
     void watch_screen_geometry(QScreen&);
 
@@ -288,6 +281,7 @@ private:
     Array<QWidget*, 4> overlays() const;
     bool is_page_covered_by_overlay() const;
     bool has_floating_surface_over_page() const;
+    bool presents_from_cpu_memory_while_covered() const;
 
 #if !defined(Q_OS_WIN)
     virtual void accessibilityActiveChanged(bool active) override;
@@ -305,11 +299,22 @@ private:
 #if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
     void deregister_accessibility_interfaces();
     QHash<i64, AccessibilityInterface*> m_accessibility_elements;
+    QHash<QAccessibleInterface const*, i64> m_accessibility_node_ids;
+    AccessibilityInterface* take_accessibility_interface(i64 node_id);
+    i64 m_caret_node_id { -1 };
+    int m_caret_offset { -1 };
     friend class WebContentViewAccessible;
 #endif
 
     // Takes the steps that follow each tree update: after a change, with the IDs of the nodes it removed.
     void did_update_accessibility_tree(Optional<Vector<i64>> removed_ids);
+#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+    void announce_accessibility_objects_leaving(WebView::AccessibilityTreeDelta const&, WebView::AccessibilityTreeManager::NodeAfterChange const&,
+        WebView::AccessibilityTreeManager::ParentAfterChange const&);
+    void announce_accessibility_objects_arriving();
+    Vector<i64> m_accessibility_objects_arriving;
+    bool m_accessibility_focus_needs_new_identity { false };
+#endif
 
     OwnPtr<WebView::AccessibilityTreeManager> m_accessibility_manager;
     bool m_posted_initial_accessibility_focus { false };
@@ -335,6 +340,8 @@ private:
     int m_click_count { 0 };
 
     QPointer<SelectDropdown> m_select_dropdown;
+    u64 m_select_dropdown_crash_count { 0 };
+    u64 m_select_dropdown_closes_queued { 0 };
     QPointer<QMenu> m_context_menu;
 
     PageOverlay* m_crash_overlay { nullptr };
@@ -354,6 +361,7 @@ private:
     struct FloatingSurface {
         QPointer<QWidget> surface;
         QPointer<QObject> watcher;
+        FloatingSurfaceStay stay { FloatingSurfaceStay::Briefly };
     };
     Vector<FloatingSurface> m_floating_surfaces;
     bool m_suggestions_over_page { false };
@@ -369,8 +377,35 @@ private:
     };
     NativeGestureState m_native_gesture_state { NativeGestureState::None };
 
+    // While the page locks the pointer, the cursor is hidden, and the page hears how far the pointer moves, at the
+    // position where it was locked.
+    Optional<QString> m_pointer_lock_host;
+    // Where the pointer was locked, in logical pixels of the view and of the screen.
+    QPointF m_pointer_lock_position;
+    QPointF m_pointer_lock_global_position;
+    // The global position from which the next move of the pointer is measured, where the pointer was seen last.
+    QPointF m_pointer_lock_reference_position;
+    // Where the cursor was moved back to, until the move there, or one near there, arrives. The moves far from there that
+    // arrive before it happened before the cursor was moved back.
+    Optional<QPointF> m_pointer_lock_recentered_position;
+    QCursor m_cursor_before_pointer_lock;
+    Optional<Gfx::Cursor> m_cursor_requested_while_pointer_locked;
+    OwnPtr<WaylandPointerLock> m_wayland_pointer_lock;
+    // Tells a lock from the ones before it.
+    u64 m_pointer_lock_number { 0 };
+
 #ifdef AK_OS_MACOS
+    void track_scroll_gesture_as_swipe(Web::MouseEvent const&, u64 appkit_gesture);
+    void show_swipe_indicator(bool swipes_back, qreal progress);
+    void confirm_swipe_indicator();
+    void hide_swipe_indicator(bool swipes_back);
+
     NativeTextEditingBindings m_native_text_editing_bindings;
+
+    void hold_cursor_for_pointer_lock();
+    void release_cursor_from_pointer_lock();
+    // Reports how far the pointer moves while the cursor is held in place for a pointer lock.
+    void* m_pointer_lock_event_monitor { nullptr };
 
     // The end of a flick's fingers, held back while the momentum AppKit said would follow it has yet to begin.
     std::unique_ptr<QWheelEvent> m_wheel_end_awaiting_momentum;
@@ -399,6 +434,13 @@ private:
 
     void* m_iosurface_layer { nullptr };
     void* m_page_dim_layer { nullptr };
+    void* m_swipe_indicator_layer { nullptr };
+    enum class SwipeIndicatorState : u8 {
+        Hidden,
+        Shown,
+        Activated,
+    };
+    SwipeIndicatorState m_swipe_indicator_state { SwipeIndicatorState::Hidden };
 
     // The Compositor commits the page's frames into a remote layer, which this layer shows by the ID of its context.
     static bool can_host_remote_layers();
@@ -415,37 +457,25 @@ private:
     bool m_asked_for_remote_layer { false };
 #endif
 
-#ifdef LADYBIRD_QT_USE_RHI_WIDGET
-    bool m_force_full_repaint { true };
-    bool m_has_pending_frame_damage { false };
-    Gfx::IntRect m_pending_frame_damage;
-#endif
-
-#ifdef LADYBIRD_QT_USE_D3D_RHI_WIDGET
-    // The front and back backing stores alternate every frame, so imported textures are cached
-    // per shared image buffer to avoid re-opening the shared handle on every present. Entries
-    // with a null qrhi_texture record failed imports so they are not retried every frame.
-    struct ImportedD3DTexture {
-        Gfx::SharedImageBuffer const* shared_image_buffer { nullptr };
-        int handle_value { -1 };
-        ID3D11Texture2D* d3d11_texture { nullptr };
-        QRhiTexture* qrhi_texture { nullptr };
-    };
-
-    QRhiTexture* imported_d3d_texture_for(Gfx::SharedImageBuffer const&, Gfx::WindowsD3DHandle const&);
-    void release_imported_d3d_textures();
-
-    Vector<ImportedD3DTexture> m_imported_d3d_textures;
-
+#ifdef LADYBIRD_QT_USE_WIN32_PAGE_WINDOW
     virtual void remote_layer_changed(Compositing::RemoteLayerHostHandle) override;
     virtual void childEvent(QChildEvent*) override;
     virtual bool eventFilter(QObject*, QEvent*) override;
     bool has_visible_child_over_page() const;
     void update_whether_view_hosts_remote_layer();
-    void native_window_changed();
+    void update_remote_layer_window_position();
+    void place_remote_layer_window(LayerUpdateStage);
     bool m_hosts_remote_layer { false };
-    bool m_vertical_tabs_overlay_page { false };
-    bool m_bookmarks_bar_overlays_page { false };
+    void* m_remote_layer_window { nullptr };
+    WId m_remote_layer_window_parent { 0 };
+    Optional<QPoint> m_remote_layer_window_position;
+
+    // The pixels of the frame on screen, read back from GPU memory once for each frame that Qt paints itself.
+    struct FrameReadFromGpu {
+        Gfx::SharedImageBuffer const* shared_image_buffer { nullptr };
+        RefPtr<Gfx::Bitmap const> bitmap;
+    };
+    mutable FrameReadFromGpu m_frame_read_from_gpu;
 #endif
 
 #ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
@@ -484,6 +514,7 @@ private:
     void update_page_surface(PageSurfaceContent);
     void hide_page_surface();
     bool page_surface_can_show_frames() const;
+    void give_up_on_page_surface();
     void fall_back_from_page_surface();
     void destroy_page_surface();
     void release_retired_backing_stores_no_longer_painted();
@@ -494,6 +525,7 @@ private:
     // Shows the page's frames on Wayland by handing their dma-bufs to the compositor of the desktop. Without it, the
     // page's window draws them in a swap chain of its own.
     OwnPtr<WaylandPageSurface> m_page_surface;
+
     bool m_page_surface_failed { false };
     // Where the page surface shows a frame, in device pixels of the view.
     QRect m_page_surface_rect;
@@ -543,7 +575,5 @@ private:
     int m_bookmarks_bar_overlay_height { 0 };
 #endif
 };
-
-bool wheel_event_scrolls_continuously(QWheelEvent const&);
 
 }

@@ -8,7 +8,7 @@
 //! of the commands that paint them, which is the form the compositor replays a tape in.
 
 use crate::painting::display_list::builder::{
-    HEADER_SIZE, RecordedDisplayList, for_each_command, read_command, read_header,
+    COMMAND_ALIGNMENT, HEADER_SIZE, RecordedDisplayList, append_record, for_each_command, read_command, read_header,
 };
 use crate::painting::display_list::chunks::{Chunk, DisplayListChunk};
 use crate::painting::display_list::commands::{
@@ -20,16 +20,19 @@ use crate::painting::display_list::commands::{
 use crate::painting::display_list::ffi_bytes::FfiBytes;
 use crate::painting::display_list::ids::allocate_display_list_id;
 use crate::painting::display_list::nested_records::for_each_nested_record_span;
-use crate::painting::display_list::recorder::DisplayListRecorder;
-use crate::painting::display_list::summary::vector_image_records_require_direct_replay;
+use crate::painting::display_list::recorder::{DisplayListRecorder, ImageBlend};
+use crate::painting::display_list::summary::{
+    records_blend_with_content_painted_before_them, vector_image_records_require_direct_replay,
+};
 use crate::painting::display_list_resources::DisplayListResources;
 use crate::painting::force_dark::ForceDarkRole;
 use libgfx_rust::image_frame::ImageFrameHandle;
-use libgfx_rust::{CompositingAndBlendingOperator, FloatRect, IntSize, ScalingMode};
+use libgfx_rust::{CompositingAndBlendingOperator, FloatRect, FloatSize, IntSize, MaskKind, ScalingMode};
 use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::mem::{offset_of, size_of};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The records an SVG image's document was recorded as, which name no visual context, and what they draw. They hold
 /// the records of the SVG images that the image itself draws.
@@ -37,14 +40,21 @@ pub(crate) struct VectorImageRecords {
     id: u64,
     pub(crate) records: Vec<u8>,
     pub(crate) requires_direct_replay: bool,
+    /// Whether force dark inverts the image as a whole, as it does a raster image it classifies so: the host classifies
+    /// the image once its records are kept, before any recording draws them.
+    pub(crate) force_dark: AtomicBool,
     /// The fonts and image frames the records draw.
     pub(crate) resources: DisplayListResources,
 }
 
 impl VectorImageRecords {
-    /// The records `display_list` holds, which its document recorded under no visual context, under a new id, drawing
-    /// `resources`.
-    pub(crate) fn recorded(display_list: &RecordedDisplayList, resources: &DisplayListResources) -> Arc<Self> {
+    /// The records `display_list` holds, which its document recorded under no visual context into a viewport of
+    /// `viewport_size`, under a new id, drawing `resources`.
+    pub(crate) fn recorded(
+        display_list: &RecordedDisplayList,
+        resources: &DisplayListResources,
+        viewport_size: FloatSize,
+    ) -> Arc<Self> {
         debug_assert!(
             display_list
                 .command_runs
@@ -54,12 +64,17 @@ impl VectorImageRecords {
         );
         let mut records = display_list_holding_vector_image_records(display_list, &resources.vector_images).bytes;
         forget_visual_context_nodes_named_by(&mut records);
+        // An SVG image renders as an isolated group, so a blend inside it never reads the content it is drawn over.
+        if records_blend_with_content_painted_before_them(&records) {
+            records = records_in_isolated_group(&records, viewport_size);
+        }
         let mut drawn = DisplayListResources::default();
         drawn.include_fonts_and_image_frames(&resources.with_vector_image_resources());
         Arc::new(Self {
             id: allocate_display_list_id(),
             requires_direct_replay: vector_image_records_require_direct_replay(&records),
             records,
+            force_dark: AtomicBool::new(false),
             resources: drawn,
         })
     }
@@ -72,8 +87,7 @@ impl VectorImageRecords {
             None,
             ImageFrameResourceId(frame.id()),
             ScalingMode::Bilinear,
-            CompositingAndBlendingOperator::Normal,
-            None,
+            ImageBlend::NORMAL,
             ForceDarkRole::None,
         );
         let mut resources = DisplayListResources::default();
@@ -83,6 +97,7 @@ impl VectorImageRecords {
             records: recorder.into_builder().finish().bytes,
             // A raster of the records would hold the pixels the frame holds already.
             requires_direct_replay: true,
+            force_dark: AtomicBool::new(false),
             resources,
         })
     }
@@ -93,6 +108,7 @@ impl VectorImageRecords {
             id: allocate_display_list_id(),
             records: Vec::new(),
             requires_direct_replay: false,
+            force_dark: AtomicBool::new(false),
             resources: DisplayListResources::default(),
         })
     }
@@ -100,6 +116,30 @@ impl VectorImageRecords {
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
+}
+
+/// One isolated group holding `records`, which no destination-reading operation in them can see past.
+fn records_in_isolated_group(records: &[u8], viewport_size: FloatSize) -> Vec<u8> {
+    let content_offset = size_of::<DrawIsolatedGroup>().next_multiple_of(COMMAND_ALIGNMENT);
+    let mut inline_data = vec![0; content_offset - size_of::<DrawIsolatedGroup>()];
+    inline_data.extend_from_slice(records);
+    let group = DrawIsolatedGroup {
+        // NB: The image is clipped to its viewport where it is drawn. The group's clip lies a pixel outside of it, so it
+        //     neither cuts content nor antialiases the edges of the image a second time.
+        clip_rect: FloatRect::new(-1.0, -1.0, viewport_size.width + 2.0, viewport_size.height + 2.0),
+        content: DisplayListDataSpan {
+            offset: u32::try_from(content_offset).expect("display list payload exceeds u32"),
+            size: u32::try_from(records.len()).expect("display list payload exceeds u32"),
+        },
+        mask: DisplayListDataSpan::default(),
+        filter: DisplayListDataSpan::default(),
+        opacity: 1.0,
+        compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+        mask_kind: MaskKind::Alpha,
+    };
+    let mut bytes = Vec::with_capacity(HEADER_SIZE + content_offset + records.len());
+    append_record(&mut bytes, &group, &inline_data);
+    bytes
 }
 
 // The records replay against the visual context tree of whatever tape takes them in, of which they name no node.
@@ -228,6 +268,7 @@ fn append_record_holding_vector_image_records(
                     size: growth,
                 },
                 vector_image.requires_direct_replay,
+                command.apply_force_dark && vector_image.force_dark.load(Ordering::Relaxed),
             ));
         }
     }
@@ -270,9 +311,10 @@ fn append_record_holding_vector_image_records(
             span.offset = offset_after_growth(span.offset, &growths);
             write_span(grown_payload, field_offset, span);
         }
-        if let Some((records_span, requires_direct_replay)) = vector_image_records_span {
+        if let Some((records_span, requires_direct_replay, apply_force_dark)) = vector_image_records_span {
             write_span(grown_payload, offset_of!(PaintVectorImage, records), records_span);
             grown_payload[offset_of!(PaintVectorImage, requires_direct_replay)] = u8::from(requires_direct_replay);
+            grown_payload[offset_of!(PaintVectorImage, apply_force_dark)] = u8::from(apply_force_dark);
         }
     }
     grown_header.write_ffi_bytes(&mut out[record_start..record_start + HEADER_SIZE]);
@@ -388,6 +430,7 @@ mod tests {
             recorded_size: IntSize { width: 10, height: 10 },
             records: DisplayListDataSpan::default(),
             requires_direct_replay: false,
+            apply_force_dark: false,
         }
     }
 
@@ -396,7 +439,14 @@ mod tests {
         for fill in fills {
             builder.append(fill, &[], ContextRef::default());
         }
-        VectorImageRecords::recorded(&builder.finish(), &DisplayListResources::default())
+        VectorImageRecords::recorded(
+            &builder.finish(),
+            &DisplayListResources::default(),
+            FloatSize {
+                width: 10.0,
+                height: 10.0,
+            },
+        )
     }
 
     fn triangle_clip() -> PendingInlineClip {
@@ -455,13 +505,15 @@ mod tests {
                 tile: tile_span,
                 scaling_mode: ScalingMode::Bilinear,
                 compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+                isolated_backdrop_color: None.into(),
                 repeat: Repeat { x: true, y: true },
             },
             context,
         );
         builder.begin_group_mask(&mut group);
         builder.append(&reference_to(&vector_image), &[], context);
-        let filter = builder.append_group_inline_data(&mut group, &[1, 2, 3, 4, 5]);
+        let filter_bytes = libgfx_rust::filter::Filter::blur(3.0, 3.0, None).serialize();
+        let filter = builder.append_group_inline_data(&mut group, &filter_bytes);
         let (content, mask) = (builder.group_content_span(&group), builder.group_mask_span(&group));
         builder.finish_group(
             group,
@@ -501,7 +553,7 @@ mod tests {
                 }
                 DisplayListCommandType::DrawIsolatedGroup => {
                     let command = read_command::<DrawIsolatedGroup>(payload);
-                    assert_eq!(span_bytes(payload, command.filter), &[1, 2, 3, 4, 5]);
+                    assert_eq!(span_bytes(payload, command.filter), filter_bytes);
                     filters_found += 1;
                 }
                 _ => {}
@@ -518,6 +570,34 @@ mod tests {
     }
 
     #[test]
+    fn the_records_of_an_image_blend_inside_an_isolated_group_of_their_own() {
+        let blended = FillRect {
+            compositing_and_blending_operator: CompositingAndBlendingOperator::Multiply,
+            ..fill(Color::from_rgb(255, 0, 0))
+        };
+        let vector_image = vector_image_of(&[fill(Color::from_rgb(0, 255, 0)), blended]);
+        assert!(!vector_image.requires_direct_replay);
+
+        let mut groups = Vec::new();
+        for_each_command(&vector_image.records, |header, _, payload| {
+            assert_eq!(header.command_type, DisplayListCommandType::DrawIsolatedGroup);
+            groups.push(read_command::<DrawIsolatedGroup>(payload));
+        });
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].clip_rect, FloatRect::new(-1.0, -1.0, 12.0, 12.0));
+        assert_eq!(
+            groups[0].compositing_and_blending_operator,
+            CompositingAndBlendingOperator::Normal
+        );
+
+        let vector_images = HashMap::from([(vector_image.id(), vector_image.clone())]);
+        let mut builder = DisplayListBuilder::new();
+        builder.append(&reference_to(&vector_image), &[], ContextRef::default());
+        let expanded = display_list_holding_vector_image_records(&builder.finish(), &vector_images);
+        assert_is_valid_for_the_compositor(&expanded);
+    }
+
+    #[test]
     fn the_records_of_an_image_hold_those_of_the_images_it_draws() {
         let inner = vector_image_of(&[fill(Color::from_rgb(255, 0, 0))]);
         let mut builder = DisplayListBuilder::new();
@@ -526,7 +606,14 @@ mod tests {
             vector_images: HashMap::from([(inner.id(), inner.clone())]),
             ..Default::default()
         };
-        let outer = VectorImageRecords::recorded(&builder.finish(), &resources);
+        let outer = VectorImageRecords::recorded(
+            &builder.finish(),
+            &resources,
+            FloatSize {
+                width: 10.0,
+                height: 10.0,
+            },
+        );
         assert!(outer.resources.vector_images.is_empty());
         for_each_command(&outer.records, |header, _, payload| {
             assert_eq!(header.command_type, DisplayListCommandType::PaintVectorImage);

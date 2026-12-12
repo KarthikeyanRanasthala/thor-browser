@@ -39,6 +39,8 @@ public:
     static NonnullRefPtr<CreatePromise> create(OutputState, u32 target_latency_ms, NonnullRefPtr<OutputSession>, AudioDataRequestCallback);
 
     virtual SampleSpecification sample_specification() const = 0;
+    // Describes where the stream plays, for people diagnosing playback.
+    virtual StringView name() const = 0;
 
     virtual ~PlaybackStream() = default;
 
@@ -56,8 +58,9 @@ public:
 
     virtual NonnullRefPtr<Core::ThreadedPromise<void>> set_volume(double volume) = 0;
 
-    // Runs once, on the creating thread, when the output device can no longer play this stream.
-    Function<void()> on_output_lost;
+    // Unlike the control functions, this must be called on the creating thread, where the callback runs once when the
+    // output device can no longer play this stream. Streams whose device is never lost may drop it.
+    virtual void set_on_output_lost(Function<void()>) = 0;
 };
 
 }

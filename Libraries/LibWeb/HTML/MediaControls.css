@@ -1,4 +1,6 @@
 .container {
+    all: initial;
+
     --accent-color: #9d7cf2;
     --dark-accent-color: #8a64e5;
     --light-accent-color: #e0d4ff;
@@ -6,8 +8,12 @@
     --track-color: rgb(20, 20, 20);
     --panel-color: rgb(38, 38, 38);
 
+    display: block;
     overflow: hidden;
-    text-align: left;
+    direction: ltr;
+    visibility: inherit;
+    pointer-events: inherit;
+    cursor: inherit;
 }
 
 .container.video {
@@ -373,4 +379,85 @@
     width: 36px;
     height: 36px;
     margin-left: 4px;
+}
+
+.statistics {
+    display: none;
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    max-width: calc(100% - 32px);
+    max-height: calc(100% - 32px);
+    overflow: auto;
+    min-width: 200px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.7);
+    color: white;
+    font: 11px monospace;
+    line-height: 1.35;
+    pointer-events: auto;
+}
+
+.container.statistics-shown > .statistics {
+    display: block;
+}
+
+.statistics-buttons {
+    position: absolute;
+    top: 6px;
+    right: 8px;
+    display: flex;
+    gap: 4px;
+}
+
+.statistics-buttons > button {
+    padding: 1px 6px;
+    border: 1px solid rgba(255, 255, 255, 0.5);
+    border-radius: 4px;
+    background: transparent;
+    color: white;
+    font: inherit;
+    cursor: pointer;
+}
+
+.statistics-buttons > button:hover {
+    background: rgba(255, 255, 255, 0.2);
+}
+
+.statistics-section + .statistics-section {
+    margin-top: 4px;
+}
+
+.statistics-title {
+    font-weight: bold;
+}
+
+.statistics-row {
+    display: flex;
+    gap: 6px;
+    padding-left: 8px;
+}
+
+.statistics-group-title {
+    padding-left: 8px;
+    font-weight: bold;
+}
+
+.statistics-group > .statistics-row {
+    padding-left: 16px;
+}
+
+.statistics-label {
+    flex: none;
+    color: rgba(255, 255, 255, 0.7);
+}
+
+.statistics-label::after {
+    content: ":";
+}
+
+.statistics-value {
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
 }

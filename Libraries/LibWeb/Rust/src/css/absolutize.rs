@@ -14,6 +14,8 @@
 
 // Style value data allocations are thread-confined, like style_value.rs.
 
+use crate::css::style::engine_calls::with_engine;
+use crate::css::style::tree::StyleNodeID;
 use crate::css::style_value::{
     BackgroundSizePayload, BorderImageSlicePayload, BorderRadiusPayload, BorderRadiusRectPayload, ColorFunctionPayload,
     ColorMixPayload, ConicGradientPayload, ContentPayload, CounterDefinitionsPayload, CounterStyleSystemPayload,
@@ -23,6 +25,7 @@ use crate::css::style_value::{
     ScrollbarColorPayload, ShadowPayload, StyleValueBox, TransformationPayload, UrlPayload,
 };
 use crate::css::style_value_arc::StyleValueArc;
+use crate::render_state::{BegunRead, DocumentHost};
 use std::cell::Cell;
 
 #[cfg(test)]
@@ -1322,13 +1325,19 @@ fn absolutize_basic_shape(
                 let y = resolve_coordinate(y, &mut changed)?;
                 absolutized_points.push(crate::css::style_value::RetainedShapePoint::from_retained_values(x, y));
             }
+            // A polygon's rounding radius.
+            let radius = if v0.optional_data().is_some() {
+                resolve(v0, &mut changed)?
+            } else {
+                v0.clone_retained()
+            };
             if !changed {
                 return Some(Absolutized::Unchanged);
             }
             Some(Absolutized::Changed(retain_new(StyleValueData::BasicShape {
                 shape: OwnedBasicShapeData::new(BasicShapeData {
                     kind: *kind,
-                    v0: v0.clone_retained(),
+                    v0: radius,
                     v1: v1.clone_retained(),
                     v2: v2.clone_retained(),
                     v3: v3.clone_retained(),
@@ -2393,8 +2402,21 @@ pub(crate) fn absolutize(value: &StyleValueData, context: &AbsolutizationContext
         // A resolvable contrast-color computes to its picked foreground color; otherwise the
         // inner color absolutizes in place.
         StyleValueData::ContrastColor { color, .. } => {
-            let input = color_resolution_input(context);
-            if let Some(resolved) = to_color(value, &input) {
+            let mut changed = false;
+            let color = absolutize_child(color, context, &mut changed)?;
+            let rebuilt = StyleValueData::ContrastColor {
+                color_base: ColorBase {
+                    has_color_type: false,
+                    color_type: 0,
+                    color_syntax: COLOR_SYNTAX_MODERN,
+                },
+                color,
+            };
+            // NB: Other properties than color keep currentcolor unresolved until the element's own color is
+            //     available, so that an element that inherits the value picks the contrast to its own currentcolor.
+            if !(context.current_color.is_none() && value_depends_on_current_color(&rebuilt))
+                && let Some(resolved) = to_color(&rebuilt, &color_resolution_input(context))
+            {
                 return Some(Absolutized::Changed(retain_new(rgb_color_function(
                     f64::from(resolved.r),
                     f64::from(resolved.g),
@@ -2403,19 +2425,7 @@ pub(crate) fn absolutize(value: &StyleValueData, context: &AbsolutizationContext
                     COLOR_SYNTAX_MODERN,
                 ))));
             }
-            let mut changed = false;
-            let color = absolutize_child(color, context, &mut changed)?;
-            rebuild!(
-                changed,
-                StyleValueData::ContrastColor {
-                    color_base: ColorBase {
-                        has_color_type: false,
-                        color_type: 0,
-                        color_syntax: COLOR_SYNTAX_MODERN,
-                    },
-                    color,
-                }
-            )
+            rebuild!(changed, rebuilt)
         }
 
         // https://drafts.csswg.org/css-color-5/#funcdef-light-dark
@@ -2468,8 +2478,12 @@ pub struct FfiElementFacts {
     pub fill_container_bases: unsafe extern "C" fn(*const core::ffi::c_void, u8, *mut core::ffi::c_void),
     /// Writes the element's sibling count and index. False when there is no element.
     pub tree_counting: unsafe extern "C" fn(*const core::ffi::c_void, &mut u64, &mut u64) -> bool,
-    /// Draws the random base value of a random caching key. False when there is no element.
-    pub random_base_value: unsafe extern "C" fn(*const core::ffi::c_void, *const u16, usize, bool, &mut f64) -> bool,
+    /// The host of the element's document and the read the host began, which the random base values are drawn in, or
+    /// null without an element.
+    pub document_host: *const DocumentHost,
+    pub read: *const BegunRead,
+    /// The element's style node, or 0 for none.
+    pub style_node: u32,
 }
 
 impl FfiElementFacts {
@@ -2483,18 +2497,16 @@ impl FfiElementFacts {
             .then_some((sibling_count, sibling_index))
     }
 
+    /// https://drafts.csswg.org/css-values-5/#random-caching
+    /// The random base value of a random caching key, drawn now if it was not before, or none without an element. A key
+    /// names the element by its style node, and a pseudo-element's by its element's.
     pub(crate) fn random_base_value(&self, name: &[u16], element_shared: bool) -> Option<f64> {
-        let mut value = 0.0;
-        unsafe {
-            (self.random_base_value)(
-                self.callback_context,
-                name.as_ptr(),
-                name.len(),
-                element_shared,
-                &mut value,
-            )
-        }
-        .then_some(value)
+        // SAFETY: C++ lends the host and its read for as long as the facts.
+        let (host, read) = unsafe { (self.document_host.as_ref()?, self.read.as_ref()?) };
+        let node = StyleNodeID::from_raw(self.style_node);
+        Some(with_engine(read, host, |engine| {
+            engine.ensure_random_base_value(node, name, element_shared)
+        }))
     }
 }
 

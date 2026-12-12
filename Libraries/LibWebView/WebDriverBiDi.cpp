@@ -13,6 +13,7 @@
 #include <AK/Time.h>
 #include <AK/WeakPtr.h>
 #include <LibCore/EventLoop.h>
+#include <LibFetch/WebDriver/BiDiNetwork.h>
 #include <LibRequests/RequestTimingInfo.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/CanonicalNavigable.h>
@@ -120,6 +121,15 @@ WebDriverBiDi::~WebDriverBiDi()
 {
     s_the = nullptr;
 
+    // https://w3c.github.io/webdriver-bidi/#cleanup-the-session
+    // 3. For each request id → (request, phase, response) in session's blocked request map:
+    //    1. Resume with "continue request", request id and (response, "incomplete").
+    for (auto& [id, blocked] : m_blocked_network_requests) {
+        if (auto fetch = blocked.fetch.strong_ref())
+            fetch->owner().resolve_network_interception(blocked.interception, Web::Fetch::Engine::ContinueFetch {}, {});
+    }
+    update_ui_process_network_activity_observers({});
+
     // NB: Web content runs no WebDriver BiDi steps once the session is gone.
     if (m_session_state.is_active) {
         WebContentClient::for_each_client([&](WebContentClient& client) {
@@ -197,6 +207,7 @@ void WebDriverBiDi::push_session_state()
         push_session_state_for_client(client);
         return IterationDecision::Continue;
     });
+    update_ui_process_network_activity_observers(m_session_state);
 }
 
 void WebDriverBiDi::set_enabled_events(Vector<String> const& event_names, HashMap<String, Optional<Vector<String>>> event_contexts)
@@ -224,7 +235,7 @@ String WebDriverBiDi::navigable_id(CanonicalNavigable const& navigable)
 
 static bool is_top_level_traversable_of_a_window(ViewImplementation const& view)
 {
-    return !view.owner_view_id().has_value() && view.has_traversable() && !view.handle().is_empty();
+    return view.is_exposed_to_webdriver() && view.has_traversable() && !view.handle().is_empty();
 }
 
 static Vector<CanonicalTraversable&> all_top_level_traversables()
@@ -456,21 +467,6 @@ void WebDriverBiDi::fail_navigations_of(Function<bool(Web::HTML::CrossProcessId)
     }
 }
 
-static RefPtr<CanonicalNavigation> navigation_with_id(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id)
-{
-    auto* traversable = CanonicalTraversable::traversable_containing(navigable_id);
-    if (!traversable)
-        return nullptr;
-    RefPtr<CanonicalNavigation> navigation;
-    traversable->for_each_in_inclusive_subtree([&](CanonicalNavigable& navigable) {
-        if (navigable.id() != navigable_id)
-            return IterationDecision::Continue;
-        navigation = navigable.navigation_with_id(navigation_id);
-        return IterationDecision::Break;
-    });
-    return navigation;
-}
-
 static bool navigable_exists(Web::HTML::CrossProcessId navigable_id)
 {
     return CanonicalTraversable::traversable_containing(navigable_id) != nullptr;
@@ -481,14 +477,30 @@ void WebDriverBiDi::remove_state_of_removed_navigables()
 {
     fail_navigations_of([](auto navigable_id) { return !navigable_exists(navigable_id); });
 
-    m_blocked_network_requests.remove_all_matching([](auto const&, auto const& request) { return !request.page->is_open() || !navigable_exists(request.navigable_id); });
+    continue_blocked_network_requests_matching([](auto const& request) { return !navigable_exists(request.navigable_id); });
     m_destroyed_navigables.remove_all_matching([](auto navigable_id) { return !navigable_exists(navigable_id); });
     m_closing_traversable_infos.remove_all_matching([](auto navigable_id, auto const&) { return !navigable_exists(navigable_id); });
 }
 
+// NB: A blocked request that leaves the map without a command goes on.
+void WebDriverBiDi::continue_blocked_network_requests_matching(Function<bool(BlockedNetworkRequest const&)> const& matches)
+{
+    Vector<BlockedNetworkRequest> continued;
+    m_blocked_network_requests.remove_all_matching([&](auto const&, auto const& blocked) {
+        if (!matches(blocked))
+            return false;
+        continued.append(blocked);
+        return true;
+    });
+    for (auto const& blocked : continued) {
+        if (auto fetch = blocked.fetch.strong_ref())
+            fetch->owner().resolve_network_interception(blocked.interception, Web::Fetch::Engine::ContinueFetch {}, {});
+    }
+}
+
 void WebDriverBiDi::top_level_traversable_did_crash(CanonicalTraversable const& traversable)
 {
-    m_blocked_network_requests.remove_all_matching([&](auto const&, auto const& request) { return CanonicalTraversable::traversable_containing(request.navigable_id) == &traversable; });
+    continue_blocked_network_requests_matching([&](auto const& request) { return CanonicalTraversable::traversable_containing(request.navigable_id) == &traversable; });
     fail_navigations_of([&](auto navigable_id) { return CanonicalTraversable::traversable_containing(navigable_id) == &traversable; });
 }
 
@@ -797,7 +809,7 @@ void WebDriverBiDi::did_receive_navigation_event(WebContentPage& page, Web::HTML
     }
 }
 
-void WebDriverBiDi::download_response_finished(
+void WebDriverBiDi::navigation_response_finished(
     String const& context, JsonObject const& metadata, u64 decoded_body_size,
     Requests::RequestTimingInfo const* timing_info,
     Optional<StringView> error)
@@ -880,7 +892,9 @@ void WebDriverBiDi::did_receive_event(WebContentPage& page, Web::HTML::CrossProc
     // NB: A process hosting web content only reports on the navigables it hosts, and only the events that run there.
     //     The realms of a closing traversable's navigables are destroyed after the navigables are removed, and they
     //     are reported for the traversable instead.
-    auto navigable = page.hosted_navigable(navigable_id);
+    // NB: A process that populates a document for a navigable holds the body of the navigation's response, and reports
+    //     when the body ends, which can be before the document is activated.
+    auto navigable = name.starts_with_bytes("network."sv) ? page.hosted_or_populating_navigable(navigable_id) : page.hosted_navigable(navigable_id);
     if (!navigable.has_value() && name == "script.realmDestroyed"sv)
         navigable = page.traversable();
     if (!navigable.has_value())
@@ -891,11 +905,8 @@ void WebDriverBiDi::did_receive_event(WebContentPage& page, Web::HTML::CrossProc
         "script.message"sv,
         "script.realmCreated"sv,
         "script.realmDestroyed"sv,
-        "network.beforeRequestSent"sv,
-        "network.responseStarted"sv,
         "network.responseCompleted"sv,
         "network.fetchError"sv,
-        "network.authRequired"sv,
     });
     if (!any_of(content_events, [&](auto event_name) { return event_name == name; }))
         return;
@@ -915,23 +926,7 @@ void WebDriverBiDi::did_receive_event(WebContentPage& page, Web::HTML::CrossProc
         set_context(params.as_object());
     }
 
-    if (name.starts_with_bytes("network."sv)) {
-        if (auto request = params.as_object().get_object("request"sv); request.has_value()) {
-            if (auto id = request->get_string("request"sv); id.has_value()) {
-                auto existing = m_blocked_network_requests.find(*id);
-                if (existing != m_blocked_network_requests.end() && existing->value.page != &page)
-                    return;
-                if (params.as_object().get_bool("isBlocked"sv).value_or(false)) {
-                    auto url = request->get_string("url"sv).map([](auto const& url) { return URL::Parser::basic_parse(url); }).value_or({});
-                    auto navigation_id = params.as_object().get_string("navigation"sv).map([](auto const& id) { return Utf16String::from_utf8(id); });
-                    m_blocked_network_requests.set(*id, { page, navigable_id, m_next_network_interception_generation++, move(url), move(navigation_id) });
-                } else if (name.is_one_of("network.responseCompleted"sv, "network.fetchError"sv))
-                    m_blocked_network_requests.remove(*id);
-            }
-        }
-    }
-    // NB: Route bookkeeping also runs for events whose subscription changed while they were in flight.
-    //     WebDriver buffers the log events that no subscription enables.
+    // NB: WebDriver buffers the log events that no subscription enables.
     if (!is_event_enabled(name) && name != "log.entryAdded"sv)
         return;
     emit_event_for_navigable(name, move(params), *navigable);
@@ -1091,46 +1086,50 @@ void WebDriverBiDi::run_command(u64 command_id, String const& method, JsonValue 
         if (!m_network)
             m_network = make<WebDriverBiDiNetwork>();
         if (method.is_one_of("network.continueRequest"sv, "network.continueResponse"sv, "network.provideResponse"sv, "network.continueWithAuth"sv, "network.failRequest"sv)) {
+            // https://w3c.github.io/webdriver-bidi/#command-network-continueRequest
+            // https://w3c.github.io/webdriver-bidi/#command-network-continueResponse
+            // https://w3c.github.io/webdriver-bidi/#command-network-provideResponse
+            // https://w3c.github.io/webdriver-bidi/#command-network-continueWithAuth
+            // https://w3c.github.io/webdriver-bidi/#command-network-failRequest
             auto validation = Web::WebDriver::Network::validate_interception_parameters(method, params);
             if (validation.is_error()) {
                 on_complete(validation.release_error());
                 return;
             }
+
+            // 1. Let blocked requests be session's blocked request map.
+            // 2. Let request id be command parameters["request"].
             auto id = params.get_string("request"sv).release_value();
-            if (auto blocked = m_blocked_network_requests.get(id); blocked.has_value() && blocked->page->routed_connection()) {
-                auto content_command_id = m_next_content_command_id++;
-                // NB: The process running a navigation's request reports the response that WebDriver provides for it with
-                //     a body of its own. The process also reports which navigation the request belongs to, so the
-                //     navigation's loader takes such a body only for the request's URL and with the bytes WebDriver gave.
-                WeakPtr<NavigationLoader> provided_response_loader;
-                if (method == "network.provideResponse"sv && blocked->url.has_value() && blocked->navigation_id.has_value()) {
-                    if (auto navigation = navigation_with_id(blocked->navigable_id, *blocked->navigation_id); navigation) {
-                        auto overrides = Web::WebDriver::Network::deserialize_interception_overrides(method, params);
-                        if (auto loader = navigation->loader(); loader && !overrides.is_error()) {
-                            auto provided = loader->set_response_provided_by_webdriver(NavigationLoader::ResponseProvidedByWebDriver {
-                                .url = *blocked->url,
-                                .body = overrides.release_value().body.value_or({}),
-                                .command_id = content_command_id,
-                            });
-                            if (provided)
-                                provided_response_loader = loader->make_weak_ptr();
-                        }
-                    }
-                }
-                m_pending_content_commands.set(content_command_id, [id, content_command_id, generation = blocked->generation, provided_response_loader, on_complete = move(on_complete)](Web::WebDriver::Response response) mutable {
-                    if (!response.is_error()) {
-                        if (auto* bidi = WebDriverBiDi::the()) {
-                            if (auto current = bidi->m_blocked_network_requests.get(id); current.has_value() && current->generation == generation)
-                                bidi->m_blocked_network_requests.remove(id);
-                        }
-                    } else if (auto loader = provided_response_loader.strong_ref()) {
-                        loader->withdraw_response_provided_by_webdriver(content_command_id);
-                    }
-                    on_complete(move(response));
-                });
-                blocked->page->view().run_webdriver_bidi_content_command(*blocked->page, content_command_id, blocked->navigable_id, method, params);
+
+            // 3. If blocked requests does not contain request id then return error with error code no such request.
+            auto no_such_request = [] { return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchRequest, "Blocked request not found"sv); };
+            auto blocked = m_blocked_network_requests.get(id);
+            if (!blocked.has_value()) {
+                on_complete(no_such_request());
                 return;
             }
+
+            // 4. Let (request, phase, response) be blocked requests[request id].
+            auto decision = Web::WebDriver::BiDi::network_decision_for_command(method, params, blocked->phase);
+            if (decision.is_error()) {
+                on_complete(decision.release_error());
+                return;
+            }
+            auto fetch = blocked->fetch.strong_ref();
+            auto interception = blocked->interception;
+            m_blocked_network_requests.remove(id);
+            if (!fetch) {
+                on_complete(no_such_request());
+                return;
+            }
+            // NB: A fetch may have stopped before the answer reaches it, which its process has yet to report.
+            fetch->owner().resolve_network_interception(interception, decision.release_value(), [on_complete, no_such_request](bool was_taken) {
+                if (was_taken)
+                    on_complete(JsonValue {});
+                else
+                    on_complete(no_such_request());
+            });
+            return;
         }
         auto result = m_network->run_command(method, params, [](String const& id) -> ErrorOr<void, Web::WebDriver::Error> {
             TRY(get_a_top_level_traversable(id));
@@ -1426,7 +1425,7 @@ static ErrorOr<Optional<StringView>, Web::WebDriver::Error> get_wait_condition(J
 }
 
 // https://w3c.github.io/webdriver-bidi/#await-a-navigation
-void WebDriverBiDi::await_a_navigation(CanonicalNavigable& navigable, URL::URL url, WaitCondition wait_condition, LocalFileAccess local_file_access, CommandResult on_complete)
+void WebDriverBiDi::await_a_navigation(CanonicalNavigable& navigable, URL::URL url, WaitCondition wait_condition, CommandResult on_complete)
 {
     // 1. Let navigation id be the string representation of a UUID based on truly random, or pseudo-random numbers.
     // 2. Navigate navigable with resource request, and using navigable's active document as the source Document, with
@@ -1471,11 +1470,11 @@ void WebDriverBiDi::await_a_navigation(CanonicalNavigable& navigable, URL::URL u
 
     if (navigable.is_top_level_traversable()) {
         if (auto view = static_cast<CanonicalTraversable&>(navigable).view(); view.has_value()) {
-            view->load(move(navigation), move(local_file_access));
+            view->load(move(navigation));
             return;
         }
     }
-    navigable.begin_navigation(move(navigation), {}, move(local_file_access));
+    navigable.begin_navigation(move(navigation));
 }
 
 void WebDriverBiDi::await_navigation_completion(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, WaitCondition wait_condition, CommandResult on_complete)
@@ -1549,7 +1548,7 @@ void WebDriverBiDi::browsing_context_navigate(JsonObject const& params, CommandR
 
     // 11. Let request be a new request whose URL is url record.
     // 12. Return the result of await a navigation with navigable, request and wait condition.
-    await_a_navigation(*navigable, url_record.release_value(), wait_condition, UserSelectedLocalFile {}, move(on_complete));
+    await_a_navigation(*navigable, url_record.release_value(), wait_condition, move(on_complete));
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-reload
@@ -1586,10 +1585,7 @@ void WebDriverBiDi::browsing_context_reload(JsonObject const& params, CommandRes
     //     id is passed through the history job to the replacement document.
     // NB: A child navigable is navigated to the URL of its active document, which replaces its session history entry.
     if (!navigable->is_top_level_traversable()) {
-        LocalFileAccess local_file_access;
-        if (auto const& root = navigable->active_document().local_file_root(); root.has_value())
-            local_file_access = Vector { *root };
-        await_a_navigation(*navigable, navigable->active_document_url(), wait_condition, move(local_file_access), move(on_complete));
+        await_a_navigation(*navigable, navigable->active_document_url(), wait_condition, move(on_complete));
         return;
     }
 

@@ -8,8 +8,9 @@
 
 use super::*;
 use crate::css_pixels::{CssPixelPoint, CssPixels};
-use crate::visual_context::RectMapping;
+use crate::visual_context::{RectMapping, VisualContextTree};
 use libgfx_rust::{CornerRadii, FloatPoint, FloatRect, FloatSize, IntPoint, IntRect};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -67,6 +68,7 @@ pub enum NestedContextRegions {
 }
 
 // Where a wheel or the pointer over the content of a nested context lands in it.
+#[derive(Clone, Copy)]
 pub struct NestedContextHit {
     pub child_context_id: CompositorContextId,
     // Relative to the origin of the nested context's content box, in the device pixels of the containing context.
@@ -93,7 +95,7 @@ pub struct CachedWheelHitTestTarget {
     pub paint_order_index: u32,
 }
 
-pub struct CachedMainThreadWheelEventTarget {
+pub struct CachedWheelEventRegion {
     pub context: ContextRef,
     pub rect: FloatRect,
     pub viewport_rect: Option<FloatRect>,
@@ -101,12 +103,6 @@ pub struct CachedMainThreadWheelEventTarget {
 
 pub struct CachedNestedContextWheelRegion {
     pub region: NestedContextWheelRegion,
-    pub viewport_rect: Option<FloatRect>,
-}
-
-pub struct CachedBlockingWheelEventTarget {
-    pub context: ContextRef,
-    pub rect: FloatRect,
     pub viewport_rect: Option<FloatRect>,
 }
 
@@ -121,11 +117,11 @@ pub enum ScrollChaining {
 pub struct AsyncScrollTree {
     state: AsyncScrollingState,
     cached_wheel_hit_test_targets: Vec<CachedWheelHitTestTarget>,
-    cached_main_thread_wheel_event_targets: Vec<CachedMainThreadWheelEventTarget>,
+    cached_main_thread_wheel_event_targets: Vec<CachedWheelEventRegion>,
     cached_nested_context_wheel_regions: Vec<CachedNestedContextWheelRegion>,
-    cached_blocking_wheel_event_targets: Vec<CachedBlockingWheelEventTarget>,
+    cached_blocking_wheel_event_targets: Vec<CachedWheelEventRegion>,
     visual_context_tree_structural_epoch: Option<u64>,
-    scroll_state_snapshot: ScrollStateSnapshot,
+    cached_viewport_rects_are_stale: bool,
 }
 
 struct NestedContextWheelRegionHit<'a> {
@@ -149,8 +145,14 @@ impl AsyncScrollTree {
     pub fn has_nested_contexts(&self) -> bool {
         !self.state.nested_context_wheel_regions.is_empty()
     }
-    pub fn has_wheel_hit_test_targets_for(&self, visual_context_tree: &AccumulatedVisualContextTree) -> bool {
-        self.visual_context_tree_structural_epoch == Some(visual_context_tree.structural_epoch())
+    pub fn has_wheel_hit_test_targets_for(&self, visual_context_tree: &Arc<VisualContextTree>) -> bool {
+        self.visual_context_tree_structural_epoch == Some(visual_context_tree.structural_epoch)
+    }
+    pub fn mark_cached_viewport_rects_stale(&mut self) {
+        self.cached_viewport_rects_are_stale = true;
+    }
+    pub fn cached_viewport_rects_are_stale(&self) -> bool {
+        self.cached_viewport_rects_are_stale
     }
 
     pub fn set_state(&mut self, state: AsyncScrollingState) {
@@ -160,6 +162,7 @@ impl AsyncScrollTree {
         self.cached_nested_context_wheel_regions.clear();
         self.cached_blocking_wheel_event_targets.clear();
         self.visual_context_tree_structural_epoch = None;
+        self.cached_viewport_rects_are_stale = false;
     }
 
     pub fn state(&self) -> &AsyncScrollingState {
@@ -212,13 +215,14 @@ impl AsyncScrollTree {
         &self,
         scroll_node_index: SpatialNodeIndex,
         delta: FloatPoint,
+        scroll_state_snapshot: &ScrollStateSnapshot,
         in_flight_destination_for: &dyn Fn(AsyncScrollNodeStableID) -> Option<FloatPoint>,
     ) -> WheelHitTestResult {
         let can_take_step = |node: &AsyncScrollNode| {
             let in_flight_destination = in_flight_destination_for(node.stable_node_id);
             Self::can_scroll_node_from_offset_by_delta(
                 node,
-                in_flight_destination.unwrap_or(Self::scroll_offset_for_scroll_node(node, &self.scroll_state_snapshot)),
+                in_flight_destination.unwrap_or(Self::scroll_offset_for_scroll_node(node, scroll_state_snapshot)),
                 delta,
             )
         };
@@ -366,13 +370,7 @@ impl AsyncScrollTree {
         None
     }
 
-    fn apply_scroll_delta_to_node(
-        &self,
-        node: &AsyncScrollNode,
-        delta: FloatPoint,
-        scroll_state_snapshot: &mut ScrollStateSnapshot,
-    ) -> FloatPoint {
-        let old_scroll_offset = Self::scroll_offset_for_scroll_node(node, scroll_state_snapshot);
+    fn scroll_offset_of_node_moved_by_delta(node: &AsyncScrollNode, from: FloatPoint, delta: FloatPoint) -> FloatPoint {
         let wheel_scrollable_delta = FloatPoint {
             x: if node.can_be_wheel_scrolled_horizontally {
                 delta.x
@@ -385,35 +383,17 @@ impl AsyncScrollTree {
                 0.0
             },
         };
-        let new_scroll_offset = Self::clamp_scroll_offset_to_node(node, old_scroll_offset + wheel_scrollable_delta);
-        if new_scroll_offset == old_scroll_offset {
-            return delta;
-        }
-        scroll_state_snapshot.set_device_offset_for_index(
-            node.scroll_node_index,
-            FloatPoint {
-                x: -new_scroll_offset.x,
-                y: -new_scroll_offset.y,
-            },
-        );
-        let consumed_delta = FloatPoint {
-            x: new_scroll_offset.x - old_scroll_offset.x,
-            y: new_scroll_offset.y - old_scroll_offset.y,
-        };
-        FloatPoint {
-            x: delta.x - consumed_delta.x,
-            y: delta.y - consumed_delta.y,
-        }
+        Self::clamp_scroll_offset_to_node(node, from + wheel_scrollable_delta)
     }
 
-    pub fn apply_scroll_delta(
-        &mut self,
+    // The scroller a delta moves, of the given one and those it passes the delta on to, and where it moves it.
+    pub fn scroll_destination_for_delta(
+        &self,
         mut scroll_node_index: SpatialNodeIndex,
         delta: FloatPoint,
-        visual_context_tree: &AccumulatedVisualContextTree,
-        scroll_state_snapshot: &mut ScrollStateSnapshot,
+        scroll_state_snapshot: &ScrollStateSnapshot,
         scroll_chaining: ScrollChaining,
-    ) -> Option<AsyncScrollOffset> {
+    ) -> Option<(SpatialNodeIndex, FloatPoint)> {
         // The compositor can advance only the scroll offsets it owns in this snapshot. Hit testing already selects an
         // ancestor when the target cannot scroll in the wheel direction at all, so once a node moves it consumes the event.
         for _ in 0..self.state.scroll_nodes.len() {
@@ -423,19 +403,10 @@ impl AsyncScrollTree {
             let Some(node) = self.scroll_node_for_index(scroll_node_index) else {
                 break;
             };
-            let remaining_delta = self.apply_scroll_delta_to_node(node, delta, scroll_state_snapshot);
-            if remaining_delta != delta {
-                resolve_sticky_offsets(visual_context_tree, scroll_state_snapshot);
-                return Some(AsyncScrollOffset {
-                    stable_node_id: node.stable_node_id,
-                    compositor_scroll_offset: Self::scroll_offset_for_scroll_node(node, scroll_state_snapshot),
-                    unadopted_scroll_delta: delta - remaining_delta,
-                    last_relative_scroll_delta: FloatPoint::default(),
-                    visual_viewport_scale: None,
-                    applied_scroll_request_id: 0,
-                    user_input_scroll_count: 0,
-                    context_user_input_scroll_count: 0,
-                });
+            let scroll_offset = Self::scroll_offset_for_scroll_node(node, scroll_state_snapshot);
+            let destination = Self::scroll_offset_of_node_moved_by_delta(node, scroll_offset, delta);
+            if destination != scroll_offset {
+                return Some((scroll_node_index, destination));
             }
             if scroll_chaining == ScrollChaining::None {
                 break;
@@ -464,19 +435,7 @@ impl AsyncScrollTree {
             let node = self.scroll_node_for_index(scroll_node_index)?;
             let start_offset = in_flight_destination_for(node.stable_node_id)
                 .unwrap_or(Self::scroll_offset_for_scroll_node(node, scroll_state_snapshot));
-            let wheel_scrollable_delta = FloatPoint {
-                x: if node.can_be_wheel_scrolled_horizontally {
-                    delta.x
-                } else {
-                    0.0
-                },
-                y: if node.can_be_wheel_scrolled_vertically {
-                    delta.y
-                } else {
-                    0.0
-                },
-            };
-            let destination_offset = Self::clamp_scroll_offset_to_node(node, start_offset + wheel_scrollable_delta);
+            let destination_offset = Self::scroll_offset_of_node_moved_by_delta(node, start_offset, delta);
             if destination_offset != start_offset {
                 return Some(WheelScrollTarget {
                     stable_node_id: node.stable_node_id,
@@ -496,7 +455,7 @@ impl AsyncScrollTree {
     pub fn rebuild_wheel_hit_test_targets(
         &mut self,
         display_list: Option<&DisplayList>,
-        visual_context_tree: Option<&AccumulatedVisualContextTree>,
+        visual_context_tree: Option<&Arc<VisualContextTree>>,
         scroll_state_snapshot: &ScrollStateSnapshot,
     ) {
         self.cached_wheel_hit_test_targets.clear();
@@ -504,15 +463,15 @@ impl AsyncScrollTree {
         self.cached_nested_context_wheel_regions.clear();
         self.cached_blocking_wheel_event_targets.clear();
         self.visual_context_tree_structural_epoch = None;
-        self.scroll_state_snapshot = scroll_state_snapshot.clone();
+        self.cached_viewport_rects_are_stale = false;
         let (Some(display_list), Some(visual_context_tree)) = (display_list, visual_context_tree) else {
             return;
         };
         assert_eq!(
             display_list.compatible_visual_context_tree_structural_epoch(),
-            visual_context_tree.structural_epoch()
+            visual_context_tree.structural_epoch
         );
-        self.visual_context_tree_structural_epoch = Some(visual_context_tree.structural_epoch());
+        self.visual_context_tree_structural_epoch = Some(visual_context_tree.structural_epoch);
         let context_is_valid = |context| visual_context_tree.context_is_valid(context);
         let spatial_context_has_visual_animation =
             visual_context_tree.spatial_nodes_in_subtrees_of_transform_animations();
@@ -555,7 +514,7 @@ impl AsyncScrollTree {
                 continue;
             }
             self.cached_main_thread_wheel_event_targets
-                .push(CachedMainThreadWheelEventTarget {
+                .push(CachedWheelEventRegion {
                     context: region.context,
                     rect: region.rect,
                     viewport_rect: viewport_rect_for_context(region.context, region.rect),
@@ -575,16 +534,15 @@ impl AsyncScrollTree {
         }
         for region in &self.state.blocking_wheel_event_regions {
             // Keep invalid blockers so hit testing fails closed when their extent cannot be determined.
-            self.cached_blocking_wheel_event_targets
-                .push(CachedBlockingWheelEventTarget {
-                    context: region.context,
-                    rect: region.rect,
-                    viewport_rect: if context_is_valid(region.context) {
-                        viewport_rect_for_context(region.context, region.rect)
-                    } else {
-                        None
-                    },
-                });
+            self.cached_blocking_wheel_event_targets.push(CachedWheelEventRegion {
+                context: region.context,
+                rect: region.rect,
+                viewport_rect: if context_is_valid(region.context) {
+                    viewport_rect_for_context(region.context, region.rect)
+                } else {
+                    None
+                },
+            });
         }
     }
 }
@@ -615,10 +573,8 @@ impl AsyncScrollTree {
         scroll_node_index: SpatialNodeIndex,
         scroll_state_snapshot: &ScrollStateSnapshot,
     ) -> Option<FloatPoint> {
-        if let Some(node) = self.scroll_node_for_index(scroll_node_index) {
-            return Some(Self::scroll_offset_for_scroll_node(node, scroll_state_snapshot));
-        }
-        None
+        self.scroll_node_for_index(scroll_node_index)
+            .map(|node| Self::scroll_offset_for_scroll_node(node, scroll_state_snapshot))
     }
 
     pub fn css_pixels_from_device_offset(&self, device_offset: FloatPoint) -> CssPixelPoint {
@@ -653,26 +609,25 @@ impl AsyncScrollTree {
     }
 
     pub fn viewport_scroll_node_index(&self) -> Option<SpatialNodeIndex> {
-        for node in &self.state.scroll_nodes {
-            if node.is_viewport {
-                return Some(node.scroll_node_index);
-            }
-        }
-        None
+        self.state
+            .scroll_nodes
+            .iter()
+            .find(|node| node.is_viewport)
+            .map(|node| node.scroll_node_index)
     }
 
     pub fn scroll_node_index_for_stable_id(&self, stable_node_id: AsyncScrollNodeStableID) -> Option<SpatialNodeIndex> {
-        if let Some(node) = self.scroll_node_for_stable_id(stable_node_id) {
-            return Some(node.scroll_node_index);
-        }
-        None
+        self.scroll_node_for_stable_id(stable_node_id)
+            .map(|node| node.scroll_node_index)
     }
 
     pub fn blocks_wheel_event_at_position(
         &self,
-        visual_context_tree: &AccumulatedVisualContextTree,
+        visual_context_tree: &Arc<VisualContextTree>,
+        scroll_state_snapshot: &ScrollStateSnapshot,
         position: FloatPoint,
     ) -> bool {
+        assert!(!self.cached_viewport_rects_are_stale);
         if self.state.has_blocking_wheel_event_region_covering_viewport
             || !self.has_wheel_hit_test_targets_for(visual_context_tree)
         {
@@ -685,10 +640,10 @@ impl AsyncScrollTree {
             if target.viewport_rect.is_some_and(|rect| !rect.contains_point(position)) {
                 continue;
             }
-            let position_in_context = visual_context_tree.transform_point_for_hit_test(
+            let position_in_context = scroll_state_snapshot.transform_point_for_hit_test(
+                visual_context_tree,
                 target.context,
                 position,
-                &self.scroll_state_snapshot,
                 ClipBehavior::Respect,
             );
             if position_in_context.is_some_and(|point| target.rect.contains_point(point)) {
@@ -700,9 +655,11 @@ impl AsyncScrollTree {
 
     pub fn main_thread_wheel_event_region_contains(
         &self,
-        visual_context_tree: &AccumulatedVisualContextTree,
+        visual_context_tree: &Arc<VisualContextTree>,
+        scroll_state_snapshot: &ScrollStateSnapshot,
         position: FloatPoint,
     ) -> bool {
+        assert!(!self.cached_viewport_rects_are_stale);
         for target in &self.cached_main_thread_wheel_event_targets {
             if target.viewport_rect.is_some_and(|rect| !rect.contains_point(position)) {
                 continue;
@@ -710,10 +667,10 @@ impl AsyncScrollTree {
             if !visual_context_tree.context_is_valid(target.context) {
                 continue;
             }
-            let position_in_context = visual_context_tree.transform_point_for_hit_test(
+            let position_in_context = scroll_state_snapshot.transform_point_for_hit_test(
+                visual_context_tree,
                 target.context,
                 position,
-                &self.scroll_state_snapshot,
                 ClipBehavior::Respect,
             );
             if position_in_context.is_some_and(|point| target.rect.contains_point(point)) {
@@ -725,9 +682,11 @@ impl AsyncScrollTree {
 
     fn topmost_nested_context_wheel_region_at(
         &self,
-        visual_context_tree: &AccumulatedVisualContextTree,
+        visual_context_tree: &Arc<VisualContextTree>,
+        scroll_state_snapshot: &ScrollStateSnapshot,
         position: FloatPoint,
     ) -> Option<NestedContextWheelRegionHit<'_>> {
+        assert!(!self.cached_viewport_rects_are_stale);
         for cached_region in self.cached_nested_context_wheel_regions.iter().rev() {
             let region = &cached_region.region;
             if cached_region
@@ -739,10 +698,10 @@ impl AsyncScrollTree {
             if !visual_context_tree.context_is_valid(region.context) {
                 continue;
             }
-            let position_in_context = visual_context_tree.transform_point_for_hit_test(
+            let position_in_context = scroll_state_snapshot.transform_point_for_hit_test(
+                visual_context_tree,
                 region.context,
                 position,
-                &self.scroll_state_snapshot,
                 ClipBehavior::Respect,
             );
             if let Some(point) = position_in_context
@@ -781,15 +740,20 @@ impl AsyncScrollTree {
     // The nested context whose content is the topmost thing taking pointer input at the position, if any.
     pub fn nested_context_at(
         &self,
-        visual_context_tree: &AccumulatedVisualContextTree,
+        visual_context_tree: &Arc<VisualContextTree>,
+        scroll_state_snapshot: &ScrollStateSnapshot,
         position: FloatPoint,
     ) -> Option<NestedContextHit> {
-        if self.visual_context_tree_structural_epoch != Some(visual_context_tree.structural_epoch()) {
+        if self.visual_context_tree_structural_epoch != Some(visual_context_tree.structural_epoch) {
             return None;
         }
-        let hit = self.topmost_nested_context_wheel_region_at(visual_context_tree, position)?;
-        if self.is_covered_by_hit_test_target_painted_after(hit.region.paint_order_index, visual_context_tree, position)
-        {
+        let hit = self.topmost_nested_context_wheel_region_at(visual_context_tree, scroll_state_snapshot, position)?;
+        if self.is_covered_by_hit_test_target_painted_after(
+            hit.region.paint_order_index,
+            visual_context_tree,
+            scroll_state_snapshot,
+            position,
+        ) {
             return None;
         }
         Some(nested_context_hit_in_region(hit.region, hit.position_in_context))
@@ -798,16 +762,17 @@ impl AsyncScrollTree {
     // As above, unless the main thread takes the wheel events at the position.
     pub fn nested_context_for_wheel_at(
         &self,
-        visual_context_tree: &AccumulatedVisualContextTree,
+        visual_context_tree: &Arc<VisualContextTree>,
+        scroll_state_snapshot: &ScrollStateSnapshot,
         position: FloatPoint,
     ) -> Option<NestedContextHit> {
-        if self.visual_context_tree_structural_epoch != Some(visual_context_tree.structural_epoch()) {
+        if self.visual_context_tree_structural_epoch != Some(visual_context_tree.structural_epoch) {
             return None;
         }
-        if self.main_thread_wheel_event_region_contains(visual_context_tree, position) {
+        if self.main_thread_wheel_event_region_contains(visual_context_tree, scroll_state_snapshot, position) {
             return None;
         }
-        self.nested_context_at(visual_context_tree, position)
+        self.nested_context_at(visual_context_tree, scroll_state_snapshot, position)
     }
 
     // Where the position lands in the content of the nested context, even outside of that content and its clips, as
@@ -815,10 +780,11 @@ impl AsyncScrollTree {
     pub fn position_in_content_of_nested_context(
         &self,
         child_context_id: CompositorContextId,
-        visual_context_tree: &AccumulatedVisualContextTree,
+        visual_context_tree: &Arc<VisualContextTree>,
+        scroll_state_snapshot: &ScrollStateSnapshot,
         position: FloatPoint,
     ) -> Option<NestedContextHit> {
-        if self.visual_context_tree_structural_epoch != Some(visual_context_tree.structural_epoch()) {
+        if self.visual_context_tree_structural_epoch != Some(visual_context_tree.structural_epoch) {
             return None;
         }
         for cached_region in self.cached_nested_context_wheel_regions.iter().rev() {
@@ -829,10 +795,10 @@ impl AsyncScrollTree {
             if !visual_context_tree.context_is_valid(region.context) {
                 return None;
             }
-            let position_in_context = visual_context_tree.transform_point_for_hit_test(
+            let position_in_context = scroll_state_snapshot.transform_point_for_hit_test(
+                visual_context_tree,
                 region.context,
                 position,
-                &self.scroll_state_snapshot,
                 ClipBehavior::Ignore,
             )?;
             return Some(nested_context_hit_in_region(region, position_in_context));
@@ -846,9 +812,10 @@ impl AsyncScrollTree {
         child_context_id: CompositorContextId,
         position_in_nested_context: FloatPoint,
         nested_context_viewport_size: FloatSize,
-        visual_context_tree: &AccumulatedVisualContextTree,
+        visual_context_tree: &Arc<VisualContextTree>,
+        scroll_state_snapshot: &ScrollStateSnapshot,
     ) -> Option<FloatPoint> {
-        if self.visual_context_tree_structural_epoch != Some(visual_context_tree.structural_epoch())
+        if self.visual_context_tree_structural_epoch != Some(visual_context_tree.structural_epoch)
             || nested_context_viewport_size.is_empty()
         {
             return None;
@@ -871,10 +838,10 @@ impl AsyncScrollTree {
                 y: region.rect.y,
             } + position_in_content_box;
             let point_in_context = FloatRect::new(location.x, location.y, 0.0, 0.0);
-            let result = visual_context_tree.transform_rect_to_viewport(
+            let result = scroll_state_snapshot.transform_rect_to_viewport(
+                visual_context_tree,
                 region.context.spatial,
                 point_in_context,
-                &self.scroll_state_snapshot,
                 IncludeVisualViewportTransform::Yes,
             );
             return Some(FloatPoint {
@@ -885,16 +852,19 @@ impl AsyncScrollTree {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn hit_test_scroll_node_for_wheel(
         &self,
-        visual_context_tree: &AccumulatedVisualContextTree,
+        visual_context_tree: &Arc<VisualContextTree>,
+        scroll_state_snapshot: &ScrollStateSnapshot,
         position: FloatPoint,
         delta: FloatPoint,
         in_flight_destination_for: &dyn Fn(AsyncScrollNodeStableID) -> Option<FloatPoint>,
         wheel_step_dispatch: WheelStepDispatch,
         nested_context_regions: NestedContextRegions,
     ) -> WheelHitTestResult {
-        if self.visual_context_tree_structural_epoch != Some(visual_context_tree.structural_epoch()) {
+        assert!(!self.cached_viewport_rects_are_stale);
+        if self.visual_context_tree_structural_epoch != Some(visual_context_tree.structural_epoch) {
             return WheelHitTestResult {
                 outcome: WheelHitTestOutcome::HitTestTargetsOfAnotherVisualContextTree,
                 ..Default::default()
@@ -909,7 +879,9 @@ impl AsyncScrollTree {
                 ..Default::default()
             };
         }
-        if page_has_yet_to_see_the_step && self.main_thread_wheel_event_region_contains(visual_context_tree, position) {
+        if page_has_yet_to_see_the_step
+            && self.main_thread_wheel_event_region_contains(visual_context_tree, scroll_state_snapshot, position)
+        {
             return WheelHitTestResult {
                 outcome: WheelHitTestOutcome::BlockedByMainThreadRegion,
                 ..Default::default()
@@ -917,7 +889,7 @@ impl AsyncScrollTree {
         }
         if nested_context_regions == NestedContextRegions::LeaveToMainThread
             && self
-                .topmost_nested_context_wheel_region_at(visual_context_tree, position)
+                .topmost_nested_context_wheel_region_at(visual_context_tree, scroll_state_snapshot, position)
                 .is_some()
         {
             return WheelHitTestResult {
@@ -925,7 +897,9 @@ impl AsyncScrollTree {
                 ..Default::default()
             };
         }
-        if page_has_yet_to_see_the_step && self.blocks_wheel_event_at_position(visual_context_tree, position) {
+        if page_has_yet_to_see_the_step
+            && self.blocks_wheel_event_at_position(visual_context_tree, scroll_state_snapshot, position)
+        {
             return WheelHitTestResult {
                 outcome: WheelHitTestOutcome::BlockedByWheelEventRegion,
                 ..Default::default()
@@ -938,10 +912,10 @@ impl AsyncScrollTree {
             if !context_is_valid(target.context) {
                 continue;
             }
-            let position_in_context = visual_context_tree.transform_point_for_hit_test(
+            let position_in_context = scroll_state_snapshot.transform_point_for_hit_test(
+                visual_context_tree,
                 target.context,
                 position,
-                &self.scroll_state_snapshot,
                 ClipBehavior::Respect,
             );
             if !position_in_context.is_some_and(|point| wheel_hit_test_target_contains_point(target, point)) {
@@ -953,7 +927,12 @@ impl AsyncScrollTree {
                     ..Default::default()
                 };
             };
-            return self.hit_test_result_for_scroll_node(index, delta, in_flight_destination_for);
+            return self.hit_test_result_for_scroll_node(
+                index,
+                delta,
+                scroll_state_snapshot,
+                in_flight_destination_for,
+            );
         }
         let Some(index_of_viewport_scroll_node) = self.viewport_scroll_node_index() else {
             return WheelHitTestResult {
@@ -968,27 +947,34 @@ impl AsyncScrollTree {
                 ..Default::default()
             };
         }
-        self.hit_test_result_for_scroll_node(index_of_viewport_scroll_node, delta, in_flight_destination_for)
+        self.hit_test_result_for_scroll_node(
+            index_of_viewport_scroll_node,
+            delta,
+            scroll_state_snapshot,
+            in_flight_destination_for,
+        )
     }
 
     // Leaves out what only a compositor holding a gesture decides: whether a step continues a latched gesture, which
     // scroller fingers at its edge stretch, and whether a zoomed page pans its visual viewport.
     pub fn route_first_wheel_step(
         &self,
-        admission: WheelRoutingAdmission,
-        visual_context_tree: &AccumulatedVisualContextTree,
+        routing_refusal: Option<InputRoutingDecision>,
+        visual_context_tree: &Arc<VisualContextTree>,
+        scroll_state_snapshot: &ScrollStateSnapshot,
         position: FloatPoint,
         delta: FloatPoint,
         nested_context_regions: NestedContextRegions,
     ) -> FirstWheelStepRoute {
-        if admission != WheelRoutingAdmission::Accepted {
+        if let Some(decision) = routing_refusal {
             return FirstWheelStepRoute {
-                decision: input_routing_decision_for_wheel_step_not_admitted_by(admission),
+                decision,
                 scroller: None,
             };
         }
         let scroll_target = self.hit_test_scroll_node_for_wheel(
             visual_context_tree,
+            scroll_state_snapshot,
             position,
             delta,
             &|_| None,
@@ -1012,10 +998,12 @@ impl AsyncScrollTree {
     pub fn is_covered_by_hit_test_target_painted_after(
         &self,
         paint_order_index: u32,
-        visual_context_tree: &AccumulatedVisualContextTree,
+        visual_context_tree: &Arc<VisualContextTree>,
+        scroll_state_snapshot: &ScrollStateSnapshot,
         position: FloatPoint,
     ) -> bool {
-        if self.visual_context_tree_structural_epoch != Some(visual_context_tree.structural_epoch()) {
+        assert!(!self.cached_viewport_rects_are_stale);
+        if self.visual_context_tree_structural_epoch != Some(visual_context_tree.structural_epoch) {
             return true;
         }
         for target in self.cached_wheel_hit_test_targets.iter().rev() {
@@ -1028,10 +1016,10 @@ impl AsyncScrollTree {
             if !visual_context_tree.context_is_valid(target.context) {
                 continue;
             }
-            let position_in_context = visual_context_tree.transform_point_for_hit_test(
+            let position_in_context = scroll_state_snapshot.transform_point_for_hit_test(
+                visual_context_tree,
                 target.context,
                 position,
-                &self.scroll_state_snapshot,
                 ClipBehavior::Respect,
             );
             if position_in_context.is_some_and(|point| wheel_hit_test_target_contains_point(target, point)) {
@@ -1082,20 +1070,16 @@ impl AsyncScrollTree {
     }
 
     pub fn set_scroll_offset(
-        &mut self,
+        &self,
         scroll_node_index: SpatialNodeIndex,
         scroll_offset: FloatPoint,
-        visual_context_tree: &AccumulatedVisualContextTree,
         scroll_state_snapshot: &mut ScrollStateSnapshot,
     ) -> Option<FloatPoint> {
         let node = self.scroll_node_for_index(scroll_node_index)?;
-        let new_scroll_offset =
-            self.set_scroll_offset_leaving_sticky_offsets_unresolved(node, scroll_offset, scroll_state_snapshot);
-        resolve_sticky_offsets(visual_context_tree, scroll_state_snapshot);
-        Some(new_scroll_offset)
+        Some(self.set_scroll_offset_of_node(node, scroll_offset, scroll_state_snapshot))
     }
 
-    pub fn set_scroll_offset_leaving_sticky_offsets_unresolved(
+    pub fn set_scroll_offset_of_node(
         &self,
         node: &AsyncScrollNode,
         scroll_offset: FloatPoint,

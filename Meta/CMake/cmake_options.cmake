@@ -19,6 +19,7 @@ else()
     set(js_jit_default OFF)
 endif()
 option(ENABLE_JS_JIT "Enable the optimizing JIT for JavaScript" ${js_jit_default})
+option(ENABLE_VAAPI "Decode video through VA-API on Linux, which needs libva's headers to build" ON)
 
 set(LADYBIRD_CACHE_DIR "${PROJECT_BINARY_DIR}/../caches" CACHE PATH "Location of shared cache of downloaded files")
 option(ENABLE_NETWORK_DOWNLOADS "Allow downloads of required files. If OFF, required files must already be present in LADYBIRD_CACHE_DIR" ON)
@@ -54,15 +55,21 @@ if (NOT LADYBIRD_ENABLE_UPDATE_CHECK)
 endif()
 option(LADYBIRD_GENERATE_DSYM "Generate dSYM bundles for binaries and libraries (macOS only)" OFF)
 option(LADYBIRD_GENERATE_SYMBOL_FILES "Build with debug info and write the symbols of the installed executables to separate files" OFF)
-if (LADYBIRD_GENERATE_SYMBOL_FILES AND MSVC)
-    message(FATAL_ERROR "LADYBIRD_GENERATE_SYMBOL_FILES is not supported with MSVC-style toolchains")
-endif()
 option(LADYBIRD_BASELINE_CPU_TARGET "Use a common CPU baseline for portable binaries and ccache sharing" OFF)
+
+set(LADYBIRD_BROWSER_NAME "Ladybird" CACHE STRING "Name of the browser built around the Ladybird engine")
+if (LADYBIRD_BROWSER_NAME STREQUAL "")
+    set(LADYBIRD_BROWSER_NAME "Ladybird")
+endif()
 
 set(LADYBIRD_VERSION "" CACHE STRING "Version of a release, such as 2026.46.0")
 set(LADYBIRD_BROWSER_VERSION "${PROJECT_VERSION}")
+
+# Development builds have a bundle identifier of their own, so that macOS does not take them for copies of the release.
+set(LADYBIRD_BUNDLE_IDENTIFIER "org.ladybird.Ladybird.Development")
 if (NOT LADYBIRD_VERSION STREQUAL "")
     set(LADYBIRD_BROWSER_VERSION "${LADYBIRD_VERSION}")
+    set(LADYBIRD_BUNDLE_IDENTIFIER "org.ladybird.Ladybird")
 endif()
 
 # The stage of development that releases are in, if any, such as Alpha or Beta.

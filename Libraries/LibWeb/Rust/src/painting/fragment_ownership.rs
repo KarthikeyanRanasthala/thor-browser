@@ -152,7 +152,6 @@ pub(crate) fn compute_fragment_ownership_for_block(
     layout_arena: &impl PaintRead,
     block: NodeSlotId,
 ) -> Vec<(NodeSlotId, FragmentOwnershipFilter)> {
-    let pieces = layout_arena.committed_side_data(block).inline_box_pieces().to_vec();
     let mut block_filter = FragmentOwnershipFilter::everything();
 
     let mut owners: Vec<NodeSlotId> = Vec::new();
@@ -167,7 +166,7 @@ pub(crate) fn compute_fragment_ownership_for_block(
             owners.len() - 1
         };
 
-    for piece in &pieces {
+    for piece in layout_arena.committed_side_data(block).inline_box_pieces() {
         if piece.fragment_count == 0 {
             continue;
         }
@@ -177,25 +176,28 @@ pub(crate) fn compute_fragment_ownership_for_block(
         if !is_self_painting_inline(layout_arena, piece_paintable) {
             continue;
         }
-        let range = FragmentRange {
-            begin: piece.first_fragment_index,
-            end: piece.first_fragment_index + piece.fragment_count,
+        let ranges = || {
+            piece.fragment_ranges().map(|range| FragmentRange {
+                begin: range.start,
+                end: range.end,
+            })
         };
         let index = filter_index(&mut owners, &mut filters, piece_paintable);
-        filters[index].included.push(range);
+        filters[index].included.extend(ranges());
         // The nearest self-painting box above owns the surrounding content but must not paint this
         // box's subtree; content outside any such box falls to the block.
         if let Some(enclosing_owner) = nearest_self_painting_inline_box(layout_arena, piece.node) {
             let index = filter_index(&mut owners, &mut filters, enclosing_owner);
-            filters[index].excluded.push(range);
+            filters[index].excluded.extend(ranges());
         } else {
-            block_filter.excluded.push(range);
+            block_filter.excluded.extend(ranges());
         }
     }
 
     block_filter.excluded.sort_by_key(|range| range.begin);
     let mut owners_with_filters = vec![(block, block_filter)];
     for (owner, mut filter) in owners.into_iter().zip(filters) {
+        filter.included.sort_by_key(|range| range.begin);
         filter.excluded.sort_by_key(|range| range.begin);
         owners_with_filters.push((owner, filter));
     }
@@ -224,10 +226,15 @@ fn assign_for_block(layout_arena: &mut impl PaintableRowsWrite, block: NodeSlotI
     let owners_with_filters = compute_fragment_ownership_for_block(&*layout_arena, block);
     // Start every piece's box from a clean slate. A box whose filter changes paints a
     // different selection of the block's fragments.
-    let pieces = layout_arena.committed_side_data(block).inline_box_pieces().to_vec();
+    let piece_nodes: Vec<_> = layout_arena
+        .committed_side_data(block)
+        .inline_box_pieces()
+        .iter()
+        .map(|piece| piece.node)
+        .collect();
     let mut boxes_with_previous_filters = Vec::new();
-    for piece in &pieces {
-        if let Some(paintable) = piece_paintable_of(&*layout_arena, piece.node)
+    for node in piece_nodes {
+        if let Some(paintable) = piece_paintable_of(&*layout_arena, node)
             && let Some(previous) = take_previous_fragment_ownership(layout_arena, paintable)
         {
             boxes_with_previous_filters.push((paintable, previous));

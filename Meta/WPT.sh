@@ -89,8 +89,8 @@ ensure_run_dir() {
     echo "$runpath/merged"
 }
 
-LADYBIRD_BINARY=${LADYBIRD_BINARY:-"$(default_binary_path)/Ladybird"}
-WEBDRIVER_BINARY=${WEBDRIVER_BINARY:-"$(default_binary_path)/WebDriver"}
+LADYBIRD_BINARY=${LADYBIRD_BINARY:-"$(default_binary_path)/ladybird"}
+WEBDRIVER_BINARY=${WEBDRIVER_BINARY:-"$(default_binary_path)/ladybird-driver"}
 TEST_WEB_BINARY=${TEST_WEB_BINARY:-"${BUILD_DIR}/bin/test-web"}
 WPT_PROCESSES=${WPT_PROCESSES:-$(get_number_of_processing_units)}
 WPT_CERTIFICATES=(
@@ -181,8 +181,8 @@ print_help() {
           Run the Web Platform Tests in the 'css' and 'dom' directories; save the output in wptreport format to expectations.json and save screenshots to expectations.db.
       $NAME run --parallel-instances 0 --log-wptreport expectations.json --log-wptscreenshot expectations.db css dom
           Run the Web Platform Tests in the 'css' and 'dom' directories in chunked mode; save the output in wptreport format to expectations.json and save screenshots to expectations.db.
-      $NAME run --debug-process WebContent http://wpt.live/dom/historical.html
-          Run the 'dom/historical.html' test, attaching the debugger to the WebContent process when the browser is launched.
+      $NAME run --debug-process ladybird-render http://wpt.live/dom/historical.html
+          Run the 'dom/historical.html' test, attaching the debugger to the ladybird-render process when the browser is launched.
       $NAME compare expectations.log
           Run all of the Web Platform Tests comparing the results to the expectations in before.log.
       $NAME compare --log results.log expectations.log css/CSS2
@@ -191,6 +191,8 @@ print_help() {
           Import the test from https://wpt.live/html/dom/aria-attribute-reflection.html into the Ladybird test suite.
       $NAME import --force html/dom/aria-attribute-reflection.html
           Import the test from https://wpt.live/html/dom/aria-attribute-reflection.html into the Ladybird test suite, redownloading any files that already exist.
+      $NAME import --extra-resource service-worker/resources/empty-worker.js service-workers/idlharness.https.any.html
+          Import the test from https://wpt.live/service-workers/idlharness.https.any.html, with a script it loads through a URL the importer cannot find.
       $NAME list-tests css/CSS2 dom
           Show a list of all tests in the 'css/CSS2' and 'dom' directories.
 EOF
@@ -811,13 +813,13 @@ if [[ "$CMD" =~ ^(update|clean|run|serve|bisect|compare|import|list-tests)$ ]]; 
           bisect_wpt "${@}"
           ;;
         import)
-            while [[ "$1" =~ ^--(force|wpt-base-url)$ ]]; do
-                if [ "$1" = "--wpt-base-url" ]; then
+            while [[ "$1" =~ ^--(force|wpt-base-url|extra-resource)$ ]]; do
+                if [ "$1" = "--wpt-base-url" ] || [ "$1" = "--extra-resource" ]; then
                     if [ -z "$2" ]; then
-                        echo "Missing argument for --wpt-base-url"
+                        echo "Missing argument for $1"
                         usage
                     fi
-                    IMPORT_ARGS+=( "--wpt-base-url=$2" )
+                    IMPORT_ARGS+=( "$1=$2" )
                     shift
                 else
                     IMPORT_ARGS+=( "$1" )

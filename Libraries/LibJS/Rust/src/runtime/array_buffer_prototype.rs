@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::{HandledByHost, Vm};
@@ -44,7 +44,7 @@ fn this_array_buffer(vm: &Vm) -> ThrowCompletionOr<Gc<ArrayBuffer>> {
 
 impl ArrayBufferPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ArrayBufferPrototype> {
-        realm.create_object(vm, |_| ArrayBufferPrototype {
+        realm.create_prototype_object(vm, |_| ArrayBufferPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,

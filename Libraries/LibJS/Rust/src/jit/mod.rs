@@ -20,6 +20,7 @@ pub mod entry_table;
 pub mod executable_memory;
 pub mod feedback_dump;
 pub mod helper_calls;
+pub mod hints;
 pub mod intrinsics;
 pub mod runtime_info;
 pub mod snapshot;
@@ -35,11 +36,12 @@ use core::ptr::NonNull;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::bytecode::executable::Executable;
 use crate::gc::defer_gc::{DeferGc, Deferred};
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::gc_ref_cell::ref_cell_for_trace;
+use crate::gc::visitor::Visitor;
 use crate::interpreter::dispatch_tables::DispatchTable;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
@@ -173,6 +175,9 @@ pub struct JitState {
     codes_detached_in_collection: RefCell<DetachedJitCode>,
     /// Whether code that is detached now goes into `codes_detached_in_collection`.
     defers_code_drops: Cell<bool>,
+    /// Whether the collection in progress patches the code once it is over (see
+    /// `relocate_code_once_collection_is_over()`).
+    relocates_code: Cell<bool>,
     /// With the "stress-invalidate" option, how many more tier-up checks happen before the next invalidation.
     stress_invalidation_countdown: Cell<u32>,
     /// With the "coverage" option, how often each coverage key was counted.
@@ -211,6 +216,8 @@ pub struct JitState {
     next_code_id: Cell<u64>,
     /// Whether an object with the `[[IsHTMLDDA]]` internal slot was ever made.
     pub(crate) htmldda_objects_exist: Cell<bool>,
+    /// What the hints did, unless the "no-hints" option is given (see `hints`).
+    pub(crate) hint_stats: hints::HintStats,
 }
 
 impl JitState {
@@ -235,6 +242,9 @@ impl JitState {
         if options.stress_exits != 0 {
             stress_exit_countdown.set(stress_random.between(1, options.stress_exits));
         }
+        if options.uses_hints() {
+            hints::note_hints_are_used();
+        }
         Self {
             options,
             stress_random,
@@ -242,6 +252,7 @@ impl JitState {
             held_compile_results: RefCell::default(),
             codes_detached_in_collection: RefCell::default(),
             defers_code_drops: Cell::new(false),
+            relocates_code: Cell::new(false),
             stress_invalidation_countdown,
             coverage: RefCell::default(),
             warming_up_dispatch_table,
@@ -260,6 +271,7 @@ impl JitState {
             dependents: dependencies::Dependents::default(),
             next_code_id: Cell::new(1),
             htmldda_objects_exist: Cell::new(false),
+            hint_stats: hints::HintStats::default(),
         }
     }
 
@@ -345,6 +357,20 @@ impl JitState {
             .then_some(&self.codes_detached_in_collection)
     }
 
+    /// Has the code of every executable patched where it holds cells that the collection in progress moves (see
+    /// `JitCode::relocate()`), and the dependents keyed by where their cells are now (see `Dependents::rekey()`), once
+    /// it is over and before any other post-GC task can run JS or invalidate dependents.
+    pub(crate) fn relocate_code_once_collection_is_over(&self, vm: &Vm) {
+        if self.relocates_code.replace(true) {
+            return;
+        }
+        // SAFETY: The VM outlives its heap, whose collections run the task.
+        unsafe {
+            vm.heap()
+                .enqueue_post_move_task(relocate_code, core::ptr::from_ref(vm).cast_mut().cast());
+        }
+    }
+
     /// Has the code detached until the returned guard goes away kept until the collection in progress is over, for
     /// the sweep callback of a collection that may still rewrite slots in the code.
     pub(crate) fn defer_code_drops_until_collection_is_over<'a>(&'a self, vm: &Vm) -> CodeDropDeferral<'a> {
@@ -389,6 +415,15 @@ impl JitState {
         }
     }
 
+    /// With the "hint-stats" option, prints what the JIT hints did in one line to stderr (see
+    /// `hints::print_stats()`). VMs do this when they go away, and `js` does it after running a script, as it never
+    /// destroys its VM. Other processes that keep their VM until they exit print only at evictions.
+    pub fn print_hint_stats(&self) {
+        if self.options.hint_stats {
+            hints::print_stats(self, "exit");
+        }
+    }
+
     fn write_coverage(&self, directory: &str) {
         static WRITTEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         let number = WRITTEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -403,7 +438,7 @@ impl JitState {
         let _ = std::fs::create_dir_all(directory);
         let path = format!("{directory}/coverage-{}-{number}.json", std::process::id());
         if let Err(error) = std::fs::write(&path, json) {
-            eprintln!("LIBJS_JIT: Could not write {path}: {error}");
+            ak::warnln!("LIBJS_JIT: Could not write {path}: {error}");
         }
     }
 
@@ -531,12 +566,14 @@ impl JitState {
 impl Drop for JitState {
     fn drop(&mut self) {
         self.flush_coverage();
+        self.print_hint_stats();
     }
 }
 
 unsafe impl Trace for JitState {
-    fn trace(&self, visitor: &mut Visitor) {
-        for job in self.jobs.borrow().values() {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        // SAFETY: Nothing writes the jobs while a collection traces them.
+        for job in unsafe { ref_cell_for_trace(&self.jobs) }.values() {
             job.trace(visitor);
         }
     }
@@ -570,6 +607,28 @@ impl Drop for CodeDropDeferral<'_> {
     fn drop(&mut self) {
         self.0.defers_code_drops.set(false);
     }
+}
+
+/// How JIT code of `vm` encodes cells (see `libjs_jit::relocation`).
+fn cell_encoding(vm: &Vm) -> libjs_jit::relocation::CellEncoding {
+    libjs_jit::relocation::CellEncoding {
+        heap_region_base: vm.head.heap_region_base.get() as u64,
+        value_offset_mask: crate::build_configuration::HEAP_REGION_OFFSET_MASK,
+        value_is_cell_pattern: libjs_abi::value::SHIFTED_IS_CELL_PATTERN,
+    }
+}
+
+unsafe extern "C" fn relocate_code(context: *mut c_void) {
+    // SAFETY: The task was enqueued with the VM as its context.
+    let vm = unsafe { &*context.cast::<Vm>() };
+    vm.jit.relocates_code.set(false);
+    vm.jit.dependents.rekey();
+    let encoding = cell_encoding(vm);
+    vm.for_each_executable(|executable| {
+        if let Some(code) = executable.jit_code(vm) {
+            code.relocate(encoding);
+        }
+    });
 }
 
 unsafe extern "C" fn drop_codes_detached_in_collection(context: *mut c_void) {

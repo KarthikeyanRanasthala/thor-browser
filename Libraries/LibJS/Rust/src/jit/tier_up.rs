@@ -9,6 +9,8 @@
 use core::ops::ControlFlow;
 use core::ptr::NonNull;
 
+use libjs_jit::CompileFailure;
+
 use super::allocation::SampleSlots;
 use super::code::{CompileState, FRUITLESS_LOOP_CHECKS_AFTER_INSTALL, JitCode, SnapshotExecutable};
 use super::compile_queue::{CompileResult, Compiled};
@@ -22,6 +24,7 @@ use crate::gc::defer_gc::DeferGc;
 use crate::interpreter::vm::Vm;
 use crate::jit::InterpreterTier;
 use crate::jit::options::Options;
+use crate::jit_hints::RefusalReason;
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::execution_context::ScriptOrModule;
 use crate::layout::function_object::EcmascriptFunctionObject;
@@ -136,9 +139,6 @@ const MAX_COMPILED_BYTECODE_SIZE: usize = 256 * 1024;
 
 /// What to compile the running frame's executable for, if it should be compiled at all.
 fn code_to_compile(vm: &Vm) -> Option<CompileTarget> {
-    if vm.debugging_enabled() {
-        return None;
-    }
     if vm.current_executable().bytecode().len() > MAX_COMPILED_BYTECODE_SIZE {
         return None;
     }
@@ -168,9 +168,10 @@ fn runs_builtin(vm: &Vm) -> bool {
 }
 
 /// Makes the executable's frames run in the interpreter for good.
-pub fn refuse_jit_compile(vm: &Vm, executable: &Executable) {
+pub fn refuse_jit_compile(vm: &Vm, executable: &Executable, reason: RefusalReason) {
     if executable.jit_compile_state() != CompileState::Refused {
         vm.jit.count_coverage("refuse");
+        super::hints::note_refused(vm, executable, reason);
     }
     executable.set_jit_compile_state(CompileState::Refused);
     executable.head.tier_up_budget.set(i32::MAX);
@@ -203,7 +204,7 @@ pub fn finish_top_level_code(vm: &Vm, executable: &Executable) {
     if executable.jit_compile_state() == CompileState::Discarding {
         executable.refuse_jit_compile_once_detached();
     } else {
-        refuse_jit_compile(vm, executable);
+        refuse_jit_compile(vm, executable, RefusalReason::TopLevelCodeFinished);
     }
 }
 
@@ -239,7 +240,7 @@ pub fn on_budget_exhausted(vm: &Vm, pc: u32, is_loop: bool) {
     // A warm executable starts collecting feedback, and the tier-up threshold counts from here, unless the JIT would
     // never compile it.
     if executable.interpreter_tier() == InterpreterTier::WarmingUp {
-        if options.enabled && !vm.debugging_enabled() && code_to_compile(vm).is_none() {
+        if options.enabled && code_to_compile(vm).is_none() {
             if runs_builtin(vm) {
                 // NB: Builtins written in JavaScript are never compiled on their own, but code that calls them
                 //     inlines them, and needs their feedback.
@@ -248,11 +249,12 @@ pub fn on_budget_exhausted(vm: &Vm, pc: u32, is_loop: bool) {
                 executable.set_interpreter_tier(InterpreterTier::Profiling);
                 return;
             }
-            refuse_jit_compile(vm, &executable);
+            refuse_jit_compile(vm, &executable, RefusalReason::NeverCompiled);
             return;
         }
         executable.set_interpreter_tier(InterpreterTier::Profiling);
         executable.head.tier_up_budget.set(initial_tier_up_budget(&vm.jit));
+        super::hints::note_warmed_up(vm, &executable);
         return;
     }
 
@@ -262,12 +264,12 @@ pub fn on_budget_exhausted(vm: &Vm, pc: u32, is_loop: bool) {
     if options.dump_feedback && !executable.has_dumped_feedback() {
         executable.set_has_dumped_feedback();
         if let Some(description) = super::feedback_dump::describe_feedback(&executable) {
-            eprintln!("{description}");
+            ak::warnln!("{description}");
         }
     }
 
     if !options.enabled {
-        executable.head.tier_up_budget.set(initial_tier_up_budget(&vm.jit));
+        super::hints::replace_profiling_budget(&executable, initial_tier_up_budget(&vm.jit));
         return;
     }
 
@@ -297,8 +299,14 @@ pub fn on_budget_exhausted(vm: &Vm, pc: u32, is_loop: bool) {
             return;
         }
     }
+    // NB: A debugger keeps code from being compiled while it is attached, which says nothing about the code: it compiles
+    //     at a later check, once the debugger detached.
+    if vm.debugging_enabled() {
+        super::hints::replace_profiling_budget(&executable, initial_tier_up_budget(&vm.jit));
+        return;
+    }
     let Some(code) = code_to_compile(vm) else {
-        refuse_jit_compile(vm, &executable);
+        refuse_jit_compile(vm, &executable, RefusalReason::NeverCompiled);
         return;
     };
     if let Some(function) = code.function() {
@@ -313,26 +321,17 @@ pub fn on_budget_exhausted(vm: &Vm, pc: u32, is_loop: bool) {
 /// `asm_helper_tier_up_check`: the interpreter calls this when the running frame's executable has used up its tier-up
 /// budget, with the pc shifted left by one and the low bit set for a loop back edge (rather than a function entry). At
 /// a loop back edge, the running frame may continue in JIT code. Returns 0 to continue interpreting, 1 to continue
-/// interpreting the running execution context at its program counter (after JIT code ran, or with other handlers),
+/// interpreting the running execution context at its program counter after JIT code ran,
 /// and -1 to leave the interpreter.
 pub fn tier_up_check(vm: &Vm, encoded_pc: u64) -> i64 {
     let pc = (encoded_pc >> 1) as u32;
     let is_loop = encoded_pc & 1 != 0;
-    let frame = vm.running_execution_context().expect("a frame is running");
-    let tier = vm.current_executable().interpreter_tier();
     on_budget_exhausted(vm, pc, is_loop);
     if !is_loop {
         return 0;
     }
-
+    let frame = vm.running_execution_context().expect("a frame is running");
     let Some(result) = super::entry_exit::enter_jit_code_at_loop(vm, frame, pc) else {
-        // NB: A frame that loops on in the interpreter switches to the handlers of the executable's new tier, so that
-        //     the loop collects feedback and can continue in JIT code later. The back edge instruction runs again from
-        //     the start; it has no effects before counting.
-        if vm.current_executable().interpreter_tier() != tier {
-            vm.running_execution_context_ref().program_counter.set(pc);
-            return 1;
-        }
         return 0;
     };
     super::entry_exit::control_after_entry(vm, result)
@@ -363,7 +362,9 @@ fn install(
         .embedded_cells()
         .map(|cell| {
             // SAFETY: The snapshot kept every cell it captured alive, and the code embeds only those.
-            unsafe { Gc::from_non_null(NonNull::new(cell.0 as *mut CellHeader).expect("embedded cells are not null")) }
+            unsafe {
+                Gc::from_non_null(NonNull::new(cell.address() as *mut CellHeader).expect("embedded cells are not null"))
+            }
         })
         .collect();
     let id = vm.jit.next_code_id();
@@ -394,6 +395,7 @@ fn install(
     //     code before. Those frames keep counting, so that they continue in the code at its on-stack replacement
     //     entry rather than run in the interpreter until they return.
     executable.install_jit_code(vm, code, compile_wait_budget(&vm.jit.options), defer_gc);
+    super::hints::note_installed(vm, &executable);
 }
 
 type SnapshotExecutables = Vec<SnapshotExecutable>;
@@ -419,12 +421,19 @@ fn finish_compile(
                 vm.jit.count_coverage(format_args!("compile-failure.{reason}"));
             }
             if options.dump_ir || options.dump_passes || options.dump_asm {
-                eprintln!(
+                ak::warnln!(
                     "LIBJS_JIT: Not compiling {}: {failure:?}",
                     super::describe_executable(&executable)
                 );
             }
-            refuse_jit_compile(vm, &executable);
+            // NB: A compile that runs out of room may not with what another run inlines and speculates on.
+            let reason = match failure {
+                CompileFailure::InvalidBytecode { .. }
+                | CompileFailure::UnsupportedInstruction { .. }
+                | CompileFailure::MissingRuntimeHelper { .. } => RefusalReason::Unsupported,
+                CompileFailure::CodeGeneration | CompileFailure::TooLarge => RefusalReason::CompileTooLarge,
+            };
+            refuse_jit_compile(vm, &executable, reason);
             return;
         }
     };
@@ -433,7 +442,7 @@ fn finish_compile(
         vm.jit.count_coverage(key);
     }
     if let Some(dump) = compiled.dump() {
-        eprintln!("JIT code for {}:\n{dump}", super::describe_executable(&executable));
+        ak::warnln!("JIT code for {}:\n{dump}", super::describe_executable(&executable));
     }
     if let Some(memory) = memory {
         install(
@@ -448,7 +457,8 @@ fn finish_compile(
     }
     if executable.jit_compile_state() != CompileState::Installed {
         executable.set_jit_compile_state(CompileState::None);
-        executable.head.tier_up_budget.set(recompile_budget(&vm.jit));
+        super::hints::note_not_installed(&executable);
+        super::hints::replace_profiling_budget(&executable, recompile_budget(&vm.jit));
     }
 }
 
@@ -462,6 +472,7 @@ fn compile(
     sync: bool,
 ) {
     assert_eq!(executable.jit_compile_state(), CompileState::None);
+    super::hints::note_compile_started(&executable);
     executable.set_jit_compile_state(CompileState::Queued);
 
     // NB: Asking the realm watches its intrinsics anew with new sets where the old ones fired, which allocates, so it
@@ -550,11 +561,12 @@ pub fn install_finished_compiles(vm: &Vm) {
     let Some(queue) = vm.jit.started_compile_queue() else {
         return;
     };
-    install_compile_results(
-        vm,
-        vm.jit.compile_results_to_install(queue.take_finished()),
-        &DeferGc::new(vm),
-    );
+    // Most polls find no finished jobs. Let stress-install advance its countdown on
+    // empty polls too, but only defer GC and enter the installer for actual results.
+    let results = vm.jit.compile_results_to_install(queue.take_finished());
+    if !results.is_empty() {
+        install_compile_results(vm, results, &DeferGc::new(vm));
+    }
 }
 
 /// Waits for the compile job of `executable` to finish and installs its code, and that of every other job that
@@ -605,10 +617,18 @@ fn install_compile_results(vm: &Vm, results: Vec<(u64, CompileResult)>, defer_gc
     let codes: Vec<&[u8]> = installed()
         .map(|(_, result)| &result.as_ref().expect("the compile succeeded").code[..])
         .collect();
-    let names: Vec<String> = installed()
-        .map(|(job, _)| super::describe_executable(&job.executable))
-        .collect();
-    let name_views: Vec<&str> = names.iter().map(String::as_str).collect();
+    let names: Vec<String> = if vm.jit.options.perf_map {
+        installed()
+            .map(|(job, _)| super::describe_executable(&job.executable))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let name_views: Vec<&str> = if vm.jit.options.perf_map {
+        names.iter().map(String::as_str).collect()
+    } else {
+        vec![""; codes.len()]
+    };
     let mut memories =
         ExecutableMemory::allocate(vm.jit.code_allocator(), &codes, &name_views, vm.jit.options.perf_map).into_iter();
 

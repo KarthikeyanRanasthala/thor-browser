@@ -15,15 +15,20 @@ thread-sanitizer = []
 [dependencies]
 ak = { path = "../../../AK/Rust" }
 chardetng = "1.0.0"
+encoding_rs = "0.8.44"
 foldhash = "0.2"
 hashbrown = "0.17.1"
 ladybird_allocator = { path = "../../RustAllocator", optional = true }
 libcompositing_rust = { path = "../../LibCompositing/Rust" }
 libcompress_rust = { path = "../../LibCompress/Rust" }
+libgc_api = { path = "../../LibGC/RustAPI" }
 libgfx_rust = { path = "../../LibGfx/Rust", default-features = false }
 libipc_rust = { path = "../../LibIPC/Rust" }
+libtextcodec_rust = { path = "../../LibTextCodec/Rust" }
 liburl_rust = { path = "../../LibURL/Rust", default-features = false }
+libxml_rust = { path = "../../LibXML/Rust" }
 libweb_html_tokenizer = { path = "../HTML/Parser/Rust" }
+libwebcommon_rust = { path = "../../LibWebCommon/Rust" }
 rayon = "1.12"
 rustc-demangle = "0.1"
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
@@ -31,7 +36,11 @@ smallvec = { version = "1.16.5", features = ["const_generics", "union"] }
 
 [build-dependencies]
 cbindgen = "0.29"
+ladybird_build_support = { path = "../../../Meta/RustBuildSupport" }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+
+[dev-dependencies]
+libgfx_rust = { path = "../../LibGfx/Rust", default-features = false, features = ["link-harfbuzz"] }
 
 [lints]
 workspace = true

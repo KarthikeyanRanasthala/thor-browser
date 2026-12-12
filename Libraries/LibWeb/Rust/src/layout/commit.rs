@@ -24,6 +24,9 @@ pub enum FfiCommitMessageKind {
     /// The node is the element a pseudo-element was generated for, and the pseudo-element's content
     /// or list marker shows the value of the `list-item` counter.
     ListItemCounterValueRendered,
+    /// The node is an element whose child list the tree build planned again and whose kept boxes still hold the
+    /// `list-item` counter values they had before, which a change in the list moved: none of them showed one.
+    ListItemCountersLeftStale,
     /// The node is an SVG resource, a `<mask>`, `<clipPath>` or `<pattern>`, whose content the
     /// tree build laid out under the graphics element `other_style_node` names. The resource
     /// outlives that box, so removing it has to rebuild the subtree the box sits in.
@@ -323,7 +326,7 @@ impl<'tree> Commit<'_, 'tree> {
         if holder.node.is_invalid() && !keeps_its_holder && (self.is_full_commit || !was_at_pass_level) {
             self.pass_level_links.push(node);
         }
-        if let Some(inputs) = &link.placement.abspos_layout_inputs {
+        if let Some(inputs) = link.placement.abspos_layout_inputs() {
             self.out_of_flow_boxes.push((node, inputs.clone()));
         }
         let (containing_block_fragment, line_index_offset) = holder.placement_of(link);
@@ -463,10 +466,10 @@ impl<'tree> Commit<'_, 'tree> {
         let first = fragments.first().expect("a committed box has a fragment");
         let link_with_merged_line_index;
         let link = if first.containing_block_line_index_offset != 0
-            && first.link.placement.containing_line_box_index.is_some()
+            && first.link.placement.containing_line_box_index().is_some()
         {
             let mut link = first.link.clone();
-            if let Some(index) = link.placement.containing_line_box_index.as_mut() {
+            if let Some(index) = link.placement.containing_line_box_index_mut() {
                 *index +=
                     u32::try_from(first.containing_block_line_index_offset).expect("a line box index fits in 32 bits");
             }
@@ -502,7 +505,7 @@ impl<'tree> Commit<'_, 'tree> {
                 })
             })
             .flatten();
-        if let Some(shift) = link.placement.default_scroll_shift {
+        if let Some(shift) = link.placement.default_scroll_shift() {
             self.arena_mut().set_default_scroll_shift(
                 node,
                 shift.anchor,
@@ -521,11 +524,11 @@ impl<'tree> Commit<'_, 'tree> {
                 .as_ref()
                 .is_some_and(|previous| previous.previous_fragments.len() > 1);
         let prepared_row = self.prepare_node(node, true, keeps_committed_subtree, enclosing_line_root_changes);
-        self.committed_anew.push(node);
-        if let Some(previous) = previous {
-            self.recommitted.push(previous);
-        }
         if prepared_row == PreparedRow::None {
+            self.committed_anew.push(node);
+            if let Some(previous) = previous {
+                self.recommitted.push(previous);
+            }
             self.arena_mut().gather_layout_style_snapshot_geometry(node);
             return Some(Holder {
                 node,
@@ -547,7 +550,38 @@ impl<'tree> Commit<'_, 'tree> {
             row_existed_before_this_commit,
             enclosing_line_root_changes,
         );
-        self.set_box_fragments(node, &fragments);
+        // NB: A row keeps the containing block stamped on it while that stays the containing block its link names. A
+        //     row stamped with none, because its containing block had no row yet, is stamped again.
+        if !row_existed_before_this_commit
+            || link_change.paint_order_link_inputs_changed
+            || link.placement.containing_block.is_invalid()
+            || crate::painting::paint_read::GeometryRead::paintable_data(&self.arena().paintable_rows(), node)
+                .containing_block
+                != link.placement.containing_block
+        {
+            self.committed_anew.push(node);
+        }
+        if let Some(previous) = previous {
+            let can_have_unmet_links = is_or_was_fragmented
+                || link_change.child_sequence_changed
+                || previous
+                    .previous_inline_content
+                    .as_ref()
+                    .is_some_and(|content| content.inline_boxes.boxes().next().is_some());
+            if can_have_unmet_links {
+                self.recommitted.push(previous);
+            }
+        }
+        let needs_box_fragments = !keeps_committed_subtree
+            || fragments.len() > 1
+            || fragments
+                .first()
+                .and_then(|fragment| fragment.containing_block_fragment)
+                .is_some_and(|cbf| cbf != self.arena().committed_side_data(node).containing_block_fragment)
+            || !self.arena().committed_side_data(node).box_fragments().is_empty();
+        if needs_box_fragments {
+            self.set_box_fragments(node, &fragments);
+        }
         let mut line_root_changes_for_children = enclosing_line_root_changes;
         if fragment.line_data.is_some() {
             line_root_changes_for_children = LineRootChanges::of_link(link_change);
@@ -569,7 +603,9 @@ impl<'tree> Commit<'_, 'tree> {
             ));
         }
         if keeps_committed_subtree {
-            self.arena_mut().gather_layout_style_snapshot_geometry(node);
+            if !row_existed_before_this_commit || content_size_change.is_some() {
+                self.arena_mut().gather_layout_style_snapshot_geometry(node);
+            }
             self.arena_mut().refresh_paint_order_inputs(node);
             return None;
         }
@@ -719,6 +755,21 @@ impl<'tree> Commit<'_, 'tree> {
         let change = self
             .arena()
             .with_committed_fragment_link(node, |previous_link| link.change_from(previous_link));
+        // NB: A box that position-visibility hides or shows again leaves or joins the paint tree while its row lives,
+        //     which the incremental update of the visual contexts does not follow.
+        let hidden_by_position_visibility_changed = self.arena().with_committed_fragment_link(node, |previous_link| {
+            previous_link.is_some_and(|previous_link| {
+                previous_link.placement.hidden_by_position_visibility()
+                    != link.placement.hidden_by_position_visibility()
+            })
+        });
+        if hidden_by_position_visibility_changed {
+            self.arena_mut()
+                .paintable_rows_mut()
+                .request_full_visual_context_rebuild(
+                    crate::painting::visual_context::dirty::VisualContextUpdateScope::FreshTree,
+                );
+        }
         let offset_changed = !row_existed_before_this_commit || change.offset_changed;
         // record_lines_hit_test_items() emits an EmptyEditable target only without paint
         // children. An out-of-flow child can change that eligibility without changing the
@@ -879,7 +930,7 @@ impl<'tree> Commit<'_, 'tree> {
                 false,
             );
         }
-        {
+        if !identical {
             let mut side = self.arena_mut().committed_side_data_mut(slot);
             side.containing_block_fragment = containing_block_fragment;
             side.box_fragments = (!later_fragments.is_empty()).then(|| {
@@ -932,6 +983,7 @@ impl<'tree> Commit<'_, 'tree> {
         let has_pieces = !line_data.inline_box_pieces.is_empty();
         if let Some(previous) = previous_content.as_ref()
             && !is_or_was_fragmented
+            && (has_pieces || !previous.inline_box_pieces.is_empty())
             && !std::sync::Arc::ptr_eq(previous, line_data)
         {
             for inline_box in line_data.inline_boxes_whose_pieces_only_moved_since(previous) {
@@ -954,15 +1006,21 @@ impl<'tree> Commit<'_, 'tree> {
                 !crate::painting::paint_order_plan::content_plans_same_foreground(&previous, line_data),
             )
         });
-        let previous_content = self
-            .arena_mut()
-            .committed_side_data_mut(slot)
+        let same_arc = self
+            .arena()
+            .committed_side_data(slot)
             .inline_content
-            .replace(line_data.clone());
-        if !previous_content
             .as_ref()
-            .is_some_and(|previous| std::sync::Arc::ptr_eq(previous, line_data))
-        {
+            .is_some_and(|previous| std::sync::Arc::ptr_eq(previous, line_data));
+        let previous_content = if same_arc {
+            None
+        } else {
+            self.arena_mut()
+                .committed_side_data_mut(slot)
+                .inline_content
+                .replace(line_data.clone())
+        };
+        if !same_arc && (item_order_changed || previous_content.is_none()) {
             self.refresh_paint_order_inputs_that_disagree_with_the_atomic_inlines_of(
                 previous_content.as_deref(),
                 Some(line_data),
@@ -1009,22 +1067,44 @@ impl<'tree> Commit<'_, 'tree> {
         previous_content: Option<&crate::layout::inline_content::InlineContent>,
         content: Option<&crate::layout::inline_content::InlineContent>,
     ) {
-        let atomic_inlines_before_and_after: Vec<NodeSlotId> = [previous_content, content]
-            .into_iter()
-            .flatten()
-            .flat_map(|content| content.fragments.iter())
-            .filter(|fragment| fragment.is_atomic_inline)
-            .map(|fragment| fragment.layout_node)
-            .collect();
-        let is_atomic_inline_of_content = |node: NodeSlotId| {
-            content.is_some_and(|content| {
-                content
-                    .fragment_indices_of(node)
-                    .iter()
-                    .any(|&index| content.fragments[index as usize].is_atomic_inline)
-            })
+        fn atomic_inlines_of(
+            content: Option<&crate::layout::inline_content::InlineContent>,
+        ) -> impl Iterator<Item = NodeSlotId> + '_ {
+            content
+                .into_iter()
+                .flat_map(|content| content.fragments.iter())
+                .filter(|fragment| fragment.is_atomic_inline)
+                .map(|fragment| fragment.layout_node)
+        }
+        // OPTIMIZATION: The inputs of a box were settled against the content before, so only a box that is an atomic
+        //     inline of one content and not the other can disagree now. A relayout mostly keeps the atomic inlines in
+        //     the same order, adding or removing a few, so the runs both contents share at their ends are skipped
+        //     without reading any box.
+        let mut prev_iter = atomic_inlines_of(previous_content);
+        let mut next_iter = atomic_inlines_of(content);
+        let (first_before, first_after) = loop {
+            match (prev_iter.next(), next_iter.next()) {
+                (Some(a), Some(b)) if a == b => continue,
+                (None, None) => return,
+                pair => break pair,
+            }
         };
-        for node in atomic_inlines_before_and_after {
+        let mut before: Vec<NodeSlotId> = first_before.into_iter().chain(prev_iter).collect();
+        let mut after: Vec<NodeSlotId> = first_after.into_iter().chain(next_iter).collect();
+        let common_suffix = before
+            .iter()
+            .rev()
+            .zip(after.iter().rev())
+            .take_while(|(before, after)| before == after)
+            .count();
+        before.truncate(before.len() - common_suffix);
+        after.truncate(after.len() - common_suffix);
+        if before.is_empty() && after.is_empty() {
+            return;
+        }
+        after.sort_unstable_by_key(|node| node.index);
+        for &node in before.iter().chain(after.iter()) {
+            let is_atomic_inline_now = after.binary_search_by_key(&node.index, |node| node.index).is_ok();
             let arena = self.arena();
             if !arena.slot_is_live(node) || !arena.paintable_row_is_populated(node) {
                 continue;
@@ -1032,7 +1112,7 @@ impl<'tree> Commit<'_, 'tree> {
             let inputs_disagree = arena
                 .committed_side_data(node)
                 .prepared_order_inputs()
-                .is_some_and(|inputs| inputs.is_atomic_inline_content() != is_atomic_inline_of_content(node));
+                .is_some_and(|inputs| inputs.is_atomic_inline_content() != is_atomic_inline_now);
             if inputs_disagree {
                 self.arena_mut().refresh_paint_order_inputs(node);
             }
@@ -1062,16 +1142,16 @@ impl<'tree> Commit<'_, 'tree> {
         } else {
             NodeSlotId::INVALID
         };
-        let old_containing_block = {
-            let mut data = paintable_rows.paintable_data_mut(node);
-            std::mem::replace(&mut data.containing_block, containing_block)
-        };
-        if old_containing_block != containing_block {
-            paintable_rows.request_ink_overflow_recalculation(old_containing_block);
-            paintable_rows.request_ink_overflow_recalculation(containing_block);
-            paintable_rows.note_visual_context_box_dirty(node, VisualContextBoxDirtyKind::ContainingBlockChanged);
-            paintable_rows.note_paint_change(node, RowPaintChange::PLACE);
+        let old_containing_block =
+            crate::painting::paint_read::GeometryRead::paintable_data(&paintable_rows, node).containing_block;
+        if old_containing_block == containing_block {
+            return;
         }
+        paintable_rows.paintable_data_mut(node).containing_block = containing_block;
+        paintable_rows.request_ink_overflow_recalculation(old_containing_block);
+        paintable_rows.request_ink_overflow_recalculation(containing_block);
+        paintable_rows.note_visual_context_box_dirty(node, VisualContextBoxDirtyKind::ContainingBlockChanged);
+        paintable_rows.note_paint_change(node, RowPaintChange::PLACE);
     }
 
     /// Notes that the inline boxes whose pieces the line root `slot` committed anew have geometry its new inline

@@ -43,11 +43,17 @@ pub enum ForceDarkRole {
     Svg,
     Border,
     Selection,
+    /// A background image drawn as a fill: a narrow strip stretched or repeated past icon size, which force-dark
+    /// darkens only when it's light, as it does a background color.
+    BackgroundFill,
 }
 
 impl ForceDarkRole {
     fn classifies_as_background(self) -> bool {
-        matches!(self, ForceDarkRole::Background | ForceDarkRole::Selection)
+        matches!(
+            self,
+            ForceDarkRole::Background | ForceDarkRole::Selection | ForceDarkRole::BackgroundFill
+        )
     }
 }
 
@@ -55,6 +61,13 @@ impl ForceDarkRole {
 pub fn brightness(color: Color) -> i32 {
     let weighted = color.red() as i32 * 299 + color.green() as i32 * 587 + color.blue() as i32 * 114;
     weighted / 1000
+}
+
+/// A page whose background (its canvas, or a box covering the page) is darker than mid-gray has a dark theme of its
+/// own, and force-dark leaves it alone. The cutoff is fixed rather than taken from the thresholds, which tune what the
+/// filter inverts, not whether it runs.
+pub fn canvas_is_already_dark(canvas: Color) -> bool {
+    brightness(canvas) < 128
 }
 
 /// The two thresholds read in opposite directions, and so do their degenerate ends: a foreground threshold of 255
@@ -242,68 +255,6 @@ pub fn adjust_for_contrast(color: Color, backdrop: Color, target_ratio: f64) -> 
     best
 }
 
-/// The color to actually paint. Selection colors are additionally kept visible against the dark surface color, the
-/// way Chrome adjusts ElementRole::kSelection when no contrast background is known.
-pub fn resolve(color: Color, role: ForceDarkRole, settings: &ForceDarkSettings) -> Color {
-    resolve_against_backdrop(color, role, None, settings)
-}
-
-/// The backdrop is the element's own background as authored, run through the background rule so the judgment sees
-/// what actually gets painted there. Absent or not fully opaque, Chrome's stand-in — the dark surface color.
-pub fn resolve_against_backdrop(
-    color: Color,
-    role: ForceDarkRole,
-    backdrop: Option<Color>,
-    settings: &ForceDarkSettings,
-) -> Color {
-    resolve_against_backdrop_with(color, role, backdrop, settings, &mut invert_lightness)
-}
-
-/// The one copy of the role dispatch and the backdrop rule, shared so the memoizing resolver can't drift from the
-/// pure functions — the caller brings the inverter.
-fn resolve_against_backdrop_with(
-    color: Color,
-    role: ForceDarkRole,
-    backdrop: Option<Color>,
-    settings: &ForceDarkSettings,
-    invert: &mut impl FnMut(Color) -> Color,
-) -> Color {
-    if role == ForceDarkRole::None || color.alpha() == 0 {
-        return color;
-    }
-    let resolved = if should_invert(color, role, settings) {
-        invert(color)
-    } else {
-        color
-    };
-    match role {
-        ForceDarkRole::Border => {
-            adjust_border_against_backdrop(resolved, resolve_backdrop_with(backdrop, settings, invert))
-        }
-        ForceDarkRole::Selection => adjust_for_contrast(
-            resolved,
-            resolve_backdrop_with(backdrop, settings, invert),
-            MINIMUM_VISIBLE_CONTRAST_RATIO,
-        ),
-        _ => resolved,
-    }
-}
-
-fn resolve_backdrop_with(
-    backdrop: Option<Color>,
-    settings: &ForceDarkSettings,
-    invert: &mut impl FnMut(Color) -> Color,
-) -> Color {
-    let Some(backdrop) = backdrop.filter(|color| color.alpha() == 255) else {
-        return DARK_SURFACE;
-    };
-    if should_invert(backdrop, ForceDarkRole::Background, settings) {
-        invert(backdrop)
-    } else {
-        backdrop
-    }
-}
-
 /// Chrome's border half of AdjustDarkenColor (crbug.com/1263545): a border still clearing the readable mark against
 /// the darkened page reads as glare, so it steps down until it doesn't. Black borders are exempt, matching Chrome.
 pub fn adjust_border_against_backdrop(color: Color, backdrop: Color) -> Color {
@@ -336,12 +287,6 @@ fn darken(color: Color) -> Color {
     )
 }
 
-/// Resolve every stop in a gradient. Each one goes through the filter on its own, so the gradient darkens while
-/// keeping its shape rather than flattening toward a single color.
-pub fn resolve_each(colors: &[Color], role: ForceDarkRole, settings: &ForceDarkSettings) -> Vec<Color> {
-    colors.iter().map(|color| resolve(*color, role, settings)).collect()
-}
-
 /// A resolver that memoizes the inversions it has already worked out, the way Chrome's DarkModeInvertedColorCache
 /// does: a page reuses few distinct colors, so recording stops paying the Oklab round trip per command.
 pub struct ForceDarkResolver {
@@ -368,12 +313,38 @@ impl ForceDarkResolver {
     }
 
     pub fn resolve_against_backdrop(&mut self, color: Color, role: ForceDarkRole, backdrop: Option<Color>) -> Color {
-        let settings = self.settings;
-        resolve_against_backdrop_with(color, role, backdrop, &settings, &mut |color| {
+        if role == ForceDarkRole::None || color.alpha() == 0 {
+            return color;
+        }
+        let resolved = if should_invert(color, role, &self.settings) {
             self.invert_memoized(color)
-        })
+        } else {
+            color
+        };
+        match role {
+            ForceDarkRole::Border => adjust_border_against_backdrop(resolved, self.resolve_backdrop(backdrop)),
+            ForceDarkRole::Selection => adjust_for_contrast(
+                resolved,
+                self.resolve_backdrop(backdrop),
+                MINIMUM_VISIBLE_CONTRAST_RATIO,
+            ),
+            _ => resolved,
+        }
     }
 
+    fn resolve_backdrop(&mut self, backdrop: Option<Color>) -> Color {
+        let Some(backdrop) = backdrop.filter(|color| color.alpha() == 255) else {
+            return DARK_SURFACE;
+        };
+        if should_invert(backdrop, ForceDarkRole::Background, &self.settings) {
+            self.invert_memoized(backdrop)
+        } else {
+            backdrop
+        }
+    }
+
+    /// Resolve every stop in a gradient. Each one goes through the filter on its own, so the gradient darkens while
+    /// keeping its shape rather than flattening toward a single color.
     pub fn resolve_each(&mut self, colors: &[Color], role: ForceDarkRole) -> Vec<Color> {
         colors.iter().map(|color| self.resolve(*color, role)).collect()
     }
@@ -405,6 +376,26 @@ pub fn image_size_allows_classification(dest_width_css: f32, dest_height_css: f3
     source_size.0 <= MAX_SEPARATOR_SOURCE_LENGTH || source_size.1 <= MAX_SEPARATOR_SOURCE_LENGTH
 }
 
+/// The role of a background image repeated across an area this size: A narrow image repeated past icon size is a
+/// fill, even when each of its tiles is small enough to be an icon.
+pub fn role_for_repeated_background(
+    tile_role: ForceDarkRole,
+    painted_device_width: f32,
+    painted_device_height: f32,
+    device_pixels_per_css_pixel: f64,
+    source_size: (i32, i32),
+) -> ForceDarkRole {
+    let scale = device_pixels_per_css_pixel as f32;
+    let narrow = source_size.0 <= MAX_SEPARATOR_SOURCE_LENGTH || source_size.1 <= MAX_SEPARATOR_SOURCE_LENGTH;
+    let icon_sized =
+        painted_device_width / scale <= MAX_ICON_LENGTH_CSS && painted_device_height / scale <= MAX_ICON_LENGTH_CSS;
+    if tile_role == ForceDarkRole::Background && scale > 0.0 && narrow && !icon_sized {
+        ForceDarkRole::BackgroundFill
+    } else {
+        tile_role
+    }
+}
+
 /// Whether the content of an SVG root with a border box this size may be darkened: Only an icon-sized one's is, as for
 /// images. The size is in CSS pixels, so page zoom can't flip it.
 pub fn svg_root_size_allows_darkening(width_css: f32, height_css: f32) -> bool {
@@ -421,12 +412,18 @@ pub fn role_for_image(
     source_size: (i32, i32),
 ) -> ForceDarkRole {
     let scale = device_pixels_per_css_pixel as f32;
-    if scale > 0.0
-        && image_size_allows_classification(dest_device_width / scale, dest_device_height / scale, source_size)
-    {
-        role
+    if scale <= 0.0 {
+        return ForceDarkRole::None;
+    }
+    let (width_css, height_css) = (dest_device_width / scale, dest_device_height / scale);
+    if !image_size_allows_classification(width_css, height_css, source_size) {
+        return ForceDarkRole::None;
+    }
+    let icon_sized = width_css <= MAX_ICON_LENGTH_CSS && height_css <= MAX_ICON_LENGTH_CSS;
+    if role == ForceDarkRole::Background && !icon_sized {
+        ForceDarkRole::BackgroundFill
     } else {
-        ForceDarkRole::None
+        role
     }
 }
 
@@ -544,6 +541,20 @@ pub fn features_from_samples(samples: &[Color], transparency_ratio: f32) -> Imag
     }
 }
 
+/// The brightness above which a pixel of a fill reads as light: the default threshold above which force-dark darkens a
+/// background color.
+const LIGHT_FILL_BRIGHTNESS: i32 = 205;
+
+/// Whether force-dark should invert an image drawn as a fill: Only one that's mostly light, the way a background color
+/// is, so that a dark or mid-gray gradient a page drew on purpose doesn't turn lighter.
+pub fn should_filter_fill(samples: &[Color], features: &ImageFeatures) -> bool {
+    let light_samples = samples
+        .iter()
+        .filter(|sample| brightness(**sample) > LIGHT_FILL_BRIGHTNESS)
+        .count();
+    should_filter(features) && light_samples as f32 > samples.len() as f32 * HIGH_LUMINANCE_RATIO
+}
+
 pub fn should_filter(features: &ImageFeatures) -> bool {
     // Light pixels floating on transparency would darken into whatever dark backdrop sits behind them, so the image
     // would sink out of view rather than adapt.
@@ -586,6 +597,19 @@ mod tests {
     const WHITE: Color = Color::from_rgb(255, 255, 255);
     const BLACK: Color = Color::from_rgb(0, 0, 0);
 
+    fn resolve(color: Color, role: ForceDarkRole, settings: &ForceDarkSettings) -> Color {
+        ForceDarkResolver::new(*settings).resolve(color, role)
+    }
+
+    fn resolve_against_backdrop(
+        color: Color,
+        role: ForceDarkRole,
+        backdrop: Option<Color>,
+        settings: &ForceDarkSettings,
+    ) -> Color {
+        ForceDarkResolver::new(*settings).resolve_against_backdrop(color, role, backdrop)
+    }
+
     fn thresholds(foreground: i32, background: i32) -> ForceDarkSettings {
         ForceDarkSettings {
             foreground_brightness_threshold: foreground,
@@ -611,6 +635,67 @@ mod tests {
             ForceDarkRole::Foreground,
             &settings
         ));
+    }
+
+    #[test]
+    fn a_fill_is_inverted_only_when_it_is_light() {
+        let dark_strip: Vec<Color> = (0..60).map(|value| Color::from_rgb(value, value, value)).collect();
+        let light_strip: Vec<Color> = (0..60)
+            .map(|value| Color::from_rgb(255 - value, 255 - value, 255 - value))
+            .collect();
+        let gray_strip: Vec<Color> = (0..60).map(|_| Color::from_rgb(100, 100, 100)).collect();
+        let dark = features_from_samples(&dark_strip, 0.0);
+        let light = features_from_samples(&light_strip, 0.0);
+        let gray = features_from_samples(&gray_strip, 0.0);
+        assert!(should_filter(&dark));
+        assert!(!should_filter_fill(&dark_strip, &dark));
+        assert!(should_filter(&gray));
+        assert!(!should_filter_fill(&gray_strip, &gray));
+        assert!(should_filter_fill(&light_strip, &light));
+    }
+
+    #[test]
+    fn only_a_background_image_past_icon_size_is_a_fill() {
+        assert_eq!(
+            role_for_image(ForceDarkRole::Background, 300.0, 200.0, 1.0, (1, 60)),
+            ForceDarkRole::BackgroundFill
+        );
+        assert_eq!(
+            role_for_image(ForceDarkRole::Background, 300.0, 200.0, 2.0, (1, 60)),
+            ForceDarkRole::BackgroundFill
+        );
+        assert_eq!(
+            role_for_image(ForceDarkRole::Background, 32.0, 32.0, 1.0, (16, 16)),
+            ForceDarkRole::Background
+        );
+        assert_eq!(
+            role_for_image(ForceDarkRole::Background, 300.0, 200.0, 1.0, (300, 200)),
+            ForceDarkRole::None
+        );
+        assert_eq!(
+            role_for_image(ForceDarkRole::Foreground, 300.0, 2.0, 1.0, (300, 2)),
+            ForceDarkRole::Foreground
+        );
+        assert_eq!(
+            role_for_repeated_background(ForceDarkRole::Background, 300.0, 200.0, 1.0, (1, 60)),
+            ForceDarkRole::BackgroundFill
+        );
+        assert_eq!(
+            role_for_repeated_background(ForceDarkRole::Background, 300.0, 200.0, 1.0, (16, 16)),
+            ForceDarkRole::Background
+        );
+        assert_eq!(
+            role_for_repeated_background(ForceDarkRole::Background, 48.0, 48.0, 1.0, (1, 16)),
+            ForceDarkRole::Background
+        );
+    }
+
+    #[test]
+    fn only_a_canvas_darker_than_mid_gray_is_already_dark() {
+        assert!(canvas_is_already_dark(Color::from_rgb(0x0f, 0x0f, 0x0f)));
+        assert!(canvas_is_already_dark(Color::from_rgb(127, 127, 127)));
+        assert!(!canvas_is_already_dark(Color::from_rgb(128, 128, 128)));
+        assert!(!canvas_is_already_dark(Color::from_rgb(255, 255, 255)));
     }
 
     #[test]
@@ -772,45 +857,6 @@ mod tests {
     }
 
     #[test]
-    fn none_leaves_the_color_alone() {
-        assert_eq!(
-            resolve(WHITE, ForceDarkRole::None, &ForceDarkSettings::default()),
-            WHITE
-        );
-    }
-
-    #[test]
-    fn a_white_background_goes_dark() {
-        let resolved = resolve(WHITE, ForceDarkRole::Background, &ForceDarkSettings::default());
-        assert!(brightness(resolved) < brightness(WHITE));
-    }
-
-    #[test]
-    fn black_text_goes_light() {
-        let resolved = resolve(BLACK, ForceDarkRole::Foreground, &ForceDarkSettings::default());
-        assert!(brightness(resolved) > brightness(BLACK));
-    }
-
-    #[test]
-    fn a_background_the_threshold_excludes_is_left_alone() {
-        let dark = Color::from_rgb(0x20, 0x20, 0x20);
-        assert_eq!(resolve(dark, ForceDarkRole::Background, &thresholds(255, 128)), dark);
-    }
-
-    #[test]
-    fn a_foreground_the_threshold_excludes_is_left_alone() {
-        let light = Color::from_rgb(0xe0, 0xe0, 0xe0);
-        assert_eq!(resolve(light, ForceDarkRole::Foreground, &thresholds(128, 0)), light);
-    }
-
-    #[test]
-    fn alpha_survives_the_filter() {
-        let translucent = Color::from_rgba(0xff, 0xff, 0xff, 0x80);
-        let resolved = resolve(translucent, ForceDarkRole::Background, &ForceDarkSettings::default());
-        assert_eq!(resolved.alpha(), 0x80);
-    }
-
-    #[test]
     fn a_fully_transparent_color_is_left_alone() {
         // Inverting something invisible only costs time, and it can turn a no-op fill into a visible one.
         let invisible = Color::from_rgba(0xff, 0xff, 0xff, 0);
@@ -904,33 +950,20 @@ mod tests {
     }
 
     #[test]
-    fn a_transparent_backdrop_falls_back_to_the_dark_surface() {
-        let settings = ForceDarkSettings::default();
-        let with_none = resolve_against_backdrop(
-            Color::from_rgb(0xdd, 0xdd, 0xdd),
-            ForceDarkRole::Border,
-            None,
-            &settings,
-        );
-        let with_transparent = resolve_against_backdrop(
-            Color::from_rgb(0xdd, 0xdd, 0xdd),
-            ForceDarkRole::Border,
-            Some(Color::from_rgba(0xff, 0x00, 0x00, 0x00)),
-            &settings,
-        );
-        assert_eq!(with_none, with_transparent);
-    }
-
-    #[test]
     fn a_translucent_backdrop_is_not_trusted() {
         // A non-opaque background paints as a blend with its ancestors, which this judgment can't see — so it
         // falls back to the stand-in rather than judging contrast against a color nobody painted.
         let settings = ForceDarkSettings::default();
         let translucent = Color::from_rgba(0xc0, 0xc0, 0xc0, 128);
-        for role in [ForceDarkRole::Border, ForceDarkRole::Selection] {
+        let transparent = Color::from_rgba(0xff, 0x00, 0x00, 0x00);
+        for (color, role, backdrop) in [
+            (Color::from_rgb(0x66, 0x66, 0x66), ForceDarkRole::Border, translucent),
+            (Color::from_rgb(0x66, 0x66, 0x66), ForceDarkRole::Selection, translucent),
+            (Color::from_rgb(0xdd, 0xdd, 0xdd), ForceDarkRole::Border, transparent),
+        ] {
             assert_eq!(
-                resolve_against_backdrop(Color::from_rgb(0x66, 0x66, 0x66), role, Some(translucent), &settings),
-                resolve_against_backdrop(Color::from_rgb(0x66, 0x66, 0x66), role, None, &settings)
+                resolve_against_backdrop(color, role, Some(backdrop), &settings),
+                resolve_against_backdrop(color, role, None, &settings)
             );
         }
     }
@@ -972,7 +1005,7 @@ mod tests {
     fn every_gradient_stop_is_resolved_on_its_own() {
         let stops = [WHITE, Color::from_rgb(0x80, 0x80, 0x80), BLACK];
         let settings = thresholds(255, 0);
-        let resolved = resolve_each(&stops, ForceDarkRole::Background, &settings);
+        let resolved = ForceDarkResolver::new(settings).resolve_each(&stops, ForceDarkRole::Background);
         assert_eq!(resolved.len(), stops.len());
         for (before, after) in stops.iter().zip(&resolved) {
             assert_eq!(*after, resolve(*before, ForceDarkRole::Background, &settings));
@@ -985,7 +1018,7 @@ mod tests {
     fn gradient_stops_are_left_alone_for_role_none() {
         let stops = [WHITE, BLACK];
         assert_eq!(
-            resolve_each(&stops, ForceDarkRole::None, &ForceDarkSettings::default()),
+            ForceDarkResolver::new(ForceDarkSettings::default()).resolve_each(&stops, ForceDarkRole::None),
             stops.to_vec()
         );
     }
@@ -1003,46 +1036,6 @@ mod tests {
     fn photo_sized_images_never_classify() {
         assert!(!image_size_allows_classification(65.0, 64.0, (256, 256)));
         assert!(!image_size_allows_classification(800.0, 600.0, (1024, 768)));
-    }
-
-    // Run with: cargo test --release --lib force_dark -- --ignored --nocapture
-    #[test]
-    #[ignore]
-    fn timing_resolver_against_the_pure_functions() {
-        use std::time::Instant;
-        let settings = ForceDarkSettings::default();
-        let palette: Vec<Color> = (0..50)
-            .map(|i: u32| Color::from_rgb((i * 5) as u8, (i * 3 + 40) as u8, (i * 7 + 10) as u8))
-            .collect();
-        const RESOLVES: usize = 20_000;
-
-        let mut sink = 0u32;
-        let start = Instant::now();
-        for i in 0..RESOLVES {
-            sink ^= resolve(palette[i % palette.len()], ForceDarkRole::Foreground, &settings).0;
-        }
-        let uncached = start.elapsed();
-
-        let mut resolver = ForceDarkResolver::new(settings);
-        let start = Instant::now();
-        for i in 0..RESOLVES {
-            sink ^= resolver
-                .resolve(palette[i % palette.len()], ForceDarkRole::Foreground)
-                .0;
-        }
-        let memoized = start.elapsed();
-
-        let mut resolver = ForceDarkResolver::new(settings);
-        let start = Instant::now();
-        for i in 0..RESOLVES {
-            sink ^= resolver.resolve(palette[i % palette.len()], ForceDarkRole::None).0;
-        }
-        let role_none = start.elapsed();
-
-        eprintln!(
-            "{RESOLVES} resolves over a {}-color palette: uncached {uncached:?}, memoized {memoized:?}, role None {role_none:?} (sink {sink})",
-            palette.len()
-        );
     }
 
     fn solid(n: usize, color: Color) -> Vec<Color> {
@@ -1152,7 +1145,7 @@ mod tests {
     }
 
     #[test]
-    fn the_resolver_matches_the_pure_functions() {
+    fn memoized_answers_are_those_of_a_fresh_resolver() {
         let settings = ForceDarkSettings::default();
         let mut resolver = ForceDarkResolver::new(settings);
         let colors = [
@@ -1172,7 +1165,6 @@ mod tests {
                 // Twice, so the second answer comes from the memo.
                 assert_eq!(resolver.resolve(color, role), resolve(color, role, &settings));
                 assert_eq!(resolver.resolve(color, role), resolve(color, role, &settings));
-                // And against live backdrops, so the backdrop rule's two users stay in lockstep too.
                 for backdrop in [
                     Some(Color::from_rgb(0xc0, 0xc0, 0xc0)),
                     Some(Color::from_rgb(20, 20, 20)),

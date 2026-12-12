@@ -11,9 +11,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::MarkedVec;
-use libjs_rust::api::Object;
-use libjs_rust::api::{Gc, Trace};
+use libjs_rust::api::Trace;
 use libweb_rust::web_audio::control_message::{ControlMessage, FfiSharedCppObject};
 use libweb_rust::web_audio::rendering::audio_frame_ring::AudioFrameRingCallbacks;
 use libweb_rust::web_audio::rendering::media_stream_source_render_node::create_media_stream_source_render_node;
@@ -24,20 +22,20 @@ use super::audio_node::{
     AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, ChannelInterpretation,
 };
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
-use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
+use crate::media_capture::media_stream::{MediaStream, TrackKind};
 
 // https://webaudio.github.io/web-audio-api/#MediaStreamAudioSourceNode
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct MediaStreamAudioSourceNode {
     node: AudioNode,
 
     // https://webaudio.github.io/web-audio-api/#dom-mediastreamaudiosourcenode-mediastream
-    media_stream: CppCell,
+    media_stream: Ref<MediaStream>,
 
     // [[input track]]: the first audio track of the input stream, ordered by track id.
     input_track: libjs_rust::api::GcRefCell<Option<CppCell>>,
@@ -82,21 +80,11 @@ impl GetTheParent for MediaStreamAudioSourceNode {
     }
 }
 
-unsafe extern "C" {
-    fn web_audio_media_source_stream_from_wrapper(wrapper: *mut c_void) -> *mut c_void;
-    fn web_audio_media_source_stream_wrap(realm: *mut c_void, cell: *mut c_void) -> *mut c_void;
-}
-
 pub(crate) struct MediaStreamAudioSourceOptions {
-    pub media_stream: CppInterface,
+    pub media_stream: Ref<MediaStream>,
 }
 
 unsafe extern "C" {
-    fn web_audio_media_source_audio_tracks(
-        stream: *mut c_void,
-        context: *mut c_void,
-        callback: unsafe extern "C" fn(*mut c_void, *mut c_void),
-    );
     fn web_audio_media_source_track_id_less(a: *mut c_void, b: *mut c_void) -> bool;
     fn web_audio_media_source_track_channels(track: *mut c_void) -> u32;
     fn web_audio_media_source_has_live_track(track: *mut c_void) -> bool;
@@ -109,29 +97,15 @@ unsafe extern "C" {
 impl MediaStreamAudioSourceNode {
     // https://webaudio.github.io/web-audio-api/#dom-mediastreamaudiosourcenode-mediastreamaudiosourcenode
     pub(crate) fn create(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         context: Ref<AudioContext>,
         options: &MediaStreamAudioSourceOptions,
     ) -> WebIdlResult<Ref<Self>> {
         // 1. If the mediaStream member of options does not reference a MediaStream that has at least one MediaStreamTrack
         //    whose kind attribute has the value "audio", throw an InvalidStateError and abort these steps. Else, let this
         //    stream be inputStream.
-        let input_stream = unsafe {
-            CppCell::from_raw(web_audio_media_source_stream_from_wrapper(
-                options.media_stream.wrapper().as_ptr().cast(),
-            ))
-        };
-        let audio_tracks = MarkedVec::<CppCell>::new(cx.vm());
-        unsafe extern "C" fn append(context: *mut c_void, track: *mut c_void) {
-            unsafe { &*context.cast::<MarkedVec<'_, CppCell>>() }.push(unsafe { CppCell::from_raw(track) });
-        }
-        unsafe {
-            web_audio_media_source_audio_tracks(
-                input_stream.as_ptr(),
-                (&raw const audio_tracks).cast_mut().cast(),
-                append,
-            );
-        };
+        let input_stream = options.media_stream;
+        let audio_tracks = input_stream.tracks_of_kind(cx.vm(), TrackKind::Audio);
         if audio_tracks.is_empty() {
             return Err(Exception::Dom(
                 "InvalidStateError",
@@ -189,7 +163,7 @@ impl MediaStreamAudioSourceNode {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         context: Ref<AudioContext>,
         options: MediaStreamAudioSourceOptions,
     ) -> WebIdlResult<Ref<Self>> {
@@ -244,9 +218,7 @@ impl MediaStreamAudioSourceNode {
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-mediastreamaudiosourcenode-mediastream
-    pub(crate) fn media_stream(&self, cx: &mut CallContext) -> WebIdlResult<CppInterface> {
-        let wrapper =
-            unsafe { web_audio_media_source_stream_wrap(cx.realm().as_ptr().cast(), self.media_stream.as_ptr()) };
-        Ok(unsafe { CppInterface::from_wrapper(Gc::<Object>::from_non_null(NonNull::new(wrapper.cast()).unwrap())) })
+    pub(crate) fn media_stream(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<MediaStream>> {
+        Ok(self.media_stream)
     }
 }

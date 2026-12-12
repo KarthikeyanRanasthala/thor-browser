@@ -10,6 +10,7 @@
 #include <AK/Time.h>
 #include <LibAudio/PlaybackStream.h>
 #include <LibMedia/Sinks/AudioOutputFactory.h>
+#include <LibWeb/HTML/AutoplaySettings.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Page/Page.h>
@@ -19,8 +20,15 @@ namespace Web::WebAudio {
 
 static constexpr u32 TARGET_LATENCY_MS = 100;
 
+extern "C" bool web_audio_context_is_allowed_to_start(DOM::EventTarget*);
 extern "C" RustFFI::FfiSharedCppObject web_audio_output_factory_create(DOM::EventTarget*);
 extern "C" double web_audio_realtime_context_performance_now(DOM::EventTarget*);
+
+bool web_audio_context_is_allowed_to_start(DOM::EventTarget* global)
+{
+    // NB: A realtime audio graph can become audible at any time.
+    return HTML::system_allows_media_playback(as<HTML::Window>(*global).associated_document(), HTML::IsAudible::Yes);
+}
 
 RustFFI::FfiSharedCppObject web_audio_output_factory_create(DOM::EventTarget* global)
 {
@@ -52,7 +60,7 @@ void RustFFI::web_audio_output_open(void* factory, void const* renderer)
         return buffer.trim(RustFFI::web_audio_realtime_renderer_fill(reference->renderer(), buffer, buffer_starts_playing_at.nanoseconds()));
     });
     promise->when_resolved([reference](NonnullRefPtr<Audio::PlaybackStream>& stream) {
-        stream->on_output_lost = [reference] { RustFFI::web_audio_realtime_renderer_output_lost(reference->renderer()); };
+        stream->set_on_output_lost([reference] { RustFFI::web_audio_realtime_renderer_output_lost(reference->renderer()); });
         auto specification = stream->sample_specification();
         RustFFI::FfiSharedCppObject shared_stream { stream.ptr(), [](void* stream) { static_cast<Audio::PlaybackStream*>(stream)->ref(); }, [](void* stream) { static_cast<Audio::PlaybackStream*>(stream)->unref(); } };
         RustFFI::web_audio_realtime_renderer_output_opened(reference->renderer(), shared_stream, specification.channel_count(), specification.sample_rate());
@@ -72,6 +80,6 @@ void RustFFI::web_audio_output_discard_and_suspend(void* stream)
     static_cast<Audio::PlaybackStream*>(stream)->discard_buffer_and_suspend()->when_rejected([](auto&&) { });
 }
 i64 RustFFI::web_audio_monotonic_now_nanoseconds() { return MonotonicTime::now().nanoseconds(); }
-double web_audio_realtime_context_performance_now(DOM::EventTarget* global) { return HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(as<HTML::Window>(*global))); }
+double web_audio_realtime_context_performance_now(DOM::EventTarget* global) { return HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(as<HTML::Window>(*global))); }
 
 }

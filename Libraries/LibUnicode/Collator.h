@@ -17,8 +17,6 @@ enum class Usage {
     Sort,
     Search,
 };
-Usage usage_from_string(Utf16View);
-Utf16String usage_to_string(Usage);
 
 enum class Sensitivity {
     Base,
@@ -26,16 +24,12 @@ enum class Sensitivity {
     Case,
     Variant,
 };
-Sensitivity sensitivity_from_string(Utf16View);
-Utf16String sensitivity_to_string(Sensitivity);
 
 enum class CaseFirst {
     Upper,
     Lower,
     False,
 };
-CaseFirst case_first_from_string(Utf16View);
-Utf16String case_first_to_string(CaseFirst);
 
 class Collator {
 public:
@@ -49,6 +43,15 @@ public:
     class SubstringSearcher {
     public:
         virtual ~SubstringSearcher() = default;
+        virtual Optional<Match> find_from(size_t start_offset) = 0;
+    };
+
+    class NeedleSearcher {
+    public:
+        virtual ~NeedleSearcher() = default;
+        // The haystack must outlive the search.
+        virtual void set_haystack(Utf16View const&) = 0;
+        virtual Optional<Match> next_match() = 0;
         virtual Optional<Match> find_from(size_t start_offset) = 0;
     };
 
@@ -75,11 +78,17 @@ public:
     // level, as defined in UTS10.
     virtual NonnullOwnPtr<SubstringSearcher> create_substring_searcher(Utf16View const& haystack, Utf16View const& needle) const = 0;
 
+    virtual NonnullOwnPtr<NeedleSearcher> create_needle_searcher(Utf16View const& needle) const = 0;
+
     virtual Sensitivity sensitivity() const = 0;
     virtual bool ignore_punctuation() const = 0;
 
 protected:
     Collator() = default;
 };
+
+// Text in which every code point has a key matches a search at this sensitivity where the keys of the code points
+// match. The upper 32 bits of a key hold the first collation element of the code point.
+Optional<u64> search_key_for_code_point(u32 code_point, Sensitivity);
 
 }

@@ -32,7 +32,7 @@ pub struct InstalledElementEffects {
     damage: u32,
     /// The record the element moves from, where the main thread held one, which the effects compare the new one with:
     /// the record the host holds for it, which the installation pins until the host ends the transaction.
-    old_record: *const std::ffi::c_void,
+    old_record: *const super::Record,
     /// The pseudo-elements whose records the host composes once it swapped them in, each a bit at its kind: those
     /// that owe the plan of their animations or the transition step, and those of an element with animations. The
     /// host applies the plan a record decides as it composes it.
@@ -196,18 +196,27 @@ impl RetainedState {
                 .css_defined_animations
                 .list(node, super::super::animations::AnimationSlot::from(kind) + 1)
                 .is_empty();
-        let owes_a_transition_step = old != computed::FinalStyleRecordID::NONE
-            && self
-                .computed_group_sets
-                .underlying_style_record(old)
-                .is_some_and(|underlying| {
-                    underlying != new
-                        && self.decide_transition_step(
-                            node,
-                            underlying,
-                            self.transition_declarations_moved(underlying.raw(), new.raw()),
-                        )
-                });
+        let underlying = match old {
+            computed::FinalStyleRecordID::NONE => None,
+            old => self.computed_group_sets.underlying_style_record(old),
+        };
+        let is_rendered = |record: computed::FinalStyleRecordID| !self.record_is_in_display_none_subtree(record.raw());
+        // https://drafts.csswg.org/css-transitions-2/#starting-style
+        // A pseudo-element without a rendered style to start transitions from starts them from its starting style,
+        // as an element does.
+        let starts_from_starting_style = self.document_style_computation_inputs.has_starting_style_rules
+            && !underlying.is_some_and(|underlying| self.held_style_records.contains(node) && is_rendered(underlying))
+            && is_rendered(new)
+            && self.record_declares_transitions(new);
+        let owes_a_transition_step = starts_from_starting_style
+            || underlying.is_some_and(|underlying| {
+                underlying != new
+                    && self.decide_transition_step(
+                        node,
+                        underlying,
+                        self.transition_declarations_moved(underlying.raw(), new.raw()),
+                    )
+            });
         let composed_by_the_host = owes_an_animation_plan
             || owes_a_transition_step
             || old.is_animation_overlay()
@@ -337,7 +346,10 @@ impl RetainedState {
             )
             .with(
                 MainEffects::VISIBILITY_FLIP,
-                old_values.is_some_and(|old| old.visibility() != new_values.visibility()),
+                old_values.is_some_and(|old| {
+                    old.visibility() != new_values.visibility()
+                        || (old.effects().opacity == 0.0) != (new_values.effects().opacity == 0.0)
+                }),
             )
             // NB: An element's environment is the store its record holds. The host has something to do only where
             //     another lies over that: what animations sample, on the element or a parent it inherits them from.
@@ -362,7 +374,9 @@ impl RetainedState {
             )
             .with(
                 MainEffects::SVG_REFERENCES,
-                adjustment_facts & element_adjustment_fact::IS_SVG_ELEMENT != 0,
+                adjustment_facts & element_adjustment_fact::IS_SVG_ELEMENT != 0
+                    || old_values.is_some_and(|old| crate::painting::style_queries::clip_path_is_url(old.mask()))
+                    || crate::painting::style_queries::clip_path_is_url(new_values.mask()),
             )
             .with(MainEffects::TIMELINES, timelines_differ)
             .with(
@@ -386,7 +400,6 @@ impl RetainedState {
                         .host_record(old.raw())
                         .expect("the installation pins the record an element moves from"),
                 )
-                .cast()
             }),
             pseudo_elements_composed: facts.pseudo_elements.composed,
             pseudo_element_transition_steps: facts.pseudo_elements.transition_steps,

@@ -8,6 +8,12 @@ use super::*;
 
 use std::borrow::Cow;
 
+use ak::character_types::is_ascii_space;
+use ak::unicode_utils::{
+    code_point_at, code_unit_length_for_code_point, is_utf16_high_surrogate, is_utf16_low_surrogate,
+    previous_code_point_at,
+};
+
 use libgfx_rust::font::{EmojiPresentation, FontHandle, FrozenFontList, emoji_presentation_for_code_point};
 
 #[derive(Clone, Copy)]
@@ -161,11 +167,82 @@ unsafe extern "C" {
         start: *mut usize,
         end: *mut usize,
     );
-    safe fn unicode_layout_bidirectional_class(code_point: u32) -> u8;
     safe fn unicode_layout_line_break_class(code_point: u32) -> u8;
+    fn unicode_layout_find_forced_line_break(text: *const u16, length: usize, preserve_line_feeds: bool) -> usize;
     safe fn unicode_layout_joining_type(code_point: u32) -> u8;
     safe fn unicode_layout_code_point_has_emoji_property(code_point: u32) -> bool;
     safe fn unicode_layout_vertical_orientation(code_point: u32) -> u8;
+    safe fn unicode_layout_cjk_script_class(code_point: u32) -> u8;
+    safe fn unicode_layout_paired_bracket_key(code_point: u32) -> i32;
+}
+
+// LibUnicode's CJKScriptClass, in declaration order.
+mod cjk_script_class {
+    pub(super) const OTHER: u8 = 0;
+    pub(super) const CJK: u8 = 1;
+    pub(super) const NEUTRAL: u8 = 2;
+}
+
+/// Which code units of `text` are in a run of CJK script.
+pub(crate) fn cjk_script_runs(text: &[u16]) -> Vec<bool> {
+    let mut characters = Vec::with_capacity(text.len());
+    let mut lengths = Vec::with_capacity(text.len());
+    for character in char::decode_utf16(text.iter().copied()) {
+        let (class, bracket, length) = match character {
+            Ok(character) => {
+                let class = unicode_layout_cjk_script_class(u32::from(character));
+                let bracket = if class == cjk_script_class::NEUTRAL {
+                    unicode_layout_paired_bracket_key(u32::from(character))
+                } else {
+                    0
+                };
+                (class, bracket, character.len_utf16())
+            }
+            Err(_) => (cjk_script_class::OTHER, 0, 1),
+        };
+        characters.push((class, bracket));
+        lengths.push(length);
+    }
+    let runs = resolve_cjk_script_runs(&characters);
+    runs.iter()
+        .zip(lengths)
+        .flat_map(|(&in_run, length)| std::iter::repeat_n(in_run, length))
+        .collect()
+}
+
+// https://drafts.csswg.org/css-text-decor-4/#text-decoration-skip-ink-property
+// [...] the UA should resolve the text into script runs as described in the "Implementation Notes" of [UAX24]
+// "Unicode Script Property", in particular subsections 5.1 and 5.2.
+// NB: A character of the Common or Inherited script takes the script of the character before it, or, at the start of
+//     the text, of the first character after it that has a script of its own. But a closing bracket takes the script of
+//     the opening bracket it pairs with, as does the text after it. Each character is a class and its paired-bracket key.
+fn resolve_cjk_script_runs(characters: &[(u8, i32)]) -> Vec<bool> {
+    // https://www.unicode.org/reports/tr24/#Common
+    // [...] a stack depth of 63 is sufficient for most purposes.
+    const OPEN_BRACKET_LIMIT: usize = 63;
+    let mut runs = Vec::with_capacity(characters.len());
+    let mut current = characters
+        .iter()
+        .find(|(class, _)| *class != cjk_script_class::NEUTRAL)
+        .is_some_and(|(class, _)| *class == cjk_script_class::CJK);
+    let mut open_brackets: Vec<(i32, bool)> = Vec::new();
+    for &(class, bracket) in characters {
+        if class != cjk_script_class::NEUTRAL {
+            current = class == cjk_script_class::CJK;
+        } else if bracket > 0 {
+            if open_brackets.len() == OPEN_BRACKET_LIMIT {
+                open_brackets.remove(0);
+            }
+            open_brackets.push((bracket, current));
+        } else if bracket < 0
+            && let Some(index) = open_brackets.iter().rposition(|(opening, _)| *opening == -bracket)
+        {
+            current = open_brackets[index].1;
+            open_brackets.truncate(index);
+        }
+        runs.push(current);
+    }
+    runs
 }
 
 // LibUnicode's LineBreakClass, in declaration order.
@@ -195,6 +272,11 @@ fn line_break_class(code_point: u32) -> u8 {
     unicode_layout_line_break_class(code_point)
 }
 
+pub(super) fn next_forced_line_break(text: &[u16], preserve_line_feeds: bool) -> usize {
+    // SAFETY: LibUnicode reads the supplied UTF-16 slice synchronously.
+    unsafe { unicode_layout_find_forced_line_break(text.as_ptr(), text.len(), preserve_line_feeds) }
+}
+
 pub(crate) const SOFT_HYPHEN: u16 = 0xad;
 
 /// Whether a line that breaks right after `text[..end]` breaks at a soft hyphen there, and so ends in a hyphen: The
@@ -204,7 +286,7 @@ pub(crate) fn breaks_at_soft_hyphen(text: &[u16], end: usize) -> bool {
         && text[end - 1] == SOFT_HYPHEN
         && text
             .get(end)
-            .is_none_or(|&code_unit| !(code_unit < 0x80 && code_point_is_ascii_space(u32::from(code_unit))))
+            .is_none_or(|&code_unit| !(code_unit < 0x80 && is_ascii_space(code_unit)))
 }
 
 // LibUnicode's JoiningType, in declaration order.
@@ -269,57 +351,26 @@ pub(crate) fn joining_context(text: &[u16], range: std::ops::Range<usize>) -> li
     }
 }
 
-// Classifies a code point for direction-run splitting: strong LTR/RTL, direction-neutral Common, or ContextDependent
-// (resolved from surrounding runs).
-fn text_type_for_code_point(code_point: u32) -> u8 {
-    use line_box_fragment::{
-        GLYPH_TEXT_TYPE_COMMON as C, GLYPH_TEXT_TYPE_CONTEXT_DEPENDENT as X, GLYPH_TEXT_TYPE_LTR as L,
-        GLYPH_TEXT_TYPE_RTL as R,
-    };
-
-    // Each ASCII character has a statically known bidi class.
-    #[rustfmt::skip]
-    const ASCII_TEXT_TYPES: [u8; 128] = [
-        // 0x00-0x0F: Control characters (BN=Common, S/B/WS=ContextDependent)
-        C, C, C, C, C, C, C, C, C, X, X, X, X, X, C, C,
-        // 0x10-0x1F: Control characters
-        C, C, C, C, C, C, C, C, C, C, C, C, X, X, X, X,
-        // 0x20-0x2F: Space and punctuation
-        X, C, C, X, X, X, C, C, C, C, C, X, X, X, X, X,
-        // 0x30-0x3F: Digits and punctuation
-        X, X, X, X, X, X, X, X, X, X, X, C, C, C, C, C,
-        // 0x40-0x4F: @ and uppercase letters
-        C, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
-        // 0x50-0x5F: Uppercase letters and punctuation
-        L, L, L, L, L, L, L, L, L, L, L, C, C, C, C, C,
-        // 0x60-0x6F: ` and lowercase letters
-        C, L, L, L, L, L, L, L, L, L, L, L, L, L, L, L,
-        // 0x70-0x7F: Lowercase letters and punctuation
-        L, L, L, L, L, L, L, L, L, L, L, C, C, C, C, C,
-    ];
-    if let Some(&text_type) = ASCII_TEXT_TYPES.get(code_point as usize) {
-        return text_type;
-    }
-
-    match unicode_layout_bidirectional_class(code_point) {
-        // LibUnicode's BidiClass, in declaration order: AN, B, CS, NSM, EN, ES, ET, S, WS.
-        0 | 1 | 3..=7 | 21 | 22 => X,
-        // BN, FSI, ON, PDF, PDI.
-        2 | 8 | 13..=15 => C,
-        // L, LRE, LRI, LRO.
-        9..=12 => L,
-        // R, AL, RLE, RLI, RLO.
-        16..=20 => R,
-        _ => unreachable!("invalid bidi class"),
-    }
-}
-
 // Stand-ins for the Unicode library's segmenters and the host's code point facts, which a unit test links through a
 // document's render state but never reaches.
 #[cfg(test)]
 mod unicode_test_stubs {
     use std::ffi::c_void;
 
+    #[unsafe(no_mangle)]
+    extern "C" fn unicode_layout_find_forced_line_break(
+        text: *const u16,
+        length: usize,
+        preserve_line_feeds: bool,
+    ) -> usize {
+        // SAFETY: The caller supplies the UTF-16 slice for the duration of this call.
+        let text = unsafe { std::slice::from_raw_parts(text, length) };
+        text.iter()
+            .position(|&unit| {
+                matches!(unit, 0x0b | 0x0c | 0x85 | 0x2028 | 0x2029) || (preserve_line_feeds && unit == 0x0a)
+            })
+            .unwrap_or(length)
+    }
     #[unsafe(no_mangle)]
     extern "C" fn unicode_layout_grapheme_segmenter_create(
         _text: *const u16,
@@ -354,25 +405,19 @@ mod unicode_test_stubs {
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn ladybird_layout_code_point_category_facts(
-        code_point: u32,
-    ) -> crate::layout::tree_builder::FfiCodePointCategoryFacts {
+    extern "C" fn unicode_layout_general_category(code_point: u32) -> u8 {
         let code_point = u8::try_from(code_point).expect("unit tests only match ASCII first-letter text");
         assert!(code_point.is_ascii_alphanumeric() || code_point.is_ascii_whitespace());
-        crate::layout::tree_builder::FfiCodePointCategoryFacts {
-            is_space_separator: code_point == b' ',
-            is_punctuation: false,
-            is_letter: code_point.is_ascii_alphabetic(),
-            is_number: code_point.is_ascii_digit(),
-            is_symbol: false,
-            is_open_punctuation: false,
-            is_dash_punctuation: false,
+        // NB: The values of ICU's UCharCategory for letters, digits and spaces.
+        if code_point.is_ascii_alphabetic() {
+            1
+        } else if code_point.is_ascii_digit() {
+            9
+        } else if code_point == b' ' {
+            12
+        } else {
+            0
         }
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn unicode_layout_bidirectional_class(_code_point: u32) -> u8 {
-        unreachable!("no unit test segments text");
     }
 
     #[unsafe(no_mangle)]
@@ -394,19 +439,40 @@ mod unicode_test_stubs {
     extern "C" fn unicode_layout_vertical_orientation(_code_point: u32) -> u8 {
         unreachable!("no unit test sets text vertically");
     }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn unicode_layout_cjk_script_class(_code_point: u32) -> u8 {
+        unreachable!("no unit test classifies scripts");
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn unicode_layout_paired_bracket_key(_code_point: u32) -> i32 {
+        unreachable!("no unit test pairs brackets");
+    }
 }
 
+/// A run of the code units of a text that is shaped as one.
+// OPTIMIZATION: A memo keeps the chunks of every text node, so a chunk counts code units in 32 bits, which is as many
+//               as a text has.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TextChunk {
-    pub start: usize,
-    pub length: usize,
+    pub start: u32,
+    pub length: u32,
     /// Which of the fonts of its [`ChunkedText`] the chunk is set in.
     pub font_index: u16,
     pub has_breaking_newline: bool,
     pub has_breaking_tab: bool,
     pub is_all_whitespace: bool,
     pub can_break_after: bool,
-    pub text_type: u8,
+    pub grapheme_continuation: GraphemeContinuation,
+    pub bidi_level: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GraphemeContinuation {
+    None,
+    StartsInside,
+    EntireChunk,
 }
 
 pub(crate) struct TextChunkInputs<'text> {
@@ -416,26 +482,48 @@ pub(crate) struct TextChunkInputs<'text> {
     pub word_break: u8,
     pub line_break: u8,
     pub line_break_language: LineBreakLanguage,
+    /// The language whose case mapping the small capitals of the text follow.
+    pub case_language: libgfx_rust::font::CaseLanguage,
     /// Whether a soft hyphen (U+00AD) gives a soft wrap opportunity after it, which it does unless hyphens is none.
     pub breaks_after_soft_hyphen: bool,
     pub font_variant_emoji: u8,
     pub should_wrap_lines: bool,
     pub should_respect_linebreaks: bool,
-    pub unidirectional_ltr: bool,
+    pub bidi_levels: Option<&'text [u8]>,
     /// Whether the text is vertical text in mixed orientation, where some characters are typeset upright and others
     /// sideways.
     pub splits_at_orientation_changes: bool,
 }
 
+const _: () = assert!(size_of::<TextChunk>() == 16);
+
 impl TextChunk {
     /// The font index of a chunk made outside any chunked text, whose font its maker keeps beside it.
     pub(crate) const FONT_INDEX_OUTSIDE_ANY_CHUNKED_TEXT: u16 = u16::MAX;
+
+    /// The code unit of the text the chunk starts at.
+    #[inline]
+    pub(crate) fn start(&self) -> usize {
+        self.start as usize
+    }
+
+    /// How many code units the chunk has.
+    #[inline]
+    pub(crate) fn length(&self) -> usize {
+        self.length as usize
+    }
+
+    /// What a chunk stores of an offset into its text, or of a count of its code units.
+    #[inline]
+    pub(crate) fn code_units(count: usize) -> u32 {
+        u32::try_from(count).expect("a text has fewer than 2^32 code units")
+    }
 }
 
 /// The chunks of a text, and the fonts they are set in, each once.
 #[derive(Default)]
 pub(crate) struct ChunkedText {
-    pub(crate) chunks: Vec<TextChunk>,
+    pub(crate) chunks: Box<[TextChunk]>,
     pub(crate) fonts: Box<[FontHandle]>,
     /// The frozen cascade the chunks were made against, which a memo of the chunks looks up by its address.
     #[expect(dead_code, reason = "held so that no other cascade takes the address")]
@@ -463,7 +551,8 @@ pub(crate) fn chunk_text(inputs: TextChunkInputs<'_>) -> ChunkedText {
         chunks.push(chunk);
     }
     ChunkedText {
-        chunks,
+        // OPTIMIZATION: A memo keeps the chunks of every text node, so they keep no room to grow.
+        chunks: chunks.into_boxed_slice(),
         fonts: chunker.fonts.into_boxed_slice(),
         frozen_font_list_held_for_memo_key: None,
     }
@@ -688,14 +777,6 @@ impl<'text> LineSegmenter<'text> {
     }
 }
 
-fn is_utf16_high_surrogate(code_unit: u16) -> bool {
-    (0xd800..=0xdbff).contains(&code_unit)
-}
-
-fn is_utf16_low_surrogate(code_unit: u16) -> bool {
-    (0xdc00..=0xdfff).contains(&code_unit)
-}
-
 /// Whether a code point is typeset upright in vertical text whose text orientation is 'mixed'.
 // https://drafts.csswg.org/css-writing-modes-4/#vertical-orientations
 // "When text-orientation is mixed, the UA must determine the orientation of each typographic character unit by its
@@ -705,43 +786,6 @@ pub(crate) fn code_point_is_upright_in_mixed_orientation(code_point: u32) -> boo
     // LibUnicode's VerticalOrientation, in declaration order: Rotated comes first.
     const ROTATED: u8 = 0;
     unicode_layout_vertical_orientation(code_point) != ROTATED
-}
-
-/// Mirrors AK::Utf16View::code_point_at, including its lone-surrogate
-/// pass-through behavior.
-pub(crate) fn code_point_at(text: &[u16], index: usize) -> u32 {
-    let code_unit = text[index];
-    let code_point = u32::from(code_unit);
-    if !is_utf16_high_surrogate(code_unit) && !is_utf16_low_surrogate(code_unit) {
-        return code_point;
-    }
-    if is_utf16_low_surrogate(code_unit) || index + 1 == text.len() {
-        return code_point;
-    }
-    let second = text[index + 1];
-    if !is_utf16_low_surrogate(second) {
-        return code_point;
-    }
-    0x10000 + ((code_point - 0xd800) << 10) + (u32::from(second) - 0xdc00)
-}
-
-/// Mirrors AK::Utf16View::previous_code_point_at: steps `index` back over one
-/// code point (surrogate-pair aware) and decodes it.
-fn previous_code_point_at(text: &[u16], index: &mut usize) -> u32 {
-    assert!(*index > 0 && *index <= text.len());
-    *index -= 1;
-    if *index > 0 && is_utf16_low_surrogate(text[*index]) && is_utf16_high_surrogate(text[*index - 1]) {
-        *index -= 1;
-    }
-    code_point_at(text, *index)
-}
-
-pub(super) fn code_unit_length_for_code_point(code_point: u32) -> usize {
-    if code_point >= 0x10000 { 2 } else { 1 }
-}
-
-fn code_point_is_ascii_space(code_point: u32) -> bool {
-    matches!(code_point, 0x09..=0x0d | 0x20)
 }
 
 fn is_interword_space(code_point: u32) -> bool {
@@ -795,7 +839,6 @@ fn ascii_line_break_at_whitespace_or_text_edge(text: &[u16], index: usize) -> Op
     let (Ok(before), Ok(after)) = (u8::try_from(before), u8::try_from(after)) else {
         return None;
     };
-    let is_ascii_space = |code_unit: u8| matches!(code_unit, b'\t'..=b'\r' | b' ');
     if !is_ascii_space(before) && !is_ascii_space(after) {
         return None;
     }
@@ -838,9 +881,10 @@ fn ascii_line_break_at_whitespace_or_text_edge(text: &[u16], index: usize) -> Op
 struct PendingChunk {
     start: usize,
     font_index: u16,
-    text_type: u8,
+    bidi_level: u8,
     is_upright: bool,
     broken_on_tab: bool,
+    grapheme_end_at_start: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -886,9 +930,7 @@ pub(crate) fn soft_wrap_opportunity_between(
         return false;
     }
     // NB: Whitespace gives its own soft wrap opportunities.
-    if (last <= 0x7f && code_point_is_ascii_space(u32::from(last)))
-        || (first <= 0x7f && code_point_is_ascii_space(u32::from(first)))
-    {
+    if (last <= 0x7f && is_ascii_space(last)) || (first <= 0x7f && is_ascii_space(first)) {
         return false;
     }
     // NB: Only the number of regional indicators before the boundary tells whether it splits a flag, and they can
@@ -947,7 +989,7 @@ pub(crate) fn soft_wrap_opportunity_after_atomic_inline(after: &[u16]) -> bool {
         return false;
     };
     // NB: Whitespace gives its own soft wrap opportunities.
-    if first <= 0x7f && code_point_is_ascii_space(u32::from(first)) {
+    if first <= 0x7f && is_ascii_space(first) {
         return false;
     }
     // https://drafts.csswg.org/css-text-3/#line-break-details
@@ -1114,7 +1156,7 @@ impl<'text> LineBreaker<'text> {
                 //     letter unit too.
                 let keeps_together = |code_point| match line_break_class(code_point) {
                     ALPHABETIC | NUMERIC | AMBIGUOUS | IDEOGRAPHIC | CONDITIONAL_JAPANESE_STARTER | HANGUL_JAMO => true,
-                    OTHER => super::tree_builder::ladybird_layout_code_point_category_facts(code_point).is_letter,
+                    OTHER => super::tree_builder::code_point_category_facts(code_point).is_letter,
                     _ => false,
                 };
                 if let Some(previous_code_point) = get_previous_code_point()
@@ -1136,13 +1178,16 @@ struct TextChunker<'text> {
     grapheme_segmenter: GraphemeSegmenter,
     line_breaker: LineBreaker<'text>,
     font_variant_emoji: u8,
+    case_language: libgfx_rust::font::CaseLanguage,
     should_collapse_whitespace: bool,
     break_after_preserved_tabs: bool,
     should_wrap_lines: bool,
     should_respect_linebreaks: bool,
-    unidirectional_ltr: bool,
+    next_forced_break: usize,
+    bidi_levels: Option<&'text [u8]>,
     splits_at_orientation_changes: bool,
     current_index: usize,
+    grapheme_end: usize,
     /// The fonts of the chunks, each once, which the chunks name by index.
     fonts: Vec<FontHandle>,
     first_font_and_ascii_code_points_it_resolves: Option<(&'text FontHandle, u128)>,
@@ -1177,6 +1222,7 @@ impl<'text> TextChunker<'text> {
                 inputs.breaks_after_soft_hyphen,
             ),
             font_variant_emoji: inputs.font_variant_emoji,
+            case_language: inputs.case_language,
             should_collapse_whitespace: matches!(
                 inputs.white_space_collapse,
                 white_space_collapse::COLLAPSE | white_space_collapse::PRESERVE_BREAKS
@@ -1185,9 +1231,11 @@ impl<'text> TextChunker<'text> {
                 && inputs.should_wrap_lines,
             should_wrap_lines: inputs.should_wrap_lines,
             should_respect_linebreaks: inputs.should_respect_linebreaks,
-            unidirectional_ltr: inputs.unidirectional_ltr,
+            next_forced_break: next_forced_line_break(inputs.text, inputs.should_respect_linebreaks),
+            bidi_levels: inputs.bidi_levels,
             splits_at_orientation_changes: inputs.splits_at_orientation_changes,
             current_index: 0,
+            grapheme_end: 0,
             fonts: Vec::new(),
             first_font_and_ascii_code_points_it_resolves,
             font_for_every_space,
@@ -1198,37 +1246,58 @@ impl<'text> TextChunker<'text> {
         code_point_at(self.text, self.current_index)
     }
 
-    fn current_text_type(&self) -> u8 {
-        if self.unidirectional_ltr {
-            return line_box_fragment::GLYPH_TEXT_TYPE_LTR;
-        }
-        text_type_for_code_point(self.current_code_point())
+    fn current_bidi_level(&self) -> u8 {
+        self.bidi_levels.map_or(0, |levels| levels[self.current_index])
     }
 
     fn current_code_point_is_upright(&self) -> bool {
         self.splits_at_orientation_changes && code_point_is_upright_in_mixed_orientation(self.current_code_point())
     }
 
-    fn next_chunk_boundary(&self) -> usize {
-        // CRLF is one grapheme, but the line feed must start its own chunk when CSS preserves line breaks.
-        if self.should_respect_linebreaks && self.text.get(self.current_index) == Some(&u16::from(b'\r')) {
-            return self.current_index + 1;
+    fn advance_to_next_chunk_boundary(&mut self) {
+        // A preserved tab run can already have advanced to the end of the text.
+        if self.current_index >= self.text.len() {
+            return;
         }
-        self.grapheme_segmenter
-            .next_boundary(self.current_index, false)
-            .unwrap_or(self.text.len())
+        if self.current_index >= self.grapheme_end {
+            // CRLF is one grapheme, but the line feed must start its own chunk when CSS preserves line breaks.
+            self.grapheme_end =
+                if self.should_respect_linebreaks && self.text.get(self.current_index) == Some(&u16::from(b'\r')) {
+                    self.current_index + 1
+                } else {
+                    self.grapheme_segmenter
+                        .next_boundary(self.current_index, false)
+                        .unwrap_or(self.text.len())
+                };
+        }
+        let mut next = self.grapheme_end;
+        if let Some(levels) = self.bidi_levels {
+            // UAX #9 limits shaping to a single level run, even inside a grapheme cluster.
+            // A change in the line-end tag alone does not split the cluster (for example, at a ZWJ).
+            let start = self.current_index + 1;
+            let current_level = bidi::resolved_level(levels[self.current_index]);
+            if let Some(change) = levels[start..next]
+                .iter()
+                .position(|&level| bidi::resolved_level(level) != current_level)
+            {
+                next = start + change;
+            }
+        }
+        self.current_index = next;
     }
 
     fn is_collapsible(&self, code_point: u32) -> bool {
         // NB: A line feed that white-space-collapse: preserve-breaks keeps is a forced line break, not white space that
         //     collapses with the white space around it.
         self.should_collapse_whitespace
-            && code_point_is_ascii_space(code_point)
+            && is_ascii_space(code_point)
             && !(self.should_respect_linebreaks && code_point == '\n' as u32)
     }
 
     fn is_at_line_break_opportunity(&self) -> bool {
-        self.should_wrap_lines && self.line_breaker.is_at_line_break_opportunity(self.current_index)
+        self.should_wrap_lines
+            && self.current_index >= self.grapheme_end
+            && self.line_breaker.is_at_line_break_opportunity(self.current_index)
     }
 
     fn emoji_presentation_at(&self, code_unit_offset: usize, code_point: u32) -> EmojiPresentation {
@@ -1293,8 +1362,11 @@ impl<'text> TextChunker<'text> {
         {
             return Cow::Borrowed(font);
         }
-        self.frozen_font_list
-            .font_for_code_point_borrowed(code_point, self.emoji_presentation_at(code_unit_offset, code_point))
+        self.frozen_font_list.font_for_code_point_in_language_borrowed(
+            code_point,
+            self.emoji_presentation_at(code_unit_offset, code_point),
+            self.case_language,
+        )
     }
 
     fn font_for_space(&self, space_code_point: u32) -> Cow<'text, FontHandle> {
@@ -1354,29 +1426,37 @@ impl<'text> TextChunker<'text> {
     }
 
     fn try_commit_chunk(
-        &mut self,
-        start: usize,
+        &self,
+        pending: &PendingChunk,
         end: usize,
         break_flags: ChunkBreakFlags,
         font_index: u16,
-        text_type: u8,
     ) -> Option<TextChunk> {
+        let start = pending.start;
         let length_in_code_units = end - start;
         if length_in_code_units == 0 {
             return None;
         }
         let is_all_whitespace = self.text[start..end]
             .iter()
-            .all(|unit| *unit <= 0x7f && code_point_is_ascii_space(u32::from(*unit)));
+            .all(|unit| *unit <= 0x7f && is_ascii_space(*unit));
+        let grapheme_continuation = if start >= pending.grapheme_end_at_start {
+            GraphemeContinuation::None
+        } else if end <= pending.grapheme_end_at_start {
+            GraphemeContinuation::EntireChunk
+        } else {
+            GraphemeContinuation::StartsInside
+        };
         Some(TextChunk {
-            start,
-            length: length_in_code_units,
+            start: TextChunk::code_units(start),
+            length: TextChunk::code_units(length_in_code_units),
             font_index,
             has_breaking_newline: break_flags.has_breaking_newline,
             has_breaking_tab: break_flags.has_breaking_tab,
             is_all_whitespace,
             can_break_after: break_flags.can_break_after,
-            text_type,
+            grapheme_continuation,
+            bidi_level: pending.bidi_level,
         })
     }
 
@@ -1392,9 +1472,10 @@ impl<'text> TextChunker<'text> {
             let mut pending = PendingChunk {
                 start: self.current_index,
                 font_index: self.index_of_font(expected_font),
-                text_type: self.current_text_type(),
+                bidi_level: self.current_bidi_level(),
                 is_upright: self.current_code_point_is_upright(),
                 broken_on_tab: false,
+                grapheme_end_at_start: self.grapheme_end,
             };
 
             while self.current_index < self.text.len() {
@@ -1418,8 +1499,8 @@ impl<'text> TextChunker<'text> {
                     return Some(chunk);
                 }
 
-                if self.should_respect_linebreaks && code_point == '\n' as u32 {
-                    // Newline encountered, and we're supposed to preserve them.
+                if self.current_index == self.next_forced_break && self.current_index < self.text.len() {
+                    // A preserved newline or a mandatory Unicode break ends the line.
                     // If we have accumulated some code points in the current chunk, commit them now and continue with
                     // the newline next time.
                     if let Some(chunk) = self.try_commit_chunk_at_cursor(&pending, false) {
@@ -1427,9 +1508,11 @@ impl<'text> TextChunker<'text> {
                     }
 
                     // Otherwise, commit the newline!
-                    self.current_index = self.next_chunk_boundary();
+                    self.advance_to_next_chunk_boundary();
+                    self.next_forced_break = self.current_index
+                        + next_forced_line_break(&self.text[self.current_index..], self.should_respect_linebreaks);
                     let chunk = self.try_commit_chunk(
-                        pending.start,
+                        &pending,
                         self.current_index,
                         ChunkBreakFlags {
                             has_breaking_newline: true,
@@ -1437,7 +1520,6 @@ impl<'text> TextChunker<'text> {
                             can_break_after: false,
                         },
                         pending.font_index,
-                        pending.text_type,
                     );
                     return Some(chunk.expect("newline chunk must be non-empty"));
                 }
@@ -1450,8 +1532,9 @@ impl<'text> TextChunker<'text> {
                 {
                     let chunk = self.try_commit_chunk_at_cursor(&pending, false);
 
-                    while self.current_index < self.text.len() && self.is_collapsible(self.current_code_point()) {
-                        self.current_index = self.next_chunk_boundary();
+                    while self.current_index < self.next_forced_break && self.is_collapsible(self.current_code_point())
+                    {
+                        self.advance_to_next_chunk_boundary();
                     }
 
                     if let Some(chunk) = chunk {
@@ -1464,7 +1547,7 @@ impl<'text> TextChunker<'text> {
                 // Tabs can advance the cursor past the text. Split shaping runs at direction changes independently
                 // of line wrapping, while keeping the direction lookup inside the text.
                 if self.current_index < self.text.len()
-                    && pending.text_type != self.current_text_type()
+                    && pending.bidi_level != self.current_bidi_level()
                     && let Some(chunk) = self.try_commit_chunk_at_cursor(&pending, can_break_at_current_position)
                 {
                     return Some(chunk);
@@ -1480,7 +1563,7 @@ impl<'text> TextChunker<'text> {
 
                 // NB: Leading collapsible whitespace must be a separate chunk even when wrapping is disabled.
                 if self.should_wrap_lines || (self.should_collapse_whitespace && self.current_index == pending.start) {
-                    if code_point_is_ascii_space(code_point) {
+                    if is_ascii_space(code_point) {
                         // Whitespace encountered, and we're allowed to break on whitespace.
                         // If we have accumulated some code points in the current chunk, commit them now and continue
                         // with the whitespace next time.
@@ -1489,12 +1572,12 @@ impl<'text> TextChunker<'text> {
                         }
 
                         // Otherwise, commit the whitespace!
-                        self.current_index = self.next_chunk_boundary();
+                        self.advance_to_next_chunk_boundary();
                         can_break_at_current_position = self.is_at_line_break_opportunity();
                         let space_font = self.font_for_space(code_point);
                         let space_font_index = self.index_of_font(space_font);
                         if let Some(chunk) = self.try_commit_chunk(
-                            pending.start,
+                            &pending,
                             self.current_index,
                             ChunkBreakFlags {
                                 has_breaking_newline: false,
@@ -1502,7 +1585,6 @@ impl<'text> TextChunker<'text> {
                                 can_break_after: false,
                             },
                             space_font_index,
-                            pending.text_type,
                         ) {
                             return Some(chunk);
                         }
@@ -1516,14 +1598,14 @@ impl<'text> TextChunker<'text> {
                     }
                 }
 
-                self.current_index = self.next_chunk_boundary();
+                self.advance_to_next_chunk_boundary();
                 can_break_at_current_position = self.is_at_line_break_opportunity();
             }
 
             if pending.start != self.text.len() {
                 // Try to output whatever's left at the end of the text node.
                 if let Some(chunk) = self.try_commit_chunk(
-                    pending.start,
+                    &pending,
                     self.text.len(),
                     ChunkBreakFlags {
                         has_breaking_newline: false,
@@ -1531,7 +1613,6 @@ impl<'text> TextChunker<'text> {
                         can_break_after: false,
                     },
                     pending.font_index,
-                    pending.text_type,
                 ) {
                     return Some(chunk);
                 }
@@ -1547,7 +1628,7 @@ impl<'text> TextChunker<'text> {
             return None;
         }
         self.try_commit_chunk(
-            pending.start,
+            pending,
             self.current_index,
             ChunkBreakFlags {
                 has_breaking_newline: false,
@@ -1555,9 +1636,27 @@ impl<'text> TextChunker<'text> {
                 can_break_after,
             },
             pending.font_index,
-            pending.text_type,
         )
     }
+}
+
+/// The language that text of `node`, a text node or a box, is shaped in: the OpenType language system that the
+/// font-language-override of `style`, the style the text is set in, names, or else the language of the node.
+pub(crate) fn shaping_language(
+    pass: &LayoutPass<'_>,
+    node: Node,
+    style: &StyleValues<'_>,
+) -> libgfx_rust::text_layout::ShapingLanguage {
+    if let Some(crate::css::style_value::StyleValueData::String { string, .. }) =
+        style.font().font_language_override.style_value()
+    {
+        let mut tag = [b' '; 4];
+        for (byte, &unit) in tag.iter_mut().zip(string.units()) {
+            *byte = unit as u8;
+        }
+        return libgfx_rust::text_layout::ShapingLanguage::from_opentype_tag(tag);
+    }
+    pass.arena().shaping_language(node)
 }
 
 pub(crate) fn text_chunks(
@@ -1565,7 +1664,8 @@ pub(crate) fn text_chunks(
     node: Node,
     should_wrap_lines: bool,
     should_respect_linebreaks: bool,
-    unidirectional_ltr: bool,
+    bidi_levels: Option<&[u8]>,
+    shaping_language: libgfx_rust::text_layout::ShapingLanguage,
 ) -> std::sync::Arc<super::rendered_text::CachedTextChunks> {
     let parent_style = StyleValues::for_node(pass, pass.parent(node));
     let frozen_font_list = parent_style.frozen_font_list();
@@ -1573,7 +1673,6 @@ pub(crate) fn text_chunks(
     let key = super::rendered_text::TextChunkCacheKey {
         should_wrap_lines,
         should_respect_linebreaks,
-        unidirectional_ltr,
         white_space_collapse: parent_style.white_space_collapse(),
         word_break: parent_style.word_break(),
         line_break: parent_style.line_break(),
@@ -1581,6 +1680,11 @@ pub(crate) fn text_chunks(
             pass.arena().text_line_break_language(node)
         } else {
             LineBreakLanguage::Other
+        },
+        case_language: if frozen_font_list.asks_for_small_capitals() {
+            pass.arena().text_case_language(node)
+        } else {
+            libgfx_rust::font::CaseLanguage::Default
         },
         breaks_after_soft_hyphen: parent_style.hyphens() != hyphens::NONE,
         font_variant_emoji: parent_style.font_variant_emoji(),
@@ -1590,9 +1694,10 @@ pub(crate) fn text_chunks(
             parent_style.writing_mode(),
             writing_mode::VERTICAL_RL | writing_mode::VERTICAL_LR
         ) && parent_style.text_orientation() == text_orientation::MIXED,
+        shaping_language,
     };
     let text = &pass.text_content(node).text;
-    pass.text_chunks(node, &key, || ChunkedText {
+    let make_chunks = || ChunkedText {
         frozen_font_list_held_for_memo_key: Some(parent_style.frozen_font_list_ref()),
         ..chunk_text(TextChunkInputs {
             text,
@@ -1601,14 +1706,16 @@ pub(crate) fn text_chunks(
             word_break: key.word_break,
             line_break: key.line_break,
             line_break_language: key.line_break_language,
+            case_language: key.case_language,
             breaks_after_soft_hyphen: key.breaks_after_soft_hyphen,
             font_variant_emoji: key.font_variant_emoji,
             should_wrap_lines,
             should_respect_linebreaks,
-            unidirectional_ltr,
+            bidi_levels,
             splits_at_orientation_changes: key.splits_at_orientation_changes,
         })
-    })
+    };
+    pass.text_chunks(node, &key, bidi_levels, make_chunks)
 }
 
 // Tabs occupy one UTF-16 code unit each. Other preserved whitespace is split below by next_chunk().
@@ -1622,7 +1729,51 @@ fn tab_chunk_end(text: &[u16], start: usize, break_after_each_tab: bool) -> usiz
 
 #[cfg(test)]
 mod tests {
-    use super::tab_chunk_end;
+    use super::cjk_script_class::{CJK, NEUTRAL, OTHER};
+    use super::{resolve_cjk_script_runs, tab_chunk_end};
+
+    fn classes(classes: &[u8]) -> Vec<(u8, i32)> {
+        classes.iter().map(|class| (*class, 0)).collect()
+    }
+
+    #[test]
+    fn common_characters_take_the_script_of_the_run_they_are_in() {
+        assert_eq!(
+            resolve_cjk_script_runs(&classes(&[CJK, NEUTRAL, OTHER, NEUTRAL, CJK])),
+            [true, true, false, false, true]
+        );
+    }
+
+    #[test]
+    fn leading_common_characters_take_the_script_that_follows_them() {
+        assert_eq!(
+            resolve_cjk_script_runs(&classes(&[NEUTRAL, NEUTRAL, CJK, OTHER])),
+            [true, true, true, false]
+        );
+        assert_eq!(
+            resolve_cjk_script_runs(&classes(&[NEUTRAL, OTHER, CJK])),
+            [false, false, true]
+        );
+        assert_eq!(resolve_cjk_script_runs(&classes(&[NEUTRAL, NEUTRAL])), [false, false]);
+    }
+
+    #[test]
+    fn a_closing_bracket_takes_the_script_of_its_opening_bracket() {
+        let (open, close) = (i32::from(b'('), -i32::from(b'('));
+        assert_eq!(
+            resolve_cjk_script_runs(&[
+                (CJK, 0),
+                (NEUTRAL, open),
+                (OTHER, 0),
+                (NEUTRAL, close),
+                (NEUTRAL, 0),
+                (CJK, 0)
+            ]),
+            [true, true, false, true, true, true]
+        );
+        // A closing bracket with no opening bracket before it takes the script before it.
+        assert_eq!(resolve_cjk_script_runs(&[(OTHER, 0), (NEUTRAL, close)]), [false, false]);
+    }
 
     #[test]
     fn preserved_tab_chunk_boundaries_respect_break_spaces() {

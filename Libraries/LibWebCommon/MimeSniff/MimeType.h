@@ -12,7 +12,7 @@
 #include <AK/String.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16View.h>
-#include <LibGC/Forward.h>
+#include <LibGC/HoldsNoCellEdges.h>
 #include <LibWebCommon/Export.h>
 
 namespace Web::FFI {
@@ -78,7 +78,7 @@ private:
     String m_cached_essence;
 };
 
-WEBCOMMON_API String minimise_a_supported_mime_type(MimeType const&);
+WEBCOMMON_API String minimise_a_supported_mime_type(MimeType const&, bool is_supported_by_the_user_agent);
 
 }
 

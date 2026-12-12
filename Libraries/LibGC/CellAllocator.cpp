@@ -77,7 +77,10 @@ BlockAllocator& CellAllocatorDescriptorBase::block_allocator() const
     static AK::NeverDestroyed<Mutex> mutex;
     static AK::NeverDestroyed<HashMap<BlockPoolKey, NonnullOwnPtr<BlockAllocator>>> pools;
 
-    BlockPoolKey key { m_foreign_type ? m_foreign_type : this, cell_size() };
+    // NB: Large cells take runs of blocks, which only fit other large cells. Runs are split and joined, so for these the
+    //     guarantee above holds for the type only: a stale pointer into a large cell finds another large cell of the
+    //     type, but not necessarily at the same offsets.
+    BlockPoolKey key { m_foreign_type ? m_foreign_type : this, m_large ? NumericLimits<size_t>::max() : cell_size() };
     MutexLocker locker { *mutex };
     return *pools->ensure(key, [] { return make<BlockAllocator>(); });
 }
@@ -125,6 +128,7 @@ CellAllocator::CellAllocator(Heap& heap, CellAllocatorDescriptorBase& descriptor
         .cell_size = static_cast<u32>(cell_size()),
         .traced_on_owner_thread_only = descriptor.trace_thread() == TraceThread::OwnerThreadOnly,
         .movable = descriptor.is_movable(),
+        .large = descriptor.is_large(),
         .context = this,
         .initialize_block = initialize_block,
         .free_cell = free_cell,
@@ -137,6 +141,8 @@ CellAllocator::~CellAllocator()
     FFI::rust_gc_allocator_destroy(m_allocator);
 }
 
+// NB: LibGC's Rust core reads whether a type has a destructor from here, see TYPE_INFO_DESTROY_OFFSET.
+static_assert(__builtin_offsetof(CellTypeInfo, destroy) == 32);
 static_assert(sizeof(CellAllocator::LocalFreeCells) == sizeof(FFI::LocalFreeCells));
 static_assert(__builtin_offsetof(CellAllocator::LocalFreeCells, cursor) == __builtin_offsetof(FFI::LocalFreeCells, cursor));
 static_assert(__builtin_offsetof(CellAllocator::LocalFreeCells, end) == __builtin_offsetof(FFI::LocalFreeCells, end));
@@ -161,6 +167,21 @@ Cell* CellAllocator::allocate_cell_slow(Heap& heap)
     return cell;
 }
 
+Cell* CellAllocator::allocate_large_cell(Heap& heap, size_t size)
+{
+    VERIFY(is_large());
+    if (!m_list_node.is_in_list())
+        heap.register_cell_allocator({}, *this);
+    auto* cell = static_cast<Cell*>(FFI::rust_gc_allocator_allocate_large(m_allocator, size));
+    ASAN_UNPOISON_MEMORY_REGION(cell, size);
+    return cell;
+}
+
+size_t CellAllocator::block_bytes() const
+{
+    return FFI::rust_gc_allocator_block_bytes(m_allocator);
+}
+
 void CellAllocator::give_back_local_free_list(Badge<Heap>)
 {
     FFI::rust_gc_allocator_give_back_local_free_cells(m_allocator);
@@ -179,6 +200,11 @@ HeapBlock* CellAllocator::block_at(size_t index) const
 bool CellAllocator::is_local_block(HeapBlock const& block) const
 {
     return FFI::rust_gc_allocator_local_block(m_allocator) == &block;
+}
+
+bool CellAllocator::has_local_block() const
+{
+    return FFI::rust_gc_allocator_local_block(m_allocator);
 }
 
 bool CellAllocator::has_blocks_pending_sweep() const

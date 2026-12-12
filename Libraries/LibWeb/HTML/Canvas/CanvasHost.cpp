@@ -99,8 +99,14 @@ Optional<Gfx::DecodedImageFrame> CanvasHost::get_frame_from_surface()
 
 Optional<Gfx::DecodedImageFrame> CanvasHost::get_frame_for_serialization(Utf16View type)
 {
-    if (serialization_of_the_bitmap_supports_color_profiles(type))
-        return get_frame_from_surface();
+    // NB: The pixels of a 2D context that is not in sRGB are read in sRGB right away for a type that cannot describe
+    //     their color space, instead of being read once in each color space.
+    if (auto* context = canvas_2d_context(); context && context->color_space() != Bindings::PredefinedColorSpace::Srgb && !serialization_of_the_bitmap_supports_coding_independent_code_points(type))
+        return get_srgb_frame_from_surface();
+
+    auto frame = get_frame_from_surface();
+    if (!frame.has_value() || serialization_of_the_bitmap_supports_color_space(type, frame->color_space()))
+        return frame;
     return get_srgb_frame_from_surface();
 }
 
@@ -115,6 +121,23 @@ bool CanvasHost::is_origin_clean() const
     //     origin-clean, so its bitmap stays origin-clean. A video is the exception, as long as its media data is
     //     never CORS-cross-origin (see image_is_not_origin_clean()).
     return true;
+}
+
+extern "C" {
+
+// What Bindings/Rust/src/html/offscreen_canvas.rs asks of LibWeb.
+Gfx::DecodedImageFrame* web_canvas_transparent_frame(i32 width, i32 height);
+}
+
+// A frame of transparent black pixels of the size, in sRGB, allocated with new for the caller to take over, or null if
+// a bitmap cannot have the size.
+Gfx::DecodedImageFrame* web_canvas_transparent_frame(i32 width, i32 height)
+{
+    // NB: The pixels of a new shareable bitmap are zero, which is transparent black, so nothing writes them.
+    auto frame = transparent_canvas_frame({ width, height });
+    if (!frame.has_value())
+        return nullptr;
+    return new Gfx::DecodedImageFrame { frame.release_value() };
 }
 
 }

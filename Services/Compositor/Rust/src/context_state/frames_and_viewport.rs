@@ -7,6 +7,7 @@
 //! Frames, viewport state, and scroll update publication for a compositor context.
 
 use super::*;
+use crate::layer_plan::LayerPlanForFrame;
 use std::fmt::Write;
 
 struct JsonWriter(String);
@@ -36,6 +37,10 @@ impl JsonWriter {
         }
         self.string(key);
         self.0.push(':');
+    }
+
+    fn boolean(&mut self, value: bool) {
+        self.0.push_str(if value { "true" } else { "false" });
     }
 
     fn number(&mut self, value: f64) {
@@ -88,13 +93,29 @@ impl ContextState {
         )
     }
 
-    pub fn set_scroll_capabilities(&mut self, capabilities: &ScrollCapabilities) {
+    pub fn set_scroll_capabilities(&mut self, capabilities: &ScrollCapabilities, now: MonotonicTime) -> bool {
         self.presentation_synthesizes_scroll_momentum = capabilities.synthesizes_scroll_momentum;
         self.elastic_overscroll_controller
             .set_enabled(capabilities.scrolls_elastically);
         self.scrollbar_track_press_jumps = capabilities.scrollbar_track_press_jumps;
+        if capabilities.user_scrolls_jump && !self.user_scrolls_jump {
+            for running_animation in &mut self.smooth_scroll_animations {
+                if running_animation.is_user_scroll {
+                    running_animation.animation.set_jumps(true);
+                }
+            }
+        }
+        self.user_scrolls_jump = capabilities.user_scrolls_jump;
         self.wheel_gesture_routing
             .set_touchpad_gesture_end(capabilities.touchpad_gesture_end);
+
+        let visibility_changed = self
+            .scrollbar_controller
+            .set_scrollbars_always_shown(capabilities.scrollbars_always_shown, now);
+        if visibility_changed {
+            self.update_scrollbar_visibility(now);
+        }
+        visibility_changed
     }
 
     pub fn advance_elastic_overscroll_rebounds(&mut self, frame_time: MonotonicTime) -> Option<IntRect> {
@@ -111,6 +132,7 @@ impl ContextState {
         delta_in_css_pixels: FloatPoint,
         nested_context_regions: NestedContextRegions,
     ) -> FirstWheelStepRouteForTesting {
+        self.prepare_wheel_hit_test_targets();
         let document_id = self.async_scroll_tree.document_id();
         if !self.presents_to_client() {
             return FirstWheelStepRouteForTesting {
@@ -135,8 +157,9 @@ impl ContextState {
         );
         FirstWheelStepRouteForTesting {
             route: self.async_scroll_tree.route_first_wheel_step(
-                self.wheel_gesture_routing.admission(),
+                self.wheel_gesture_routing.routing_refusal(),
                 self.scene.visual_context_tree_for_compositing(),
+                &self.scroll_state_snapshot,
                 position,
                 delta,
                 nested_context_regions,
@@ -145,16 +168,15 @@ impl ContextState {
         }
     }
 
-    /// The installed scrolling state, its routing admission, and how far the given scroller is stretched, as JSON.
+    /// The installed scrolling state, its routing admission, and how far the given scroller is stretched and whether it
+    /// is in use, as JSON.
     pub fn scroll_state_for_testing(&self, scroller: AsyncScrollNodeStableID) -> String {
         let mut scroll_state = JsonWriter(async_scrolling_state_to_json(self.async_scroll_tree.state()));
         scroll_state.0.pop();
-        let admission = self.wheel_gesture_routing.admission();
-        let admission_name = if admission == WheelRoutingAdmission::Accepted {
-            "accepted".to_string()
-        } else {
-            input_routing_decision_for_wheel_step_not_admitted_by(admission).name()
-        };
+        let admission_name = self
+            .wheel_gesture_routing
+            .routing_refusal()
+            .map_or_else(|| "accepted".to_string(), |refusal| refusal.name());
         scroll_state.key("wheelRoutingAdmission");
         scroll_state.string(&admission_name);
         if let Some(index) = self.async_scroll_tree.scroll_node_index_for_stable_id(scroller)
@@ -171,6 +193,8 @@ impl ContextState {
             .scaled(1.0 / self.async_scroll_tree.device_pixels_per_css_pixel() as f32);
         scroll_state.key("stretch");
         scroll_state.point(stretch.x as f64, stretch.y as f64);
+        scroll_state.key("scrollerIsInUse");
+        scroll_state.boolean(self.scrollers_in_use.scrollers().any(|in_use| in_use == scroller));
         scroll_state.key("visualViewportScale");
         scroll_state.number(self.scene.visual_viewport_scale().unwrap_or(1.0) as f64);
         let visual_viewport_offset = visual_viewport_scroll_offset(&self.scene.visual_viewport_transform());
@@ -199,10 +223,12 @@ impl ContextState {
     }
 
     pub fn publish_pending_async_scroll_updates(&mut self) {
-        if !self.has_pending_async_scroll_updates() {
+        let user_scroll_gesture_state = self.user_scroll_gesture_state();
+        if !self.async_scroll_update_outbox.has_updates(&user_scroll_gesture_state) {
             return;
         }
-        let updates = self.take_pending_async_scroll_updates();
+        let mut updates = self.async_scroll_update_outbox.take_updates(user_scroll_gesture_state);
+        updates.document_id = self.async_scroll_tree.document_id();
         self.host.post_to_web_content(
             self.web_content_client_id,
             compositor_web_content_client::messages::AsyncScrollUpdates {
@@ -212,13 +238,12 @@ impl ContextState {
         );
     }
 
-    /// Returns whether the overlays have to repaint all of the viewport. The page's next frame repaints all of it when
-    /// its size changes, but the paused debugger's page does not paint again, and a new pixel ratio alone need not
-    /// repaint the page.
+    /// Returns whether the overlays need a frame of their own to be drawn at the new viewport size or pixel ratio. The
+    /// page presents a frame at a new size, but the paused debugger's page does not paint again, and a new pixel ratio
+    /// alone need not repaint the page.
     pub fn viewport_size_updated(&mut self, viewport_size: IntSize, device_pixel_ratio: f64) -> bool {
         let only_the_pixel_ratio_changed =
             viewport_size == self.viewport_size && device_pixel_ratio != self.device_pixel_ratio;
-        self.scene.forget_whether_animated_content_may_affect_viewport();
         if self.viewport_size != viewport_size {
             self.keyboard_scroll_controller.forget_target();
         }
@@ -229,23 +254,24 @@ impl ContextState {
             || (only_the_pixel_ratio_changed && ui_overlays.picture_in_picture_controls.is_some())
     }
 
-    pub fn set_ui_overlays(&mut self, ui_overlays: UIOverlays, now: MonotonicTime) -> UIOverlaysChange {
+    /// Answers whether the overlays changed.
+    pub fn set_ui_overlays(&mut self, ui_overlays: UIOverlays, now: MonotonicTime) -> bool {
         let shows_paused_debugger = ui_overlays.paused_debugger.is_some();
-        let change = self.overlays.set_ui_overlays(ui_overlays, now);
-        if change == UIOverlaysChange::RepaintsEverything && shows_paused_debugger {
+        let changed = self.overlays.set_ui_overlays(ui_overlays, now);
+        if changed && shows_paused_debugger {
             self.end_keyboard_scroll_gesture();
         }
-        change
+        changed
     }
 
     pub fn set_compositor_layers_overlay_needs_frames_until(&mut self, until: Option<MonotonicTime>) {
         self.overlays.set_compositor_layers_overlay_needs_frames_until(until);
     }
 
-    /// What the fades of the overlays repaint of the viewport as they advance to the frame.
-    pub fn advance_overlay_fades(&mut self, frame_time: MonotonicTime) -> Option<IntRect> {
-        self.overlays
-            .advance_fades(frame_time, self.viewport_size, self.device_pixel_ratio)
+    /// Advances the fades of the overlays to a frame, and answers whether any of them changed. The frame finds what
+    /// changed by comparing what the overlays draw over it with what they drew over the frame before.
+    pub fn advance_overlay_fades(&mut self, frame_time: MonotonicTime) -> bool {
+        self.overlays.advance_fades(frame_time)
     }
 
     /// Whether the compositor layers overlay needs the frame, which rasters no tile again for that.
@@ -284,7 +310,32 @@ impl ContextState {
         scroll_offsets
     }
 
-    fn frame_inputs_as_presented_now(&mut self, now: MonotonicTime) -> FrameInputs {
+    pub(crate) fn with_layer_plan_viewport<R>(
+        &mut self,
+        viewport: IntRect,
+        choose: impl FnOnce(&mut ContextScene, IntRect, &[FloatPoint]) -> R,
+    ) -> R {
+        self.tell_scene_the_scrollers_in_use();
+        // A plan holds wherever the document's scroller, the scrollers in use and the sticky nodes are, and is made for
+        // the scroll offset that a frame presents of every other scroll node.
+        let stretched_scroll_state_snapshot = self.scroll_state_snapshot_stretched_by_elastic_overscrolls();
+        let presented_scroll_state_snapshot = stretched_scroll_state_snapshot
+            .as_ref()
+            .unwrap_or(&self.scroll_state_snapshot);
+        choose(
+            &mut self.scene,
+            viewport,
+            presented_scroll_state_snapshot.device_offsets(),
+        )
+    }
+
+    fn frame_inputs_as_presented_now(
+        &mut self,
+        now: MonotonicTime,
+        layer_plan: LayerPlanForFrame,
+        viewport_to_frame: AffineTransform,
+    ) -> FrameInputs {
+        assert!(!self.sticky_offsets_are_stale);
         let stretched_scroll_state_snapshot = self.scroll_state_snapshot_stretched_by_elastic_overscrolls();
         let presented_scroll_state_snapshot =
             stretched_scroll_state_snapshot.unwrap_or_else(|| self.scroll_state_snapshot.clone());
@@ -296,9 +347,12 @@ impl ContextState {
             self.device_pixel_ratio,
             &self.host.overlay_label_shaper(self.context_id),
         );
+        let raster = self.scene.raster_of_frame(viewport_to_frame);
         FrameInputs {
-            visual_context_tree: self.scene.visual_context_tree_for_compositing().clone(),
-            layer_plan: self.scene.layer_plan_unless_visual_viewport_differs().cloned(),
+            visual_context_tree: raster.visual_context_tree,
+            raster_to_frame: raster.raster_to_frame,
+            layer_plan,
+            raster_scale: raster.raster_scale,
             presented_scroll_state_snapshot,
             scrollbars,
             painted_at: now,
@@ -356,12 +410,18 @@ impl ContextState {
     }
 
     /// Each frame shows the scrollbars as of when it is painted, so this updates which of them are shown. Empty until a
-    /// display list is installed.
-    pub fn frame_inputs(&mut self, now: MonotonicTime) -> Option<FrameInputs> {
+    /// display list is installed. `viewport_to_frame` places the viewport in the pixels of the frame.
+    pub(crate) fn frame_inputs(
+        &mut self,
+        now: MonotonicTime,
+        layer_plan: Option<LayerPlanForFrame>,
+        viewport_to_frame: AffineTransform,
+    ) -> Option<FrameInputs> {
         self.update_scrollbar_visibility(now);
         self.scene.display_list().as_ref()?;
+        let layer_plan = layer_plan.expect("a scene with a display list has a plan of layers for its frames");
         self.ask_render_clock_for_display_list_where_scrolled_past_its_window();
-        Some(self.frame_inputs_as_presented_now(now))
+        Some(self.frame_inputs_as_presented_now(now, layer_plan, viewport_to_frame))
     }
 
     fn ask_render_clock_for_display_list_where_scrolled_past_its_window(&mut self) {
@@ -381,7 +441,7 @@ impl ContextState {
             .asks_for_display_list_where_scrolled(&ShownOfDisplayList {
                 display_list_id: display_list.id(),
                 window,
-                visual_context_tree: visual_context_tree.as_arc(),
+                visual_context_tree,
                 scroll_state_snapshot: &self.scroll_state_snapshot,
                 viewport_size: self.viewport_size,
             });
@@ -396,7 +456,10 @@ impl ContextState {
         }
     }
 
-    pub fn frame_inputs_for_screenshot(&mut self, now: MonotonicTime) -> ScreenshotInputs {
+    /// The inputs of a screenshot of `rect_shown` of the viewport, in its device pixels. That can reach past the viewport
+    /// the compositor knows of on any side, as a full-page screenshot of a scrolled page or one taken after the page
+    /// changes its device pixel ratio does, so the screenshot is planned for a viewport that holds both.
+    pub fn frame_inputs_for_screenshot(&mut self, now: MonotonicTime, rect_shown: IntRect) -> ScreenshotInputs {
         assert!(self.scene.display_list().is_some());
         // Screenshot requests can arrive between display ticks, so sample animations and scrollbar visibility at capture
         // time.
@@ -404,13 +467,28 @@ impl ContextState {
         self.advance_visual_animations(capture_time);
         self.update_scrollbar_visibility(now);
         let scrollbar_fades_changed = self.advance_scrollbar_fades(capture_time);
+        let viewport = self.viewport_rect().united(rect_shown);
+        let layer_plan = self.with_layer_plan_viewport(viewport, |scene, viewport, offsets| {
+            let (list, wanted) = scene
+                .wanted_layer_plan(viewport, offsets)
+                .expect("a scene with a display list has a tree");
+            LayerPlanForFrame::Held(
+                scene
+                    .reuse_layer_plan(&list, &wanted)
+                    .unwrap_or_else(|| ContextScene::make_layer_plan(wanted)),
+            )
+        });
         ScreenshotInputs {
-            frame_inputs: self.frame_inputs_as_presented_now(capture_time),
+            frame_inputs: self.frame_inputs_as_presented_now(
+                capture_time,
+                layer_plan,
+                AffineTransform::identity().translated(-rect_shown.x as f32, -rect_shown.y as f32),
+            ),
             scrollbar_fades_changed,
         }
     }
 
-    fn apply_visual_viewport_scroll_delta(&mut self, delta: FloatPoint) -> Option<VisualViewportScrollDelta> {
+    fn apply_visual_viewport_scroll_delta(&mut self, delta: FloatPoint) -> Option<FloatPoint> {
         if delta.is_zero() {
             return None;
         }
@@ -436,41 +514,15 @@ impl ContextState {
         }
         transform.matrix.elements[0][3] = new_x;
         transform.matrix.elements[1][3] = new_y;
-        self.scene.set_async_visual_viewport_transform(transform);
-        self.visual_viewport_document_id = Some(document_id);
-        self.note_user_input_scrolled(AsyncScrollNodeStableID {
-            node_id: document_id,
-            kind: AsyncScrollNodeKind::VisualViewport,
-            pseudo_element_type: 0,
-        });
-        self.rebuild_wheel_hit_test_targets();
-        Some(VisualViewportScrollDelta {
-            scroll_offset: AsyncScrollOffset {
-                stable_node_id: AsyncScrollNodeStableID {
-                    node_id: document_id,
-                    kind: AsyncScrollNodeKind::VisualViewport,
-                    pseudo_element_type: 0,
-                },
-                compositor_scroll_offset: visual_viewport_scroll_offset(&transform),
-                unadopted_scroll_delta: consumed_delta.scaled(1.0 / scale),
-                last_relative_scroll_delta: Default::default(),
-                visual_viewport_scale: Some(scale),
-                applied_scroll_request_id: 0,
-                user_input_scroll_count: 0,
-                context_user_input_scroll_count: 0,
-            },
-            consumed_delta,
-        })
+        self.move_visual_viewport(Some(document_id), transform, VisualViewportMoveCause::Pan);
+        Some(consumed_delta)
     }
 
     /// Pans the visual viewport of a zoomed page by as much of a delta in screen pixels as it has room for, and returns
     /// that part of the delta.
     pub(super) fn pan_visual_viewport_by(&mut self, delta_in_screen_pixels: FloatPoint) -> FloatPoint {
-        let Some(delta) = self.apply_visual_viewport_scroll_delta(delta_in_screen_pixels) else {
-            return Default::default();
-        };
-        self.store_pending_async_scroll_offsets(&[delta.scroll_offset], None);
-        delta.consumed_delta
+        self.apply_visual_viewport_scroll_delta(delta_in_screen_pixels)
+            .unwrap_or_default()
     }
 
     pub(super) fn scroll_offsets_by_stable_id(&self) -> HashMap<AsyncScrollNodeStableID, FloatPoint> {
@@ -509,70 +561,99 @@ impl ContextState {
             {
                 self.scroll_offsets_differ_from_last_frame = true;
             }
-            let kept_scroll_offset = self
-                .async_scroll_tree
-                .set_scroll_offset_leaving_sticky_offsets_unresolved(
-                    node,
-                    known_scroll_offset,
-                    &mut self.scroll_state_snapshot,
-                );
+            let kept_scroll_offset = self.async_scroll_tree.set_scroll_offset_of_node(
+                node,
+                known_scroll_offset,
+                &mut self.scroll_state_snapshot,
+            );
             kept_any_scroll_offset = true;
             if node.is_viewport {
                 viewport_scroll_offset = Some(kept_scroll_offset);
             }
             // A box whose scroll range shrank past its offset is told where it ended up.
             if kept_scroll_offset != known_scroll_offset {
-                clamped_scroll_offsets.push(AsyncScrollOffset {
-                    stable_node_id: node.stable_node_id,
-                    compositor_scroll_offset: kept_scroll_offset,
-                    unadopted_scroll_delta: kept_scroll_offset - known_scroll_offset,
-                    last_relative_scroll_delta: Default::default(),
-                    visual_viewport_scale: None,
-                    applied_scroll_request_id: 0,
-                    user_input_scroll_count: 0,
-                    context_user_input_scroll_count: 0,
-                });
+                clamped_scroll_offsets.push((node.stable_node_id, kept_scroll_offset));
             }
         }
         // Resolving sticky offsets walks the whole visual context tree, so it runs once, after every offset is kept.
         if kept_any_scroll_offset {
-            resolve_sticky_offsets(
-                self.scene.current_visual_context_tree(),
-                &mut self.scroll_state_snapshot,
-            );
+            self.sticky_offsets_are_stale = true;
+            self.resolve_stale_sticky_offsets();
         }
-        if !clamped_scroll_offsets.is_empty() {
-            self.store_pending_async_scroll_offsets(&clamped_scroll_offsets, None);
+        for (stable_node_id, scroll_offset) in clamped_scroll_offsets {
+            self.scroll_snap_controller.did_move_scroller(stable_node_id);
+            self.record_scroll_offset_report(stable_node_id, scroll_offset);
         }
         viewport_scroll_offset
     }
 
-    pub(super) fn store_pending_async_scroll_offsets(
+    pub(super) fn resolve_stale_sticky_offsets(&mut self) {
+        if !self.sticky_offsets_are_stale {
+            return;
+        }
+        resolve_sticky_offsets(
+            self.scene.current_visual_context_tree(),
+            &mut self.scroll_state_snapshot,
+        );
+        self.sticky_offsets_are_stale = false;
+    }
+
+    pub(super) fn record_scroll_offset_report(
         &mut self,
-        scroll_offsets: &[AsyncScrollOffset],
-        operation_id: Option<AsyncScrollOperationID>,
+        stable_node_id: AsyncScrollNodeStableID,
+        compositor_scroll_offset: FloatPoint,
     ) {
-        self.scene.forget_whether_animated_content_may_affect_viewport();
-        let mut stamped_scroll_offsets = Vec::with_capacity(scroll_offsets.len());
-        for mut scroll_offset in scroll_offsets.iter().cloned() {
-            scroll_offset.applied_scroll_request_id = self
-                .applied_scroll_request_ids
-                .get(&scroll_offset.stable_node_id)
-                .copied()
-                .unwrap_or(0);
-            scroll_offset.user_input_scroll_count = self
-                .user_input_scroll_counts
-                .get(&scroll_offset.stable_node_id)
-                .copied()
-                .unwrap_or(0);
-            scroll_offset.context_user_input_scroll_count = self.context_user_input_scroll_count;
-            stamped_scroll_offsets.push(scroll_offset);
-        }
+        self.record_scroll_offset_report_of_scroll(stable_node_id, compositor_scroll_offset, Default::default(), None);
+    }
+
+    pub(super) fn record_relative_scroll_offset_report(
+        &mut self,
+        stable_node_id: AsyncScrollNodeStableID,
+        compositor_scroll_offset: FloatPoint,
+        relative_scroll_delta: FloatPoint,
+    ) {
+        self.record_scroll_offset_report_of_scroll(
+            stable_node_id,
+            compositor_scroll_offset,
+            relative_scroll_delta,
+            None,
+        );
+    }
+
+    pub(super) fn record_visual_viewport_offset_report(
+        &mut self,
+        document_id: UniqueNodeId,
+        visual_viewport_transform: &TransformWithOrigin,
+    ) {
+        self.record_scroll_offset_report_of_scroll(
+            visual_viewport_stable_node_id(document_id),
+            visual_viewport_scroll_offset(visual_viewport_transform),
+            Default::default(),
+            Some(visual_viewport_transform.matrix.elements[0][0]),
+        );
+    }
+
+    fn record_scroll_offset_report_of_scroll(
+        &mut self,
+        stable_node_id: AsyncScrollNodeStableID,
+        compositor_scroll_offset: FloatPoint,
+        last_relative_scroll_delta: FloatPoint,
+        visual_viewport_scale: Option<f32>,
+    ) {
         self.async_scroll_update_outbox
-            .record_scroll_offsets(&stamped_scroll_offsets);
+            .record_scroll_offset(&AsyncScrollOffset {
+                stable_node_id,
+                compositor_scroll_offset,
+                last_relative_scroll_delta,
+                device_pixels_per_css_pixel: self.async_scroll_tree.device_pixels_per_css_pixel(),
+                visual_viewport_scale,
+                applied_scroll_request_id: self
+                    .applied_scroll_request_ids
+                    .get(&stable_node_id)
+                    .copied()
+                    .unwrap_or(0),
+                user_input_scroll_count: self.user_input_scroll_counts.get(&stable_node_id).copied().unwrap_or(0),
+            });
         self.scroll_offsets_differ_from_last_frame = true;
-        if let Some(id) = operation_id {
-            self.async_scroll_update_outbox.complete_operation(id);
-        }
     }
 }

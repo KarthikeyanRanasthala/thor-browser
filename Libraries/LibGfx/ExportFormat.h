@@ -14,11 +14,27 @@ namespace Gfx {
     X(Luminance8)                   \
     X(LuminanceAlpha88)             \
     X(Alpha8)                       \
+    X(Red8)                         \
+    X(RG88)                         \
     X(RGB565)                       \
     X(RGBA5551)                     \
     X(RGBA4444)                     \
     X(RGB888)                       \
-    X(RGBA8888)
+    X(RGBA8888)                     \
+    X(Luminance32F)                 \
+    X(LuminanceAlpha32F)            \
+    X(Alpha32F)                     \
+    X(Red32F)                       \
+    X(RG32F)                        \
+    X(RGB32F)                       \
+    X(RGBA32F)                      \
+    X(Luminance16F)                 \
+    X(LuminanceAlpha16F)            \
+    X(Alpha16F)                     \
+    X(Red16F)                       \
+    X(RG16F)                        \
+    X(RGB16F)                       \
+    X(RGBA16F)
 
 enum class ExportFormat : u8 {
 #define ENUMERATE_EXPORT_FORMAT(format) format,

@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 
 pub const TILE_WIDTH_IN_DEVICE_PIXELS: i32 = 1024;
 pub const TILE_HEIGHT_IN_DEVICE_PIXELS: i32 = 512;
-const MAXIMUM_CELLS_CONTENT_IS_FOLLOWED_INTO_ONE_BY_ONE: u64 = 4096;
+/// How far past its part of a cell a tile holds what lies around it, so that a tile shown scaled or at a fraction of a
+/// pixel blends its edges with the pixels of the tiles beside it instead of repeating its own edge.
+pub const TILE_BORDER_IN_DEVICE_PIXELS: i32 = 1;
 
 /// A cell of the tile grid of a layer's raster space, which starts at the space's origin.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -41,6 +43,12 @@ impl TileCoord {
             TILE_HEIGHT_IN_DEVICE_PIXELS,
         )
     }
+}
+
+/// `part_of_cell` with the border its tile holds around it.
+pub const fn with_tile_border(part_of_cell: IntRect) -> IntRect {
+    let border = TILE_BORDER_IN_DEVICE_PIXELS;
+    part_of_cell.inflated_edges(border, border, border, border)
 }
 
 impl Ord for TileCoord {
@@ -151,14 +159,6 @@ impl CellRange {
             && (self.first_column..=self.last_column).contains(&coord.column)
     }
 
-    pub fn contains_range(self, other: Self) -> bool {
-        other.is_empty()
-            || (self.first_row <= other.first_row
-                && other.last_row <= self.last_row
-                && self.first_column <= other.first_column
-                && other.last_column <= self.last_column)
-    }
-
     pub fn intersected(self, other: Self) -> Self {
         let intersection = Self {
             first_row: self.first_row.max(other.first_row),
@@ -178,24 +178,6 @@ impl CellRange {
         (self.first_row..=self.last_row)
             .flat_map(move |row| columns.clone().map(move |column| TileCoord::new(column, row)))
     }
-}
-
-/// The cells that `rect` reaches into, row by row. A caller bounds `rect` first, since a rect far larger than the
-/// viewport reaches into a great many cells; to find what a map holds within a rect of any size, it uses
-/// `entries_within` or `for_each_entry_within`.
-pub fn tile_coords_touching(rect: IntRect) -> impl Iterator<Item = TileCoord> {
-    CellRange::touched_by(rect).coords()
-}
-
-/// Whether content within `rect` reaches too many cells to be followed into each of them, and is taken to reach every
-/// cell it can instead.
-pub fn reaches_too_many_cells_to_follow_one_by_one(rect: IntRect) -> bool {
-    tile_count_touching(rect) > MAXIMUM_CELLS_CONTENT_IS_FOLLOWED_INTO_ONE_BY_ONE
-}
-
-/// How many cells `rect` reaches into.
-pub fn tile_count_touching(rect: IntRect) -> u64 {
-    CellRange::touched_by(rect).cell_count()
 }
 
 // A map is looked up row by row where the range has no more rows than the map has entries, and walked whole otherwise,
@@ -222,23 +204,29 @@ pub fn entries_within<V>(cells: &BTreeMap<TileCoord, V>, range: CellRange) -> im
         .chain(entries_walked.into_iter().flatten())
 }
 
-/// Visits the entries of `cells` within `range`, row by row, at the cost `entries_within` has.
-pub fn for_each_entry_within<V>(
-    cells: &mut BTreeMap<TileCoord, V>,
+/// Visits the entries in a slice sorted by row and column. For a small number of new cells
+/// a single pass avoids a binary search per row. A sparse range can cover many more rows
+/// than there are cells, so walk the slice in that case too.
+pub(super) fn for_each_entry_within<V>(
+    cells: &mut [(TileCoord, V)],
     range: CellRange,
     mut visit: impl FnMut(TileCoord, &mut V),
 ) {
     if range.is_empty() {
         return;
     }
-    if !looks_up_rows_of_range(cells, range) {
-        for (coord, value) in cells.iter_mut().filter(|(coord, _)| range.contains(**coord)) {
+    // In a release replay, scanning about twelve cells cost as much as looking up one row.
+    const CELLS_PER_ROW_LOOKUP: u64 = 12;
+    if range.row_count() * CELLS_PER_ROW_LOOKUP >= cells.len() as u64 {
+        for (coord, value) in cells.iter_mut().filter(|(coord, _)| range.contains(*coord)) {
             visit(*coord, value);
         }
         return;
     }
     for row in range.first_row..=range.last_row {
-        for (coord, value) in cells.range_mut(first_and_last_coord_of_row(range, row)) {
+        let coords = first_and_last_coord_of_row(range, row);
+        let first = cells.partition_point(|(coord, _)| coord < coords.start());
+        for (coord, value) in cells[first..].iter_mut().take_while(|(coord, _)| coord <= coords.end()) {
             visit(*coord, value);
         }
     }
@@ -250,12 +238,13 @@ mod tests {
 
     #[test]
     fn a_rect_touches_the_cells_it_reaches_into_row_by_row() {
-        let coords: Vec<TileCoord> = tile_coords_touching(IntRect::new(
+        let coords: Vec<TileCoord> = CellRange::touched_by(IntRect::new(
             TILE_WIDTH_IN_DEVICE_PIXELS - 6,
             10,
             TILE_WIDTH_IN_DEVICE_PIXELS + 44,
             TILE_HEIGHT_IN_DEVICE_PIXELS - 6,
         ))
+        .coords()
         .collect();
         assert_eq!(
             coords,
@@ -272,26 +261,28 @@ mod tests {
 
     #[test]
     fn a_rect_ending_on_a_cell_edge_does_not_touch_the_next_cell() {
-        let coords: Vec<TileCoord> = tile_coords_touching(IntRect::new(
+        let coords: Vec<TileCoord> = CellRange::touched_by(IntRect::new(
             0,
             0,
             TILE_WIDTH_IN_DEVICE_PIXELS,
             2 * TILE_HEIGHT_IN_DEVICE_PIXELS,
         ))
+        .coords()
         .collect();
         assert_eq!(coords, [TileCoord::new(0, 0), TileCoord::new(0, 1)]);
     }
 
     #[test]
     fn cells_left_of_and_above_the_origin_have_negative_coords() {
-        let coords: Vec<TileCoord> =
-            tile_coords_touching(IntRect::new(-1, -TILE_HEIGHT_IN_DEVICE_PIXELS - 1, 2, 1)).collect();
+        let coords: Vec<TileCoord> = CellRange::touched_by(IntRect::new(-1, -TILE_HEIGHT_IN_DEVICE_PIXELS - 1, 2, 1))
+            .coords()
+            .collect();
         assert_eq!(coords, [TileCoord::new(-1, -2), TileCoord::new(0, -2)]);
     }
 
     #[test]
     fn an_empty_rect_touches_no_cell() {
-        assert_eq!(tile_coords_touching(IntRect::new(10, 10, 0, 20)).count(), 0);
+        assert_eq!(CellRange::touched_by(IntRect::new(10, 10, 0, 20)).coords().count(), 0);
         assert!(CellRange::touched_by(IntRect::new(10, 10, 0, 20)).is_empty());
         assert_eq!(CellRange::default(), CellRange::NONE);
     }
@@ -326,7 +317,8 @@ mod tests {
                 .collect();
             assert_eq!(found, expected);
             let mut visited = Vec::new();
-            for_each_entry_within(&mut held.clone(), range, |coord, value| visited.push((coord, *value)));
+            let mut bins: Vec<_> = held.clone().into_iter().collect();
+            for_each_entry_within(&mut bins, range, |coord, value| visited.push((coord, *value)));
             assert_eq!(visited, expected);
         }
     }
@@ -337,8 +329,8 @@ mod tests {
         assert_eq!(window.cell_count(), 25);
         assert!(window.contains(TileCoord::new(8, -6)) && window.contains(TileCoord::new(12, -2)));
         assert!(!window.contains(TileCoord::new(13, -4)));
-        assert!(window.contains_range(CellRange::around(TileCoord::new(11, -3), 1)));
-        assert!(!window.contains_range(CellRange::around(TileCoord::new(12, -4), 1)));
+        assert!(window.holds_every_cell_of(CellRange::around(TileCoord::new(11, -3), 1)));
+        assert!(!window.holds_every_cell_of(CellRange::around(TileCoord::new(12, -4), 1)));
         assert_eq!(
             window.intersected(CellRange::around(TileCoord::new(13, -4), 1)),
             CellRange::touched_by(IntRect::new(

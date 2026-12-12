@@ -7,7 +7,6 @@
 use core::cell::Cell;
 
 use ak::Utf16FlyString;
-use libjs_runtime_macros::Trace;
 
 use crate::console::Console;
 use crate::gc::class::{GcCell, cast_ref, define_cell};
@@ -25,7 +24,7 @@ use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(libgc_api::Trace)]
 pub struct ConsoleObject {
     base: Object,
     console: Cell<Option<Gc<Console>>>,
@@ -82,8 +81,7 @@ impl ConsoleObject {
         define(&names.trace, raw_native!(ConsoleObject::trace));
         define(&names.warn, raw_native!(ConsoleObject::warn));
         define(&names.dir, raw_native!(ConsoleObject::dir));
-        // NB: dirxml is defined with the native function of dir, so ConsoleObject::dirxml is never called.
-        define(&names.dirxml, raw_native!(ConsoleObject::dir));
+        define(&names.dirxml, raw_native!(ConsoleObject::dirxml));
         define(&names.count, raw_native!(ConsoleObject::count));
         define(&names.countReset, raw_native!(ConsoleObject::count_reset));
         define(&names.group, raw_native!(ConsoleObject::group));
@@ -161,7 +159,6 @@ impl ConsoleObject {
     }
 
     // 1.1.11 dirxml(...data) https://console.spec.whatwg.org/#dirxml
-    #[allow(dead_code, reason = "initialize() defines dirxml with dir")]
     fn dirxml(vm: &Vm) -> ThrowCompletionOr<Value> {
         console_of_current_realm(vm).dirxml(vm)
     }

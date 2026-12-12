@@ -27,7 +27,10 @@ public:
     static ImmutableBytes adopt(ByteBuffer);
     static ImmutableBytes adopt_mapped_file(NonnullOwnPtr<MappedFile>);
     static ImmutableBytes adopt_anonymous_buffer(AnonymousBuffer);
+#if !defined(AK_OS_WINDOWS)
     static ErrorOr<ImmutableBytes> map_from_fd_range_and_close(int fd, StringView path, off_t offset, size_t size);
+#endif
+    static ErrorOr<ImmutableBytes> map_from_handle_range(Handle, StringView path, off_t offset, size_t size);
 
     ImmutableBytes() = default;
 
@@ -35,6 +38,8 @@ public:
     [[nodiscard]] bool is_valid() const { return m_impl; }
     [[nodiscard]] bool is_file_backed() const;
     [[nodiscard]] bool is_readonly_mapped() const;
+    // How many ImmutableBytes, slices included, share the storage.
+    [[nodiscard]] size_t holder_count() const;
 
     [[nodiscard]] size_t size() const { return m_length; }
     [[nodiscard]] ReadonlyBytes bytes() const LIFETIME_BOUND;

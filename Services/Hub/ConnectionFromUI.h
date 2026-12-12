@@ -43,6 +43,10 @@ private:
     virtual void crash_reports_changed() override;
 
     static View* find_view(u64 view_id);
+    // The view, for input and actions of the user that reach its page. A view that does not accept input, such as an
+    // extension popup that the UI has not shown yet, gets none of them. Answers to dialogs and pickers that the page
+    // opened itself still arrive, as the page waits for them.
+    static View* find_view_accepting_input(u64 view_id);
 
     // The requests that the UI has asked us to make, as it has no network of its own.
     HashMap<u64, NonnullRefPtr<Requests::Request>> m_requests;
@@ -95,12 +99,16 @@ private:
     virtual Messages::HubServer::ViewKeepStateForDiscardingResponse view_keep_state_for_discarding(u64 view_id) override;
     virtual void view_restore_state_of_discarded_tab(u64 view_id, u64 discarded_tab_state_id) override;
     virtual void view_decline_discard(u64 view_id) override;
+    virtual Messages::HubServer::ViewUnloadByUserCheckResponse view_unload_by_user_check(u64 view_id) override;
+    virtual void view_unload_by_user(u64 view_id) override;
     virtual void forget_state_of_discarded_tab(u64 discarded_tab_state_id) override;
+    virtual void release_held_source_of_navigation(Utf16String navigation_id) override;
     virtual Messages::HubServer::ViewHistoryStepAtDeltaResponse view_history_step_at_delta(u64 view_id, i32 delta) override;
     virtual Messages::HubServer::ViewLookUpSelectedTextAtResponse view_look_up_selected_text_at(u64 view_id, Gfx::IntPoint position) override;
     virtual Messages::HubServer::ViewPageDescriptionResponse view_page_description(u64 view_id) override;
     virtual void view_set_site_permission(u64 view_id, URL::Origin origin, Web::Permissions::PermissionName name, Optional<WebView::PermissionDecision> decision) override;
     virtual void view_did_show_permission_prompt(u64 view_id, WebView::PermissionPromptRequest request) override;
+    virtual void view_did_choose_permission_prompt_device(u64 view_id, WebView::PermissionPromptRequest request, ByteString device_id) override;
     virtual void view_load_navigation(u64 view_id, Web::HTML::PreparedNavigationDescriptor navigation) override;
     virtual void view_open_navigation_in_new_tab(u64 view_id, Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab) override;
     virtual void view_open_navigation_in_new_window(u64 view_id, Web::HTML::PreparedNavigationDescriptor navigation, WebView::IsPrivate is_private) override;
@@ -123,6 +131,12 @@ private:
     virtual void finish_prepared_close(u64 close_id) override;
     virtual void pip_did_resize(u64 view_id, Gfx::IntSize size) override;
     virtual void pip_did_close(u64 view_id, bool video_keeps_playing) override;
+    virtual void extension_action_clicked(u64 owner_view_id, String extension_id) override;
+    virtual void set_extension_pinned(String extension_id, bool pinned) override;
+    virtual void extension_popup_did_show(u64 view_id) override;
+    virtual void extension_popup_dismissed(u64 view_id) override;
+    virtual void install_extension_from_file(ByteString path) override;
+    virtual void answer_extension_install(u64 request_id, bool accepted) override;
     virtual void notification_shown(u64 id) override;
     virtual void notification_failed(u64 id) override;
     virtual void notification_clicked(u64 id) override;
@@ -131,7 +145,7 @@ private:
     virtual void geolocation_position(u64 id, Core::GeolocationCoordinates coordinates) override;
     virtual void geolocation_error(u64 id, Core::GeolocationError error) override;
     virtual void geolocation_authorization_changed(Core::GeolocationAuthorization authorization) override;
-    virtual void microphone_authorization_changed(WebView::MicrophoneAuthorization authorization) override;
+    virtual void capture_authorization_changed(WebView::CaptureDevice device, WebView::CaptureAuthorization authorization) override;
     virtual void default_browser_status_changed(WebView::DefaultBrowserStatus status) override;
     virtual void default_browser_make_default_finished(bool failed, Optional<String> system_message) override;
     virtual void gamepad_connected(Web::Gamepad::GamepadDescription description, Web::Gamepad::GamepadState state) override;
@@ -145,6 +159,7 @@ private:
     virtual void spell_checker_checked(u64 request_id, Vector<Web::SpellingError> errors) override;
     virtual void spell_checker_guessed(u64 request_id, Vector<Utf16String> guesses) override;
     virtual void spell_checker_suggested(u64 request_id, Optional<Web::WritingSuggestion> suggestion) override;
+    virtual void spell_checker_found_text_replacement(u64 request_id, Optional<Web::TextReplacement> replacement) override;
     virtual void external_url_handler_resolved(u64 request_id, Optional<u64> handler_id, String application_name, bool is_ladybird) override;
     virtual void external_url_launched(u64 request_id, bool launched) override;
     virtual void cancel_download(u64 id) override;
@@ -158,8 +173,11 @@ private:
     virtual void answer_clipboard_item(u64 request_id, Web::Clipboard::SystemClipboardItem item) override;
     virtual void answer_download_path(u64 request_id, Optional<ByteString> path) override;
     virtual void update_settings(u64 change_id, ByteString changes_json) override;
+    virtual void set_private_force_dark_for_host(String host, Optional<bool> enabled) override;
     virtual void view_answer(u64 view_id, u64 answer_id, bool answer) override;
     virtual void view_answer_permission_request(u64 view_id, u64 answer_id, Web::Permissions::PromptOutcome outcome) override;
+    virtual void view_answer_passkey_choice(u64 view_id, u64 answer_id, Optional<u32> index) override;
+    virtual void view_answer_pin(u64 view_id, u64 answer_id, Optional<String> pin) override;
     virtual void destroy_view(u64 view_id) override;
     virtual void view_set_viewport(u64 view_id, Web::DevicePixelSize size, double device_pixel_ratio) override;
     virtual void view_set_system_theme(u64 view_id, Core::AnonymousBuffer theme) override;
@@ -172,7 +190,7 @@ private:
     virtual void view_enqueue_pinch_event(u64 view_id, Web::PinchEvent event) override;
     virtual void view_load(u64 view_id, URL::URL url, Web::Bindings::NavigationHistoryBehavior history_behavior) override;
     virtual void view_load_html(u64 view_id, ByteString html) override;
-    virtual void view_find_in_page(u64 view_id, Utf16String query, AK::CaseSensitivity case_sensitivity, bool highlight_all_matches) override;
+    virtual void view_find_in_page(u64 view_id, Utf16String query, AK::CaseSensitivity case_sensitivity) override;
     virtual void view_set_window_position(u64 view_id, Gfx::IntPoint position) override;
     virtual void view_set_window_size(u64 view_id, Gfx::IntSize size) override;
     virtual void view_set_system_visibility_state(u64 view_id, Web::HTML::VisibilityState visibility_state) override;
@@ -208,12 +226,14 @@ private:
     virtual void view_ignore_misspelling(u64 view_id, Utf16String word) override;
     virtual void view_learn_misspelling(u64 view_id, Utf16String word) override;
     virtual void view_do_context_menu_media_action(u64 view_id, WebView::ContextMenuMediaAction action) override;
+    virtual void view_copy_context_menu_image(u64 view_id) override;
+    virtual void view_set_context_menu_media_playback_rate(u64 view_id, double playback_rate) override;
     virtual void view_debug_request(u64 view_id, ByteString request, ByteString argument) override;
     virtual void view_dump_gc_graph(u64 view_id) override;
     virtual void view_zoom_in(u64 view_id) override;
     virtual void view_zoom_out(u64 view_id) override;
     virtual void view_reset_zoom(u64 view_id) override;
-    virtual void view_set_display_metadata(u64 view_id, Optional<u64> display_id, double maximum_frames_per_second, bool screen_shows_high_dynamic_range) override;
+    virtual void view_set_display_metadata(u64 view_id, Optional<u64> display_id, double maximum_frames_per_second, Optional<float> high_dynamic_range_headroom) override;
     virtual void view_set_scales_frames_to_fit(u64 view_id, bool scales_frames_to_fit) override;
     virtual void view_enable_picture_in_picture_controls(u64 view_id) override;
     virtual void view_update_interface_color_scheme(u64 view_id) override;
@@ -222,7 +242,7 @@ private:
     virtual void view_find_in_page_end(u64 view_id) override;
     virtual void view_report_website_issue(u64 view_id) override;
     virtual void view_request_accessibility_tree(u64 view_id) override;
-    virtual void view_perform_accessibility_action(u64 view_id, i64 node_id, String action) override;
+    virtual void view_perform_accessibility_action(u64 view_id, i64 node_id, String action, Optional<double> value) override;
     virtual void view_clear_node_picker(u64 view_id) override;
     virtual void view_node_picker_hover(u64 view_id, Web::DevicePixelPoint position) override;
     virtual void view_node_picker_pick(u64 view_id, Web::DevicePixelPoint position) override;
@@ -233,7 +253,7 @@ private:
     virtual void view_prompt_closed(u64 view_id, Optional<Utf16String> response) override;
     virtual void view_color_picker_update(u64 view_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) override;
     virtual void view_date_picker_closed(u64 view_id, Optional<Utf16String> picked_value) override;
-    virtual void view_select_dropdown_closed(u64 view_id, Optional<u32> selected_item_id) override;
+    virtual void view_select_dropdown_closed(u64 view_id, u64 request_id, Optional<u32> selected_item_id) override;
     virtual void view_set_marked_text_from_input_method(u64 view_id, Utf16String text) override;
     virtual void view_commit_text_from_input_method(u64 view_id, Utf16String text, i32 replacement_start, i32 replacement_length) override;
     virtual void view_toggle_page_mute_state(u64 view_id) override;
@@ -241,6 +261,8 @@ private:
     virtual void view_request_close(u64 view_id) override;
     virtual void view_exit_fullscreen(u64 view_id) override;
     virtual void view_deny_fullscreen_window(u64 view_id) override;
+    virtual void view_exit_pointer_lock(u64 view_id) override;
+    virtual void view_did_capture_pointer(u64 view_id) override;
     virtual void view_set_is_fullscreen(u64 view_id, Web::ViewportIsFullscreen is_fullscreen) override;
     virtual void view_reset_site_permissions(u64 view_id, URL::Origin origin) override;
 };
