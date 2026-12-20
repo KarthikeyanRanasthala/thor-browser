@@ -82,6 +82,7 @@ jobs:
 
       - name: Build browser and renderer tests
         run: |
+          export THOR_BROWSER_VERSION="${GITHUB_REF_NAME#thor-browser-release-v}"
           jobs=$(sysctl -n hw.ncpu)
           python3 Meta/ladybird.py build --preset "$PRESET" -j "$jobs" Ladybird
           targets=(WebDriver TestThorVGPainter)
