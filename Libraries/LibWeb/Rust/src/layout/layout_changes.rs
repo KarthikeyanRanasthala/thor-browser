@@ -10,7 +10,7 @@
 use super::LayoutNodeArena;
 use super::math_formatting_context::MathAttributeFacts;
 use super::node_data::{NodeFlag, NodeSlotId};
-use super::svg_formatting_context::{FfiFloatPoint, FfiSvgAttributeFacts, FfiSvgTextPosition};
+use super::svg_formatting_context::{FfiFloatPoint, FfiSvgTextPosition, SvgAttributeFacts};
 use super::tree_mutation::{HostCalls, HostWorkDue, OwedHostWork};
 use super::used_values::FfiCssPixelPoint;
 use crate::css::css_pixels::CssPixelPoint;
@@ -61,7 +61,7 @@ pub(crate) enum LayoutChange {
     /// take the new identity along with their bindings, and the old one leaves every row carrying it. The host clears the
     /// layout tree update marks the new one's previous holder left as it queues the change.
     StyleNodeChanged {
-        old: Option<StyleNodeID>,
+        old: StyleNodeID,
         new: Option<StyleNodeID>,
         generated_for: SmallVec<[u8; 4]>,
     },
@@ -97,7 +97,7 @@ pub(crate) enum LayoutChange {
     /// What the SVG element's presentation attributes parse to, with the points of a `<polyline>` or `<polygon>`.
     SvgAttributeFacts {
         element: StyleNodeID,
-        facts: Box<FfiSvgAttributeFacts>,
+        facts: Box<SvgAttributeFacts>,
         points: Box<[FfiFloatPoint]>,
         text_positions: Box<[FfiSvgTextPosition]>,
     },
@@ -106,10 +106,16 @@ pub(crate) enum LayoutChange {
         element: StyleNodeID,
         facts: Box<MathAttributeFacts>,
     },
-    /// The resources an SVG graphics element's style names: its mask, clip path, fill and stroke.
+    /// The resources an SVG graphics element's style names: its mask, clip path, fill, stroke and markers.
     SvgStyleReferences {
         element: StyleNodeID,
-        references: [u32; 4],
+        references: [u32; 7],
+    },
+    /// The masks the mask layers of a CSS box with more than one mask layer name, one per layer, or 0 for a layer that
+    /// names none.
+    CssBoxMaskLayerReferences {
+        element: StyleNodeID,
+        references: Box<[u32]>,
     },
     /// The clip paths the styles of an element's `::before` and `::after` name.
     PseudoElementClipPathReferences {
@@ -218,6 +224,7 @@ impl LayoutChange {
             | Self::SvgAttributeFacts { .. }
             | Self::MathAttributeFacts { .. }
             | Self::SvgStyleReferences { .. }
+            | Self::CssBoxMaskLayerReferences { .. }
             | Self::PseudoElementClipPathReferences { .. }
             | Self::SetDocumentIsDecodedSvg(_)
             | Self::SetNodeFlag { .. }
@@ -291,15 +298,13 @@ impl LayoutChange {
                 new,
                 generated_for,
             } => {
-                if let (Some(old), Some(new)) = (old, new) {
+                if let Some(new) = new {
                     arena.move_bound_rows_to_style_node(old, new);
                     for generated_for in generated_for {
                         arena.move_bound_pseudo_element_rows_to_style_node(old, generated_for, new);
                     }
                 }
-                if let Some(old) = old {
-                    arena.forget_style_node(old);
-                }
+                arena.forget_style_node(old);
             }
             Self::SetAnchorNameElements {
                 scope_host,
@@ -328,6 +333,9 @@ impl LayoutChange {
             Self::MathAttributeFacts { element, facts } => arena.set_style_node_math_attribute_facts(element, *facts),
             Self::SvgStyleReferences { element, references } => {
                 arena.set_style_node_svg_style_references(element, references);
+            }
+            Self::CssBoxMaskLayerReferences { element, references } => {
+                arena.set_style_node_css_box_mask_layer_references(element, references);
             }
             Self::PseudoElementClipPathReferences { element, references } => {
                 arena.set_style_node_pseudo_element_clip_path_references(element, references);
@@ -492,9 +500,7 @@ impl LayoutWrite<'_> {
             }
             Self::RetireSubtree { root } => {
                 if arena.slot_is_live(root) {
-                    super::layout_node_arena::prepare_subtree_for_detach(host_calls, arena, root);
-                    arena.detach_from_parent(root);
-                    host_calls.free_subtree(arena, root);
+                    host_calls.retire_subtree(arena, root);
                 }
                 false
             }
@@ -583,11 +589,15 @@ pub extern "C" fn render_state_record_partial_relayout_escape(host: &DocumentHos
     queue(host, LayoutChange::RecordPartialRelayoutEscape);
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_relayout_position_options_after_scroll(host: &DocumentHost) {
+    relayout_position_options_after_scroll(host);
+}
+
 /// Marks the boxes laid out with position options for relayout where the host scrolled a box since the last layout
 /// update. A scroll leaves layout up to date until then, or until a geometry read, as hit testing and painting clamp
 /// scroll offsets after the layout they read.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_relayout_position_options_after_scroll(host: &DocumentHost) {
+pub(super) fn relayout_position_options_after_scroll(host: &DocumentHost) {
     if !host.take_scrolled_since_layout_update()
         || host
             .known_arena_facts()
@@ -632,12 +642,18 @@ pub(crate) fn style_node_changed(
     new: Option<StyleNodeID>,
     generated_for: &[u8],
 ) {
-    let change = LayoutChange::StyleNodeChanged {
-        old,
-        new,
-        generated_for: SmallVec::from_slice(generated_for),
-    };
-    queue(host, change);
+    // A node getting its first identity has no bound rows to move or old identity to forget.
+    // The new identity can still have marks left by a previous holder.
+    if let Some(old) = old {
+        queue(
+            host,
+            LayoutChange::StyleNodeChanged {
+                old,
+                new,
+                generated_for: SmallVec::from_slice(generated_for),
+            },
+        );
+    }
     if let Some(new) = new {
         host.write_marks(super::tree_update_marks::LayoutTreeUpdateMarkWrite::Clear(new));
     }
@@ -676,12 +692,7 @@ pub extern "C" fn render_state_set_implicit_anchor_element(host: &DocumentHost, 
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_element_scroll_offset(host: &DocumentHost, element: u32, offset: FfiCssPixelPoint) {
-    let Some(element) = StyleNodeID::from_raw(element) else {
-        return;
-    };
-    let offset = offset.into();
+pub(crate) fn set_element_scroll_offset(host: &DocumentHost, element: StyleNodeID, offset: CssPixelPoint) {
     host.note_scrolled_since_layout_update();
     queue(host, LayoutChange::SetElementScrollOffset { element, offset });
 }
@@ -726,7 +737,7 @@ pub(crate) fn set_identity_in_focused_text_control(host: &DocumentHost, node: St
 pub(crate) fn set_svg_attribute_facts(
     host: &DocumentHost,
     element: StyleNodeID,
-    facts: FfiSvgAttributeFacts,
+    facts: SvgAttributeFacts,
     points: Box<[FfiFloatPoint]>,
     text_positions: Box<[FfiSvgTextPosition]>,
 ) {
@@ -754,11 +765,19 @@ pub extern "C" fn render_state_set_svg_style_references(
     let Some(element) = StyleNodeID::from_raw(element) else {
         return;
     };
-    set_svg_style_references(host, element, [mask, clip_path, fill, stroke]);
+    set_svg_style_references(host, element, [mask, clip_path, fill, stroke, 0, 0, 0]);
+    // SAFETY: The host calls this on the main thread, for a live element.
+    let references = unsafe { crate::svg::style_references::css_box_mask_layer_reference_atoms(host, element) };
+    set_css_box_mask_layer_references(host, element, references);
 }
 
-/// Publishes the resources the `mask`, `clip-path`, `fill` and `stroke` of the style of the element `element` name.
-pub(crate) fn set_svg_style_references(host: &DocumentHost, element: StyleNodeID, references: [u32; 4]) {
+/// Publishes the masks the mask layers of a CSS box with more than one mask layer name, one per layer.
+pub(crate) fn set_css_box_mask_layer_references(host: &DocumentHost, element: StyleNodeID, references: Box<[u32]>) {
+    queue(host, LayoutChange::CssBoxMaskLayerReferences { element, references });
+}
+
+/// Publishes the resources the style of the element `element` names.
+pub(crate) fn set_svg_style_references(host: &DocumentHost, element: StyleNodeID, references: [u32; 7]) {
     queue(host, LayoutChange::SvgStyleReferences { element, references });
 }
 
@@ -808,11 +827,6 @@ pub(crate) fn set_owned_image_natural_size(host: &DocumentHost, node: NodeSlotId
         natural_size: natural_size.into(),
     };
     queue(host, change);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_invalidate_searchable_text(host: &DocumentHost) {
-    queue(host, LayoutChange::InvalidateSearchableText);
 }
 
 #[unsafe(no_mangle)]

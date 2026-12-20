@@ -41,7 +41,6 @@ use crate::bindings::conversions::ToJs;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{Ref, cell_from_abi, with_temporary_execution_context};
-use crate::bindings::promise::{promise_from_abi, reject_promise};
 use crate::bindings::world::with_call_context;
 use crate::css::css_style_sheet::CSSStyleSheet;
 use crate::html::environments::is_scripting_disabled;
@@ -219,7 +218,7 @@ unsafe fn realm_from_abi(realm: *mut c_void) -> Option<Gc<Realm>> {
     NonNull::new(realm).map(|realm| unsafe { Gc::from_non_null(realm.cast()) })
 }
 
-fn about_blank() -> Url {
+pub(crate) fn about_blank() -> Url {
     basic_parse("about:blank", BasicParseOptions::new()).expect("about:blank is a valid URL")
 }
 
@@ -437,6 +436,18 @@ pub(crate) fn create_a_classic_script(
         host_defined_slot(new_script.script.non_null()),
         source_line_number,
     );
+
+    if result.is_err() && Utf16View::of_string(&new_script.filename).starts_with(Utf16View::Ascii(b"moz-extension://"))
+    {
+        let source_code = SourceCode::create(new_script.filename.clone(), source);
+        register_javascript_source(
+            new_script.script.non_null(),
+            &source_code,
+            false,
+            is_inline_source,
+            source_line_number,
+        );
+    }
 
     // NB: This runs steps 11 to 13.
     set_classic_script_record(vm, new_script, result, is_inline_source, source_line_number)
@@ -817,24 +828,6 @@ pub extern "C" fn web_html_script_set_fetch_options(script: NonNull<c_void>, opt
 #[unsafe(no_mangle)]
 pub extern "C" fn web_html_script_has_error_to_rethrow(script: NonNull<c_void>) -> bool {
     !javascript_state_of(script).error_to_rethrow().is_null()
-}
-
-/// Rejects the promise, which C++ lends, with the live HTML::Script's error to rethrow, which is not null.
-///
-/// # Safety
-///
-/// The promise must be live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_html_script_reject_promise_with_error_to_rethrow(
-    script: NonNull<c_void>,
-    promise: *mut c_void,
-) {
-    let vm = Vm::of_this_thread();
-    let error_to_rethrow = javascript_state_of(script).error_to_rethrow();
-    assert!(!error_to_rethrow.is_null(), "the script has an error to rethrow");
-    // SAFETY: C++ lends a live promise.
-    let promise = unsafe { promise_from_abi(promise) };
-    reject_promise(vm, promise, error_to_rethrow);
 }
 
 /// The live HTML::Script's error to rethrow, as a string for debug output, which the caller owns.

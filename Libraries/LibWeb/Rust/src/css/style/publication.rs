@@ -139,12 +139,19 @@ impl RetainedState {
     ) -> bool {
         // An element the host holds no record for, its style cleared under display:none and its
         // animations with it, starts the animations its record names as a first record does.
-        let old = if self.held_style_records.contains(node) { old } else { 0 };
-        self.record_owes_an_animation_plan(old, new, || self.record_declares_animations(new))
-            || (self.css_defined_animations.node_runs_a_css_animation(node)
-                && self
-                    .animation_plan_of_record(node, NO_PSEUDO_ELEMENT, new_record)
-                    .is_some())
+        let old = if old != 0 && self.held_style_records.contains(node) {
+            old
+        } else {
+            0
+        };
+        self.record_owes_an_animation_plan(old, new, || {
+            StyleRecordView::of_host_record(new_record)
+                .longhands()
+                .declares_css_animations()
+        }) || (self.css_defined_animations.node_runs_a_css_animation(node)
+            && self
+                .animation_plan_of_record(node, NO_PSEUDO_ELEMENT, new_record)
+                .is_some())
     }
 
     /// The animation plan `record` decides for an element, or for its pseudo-element `pseudo_kind`,
@@ -574,7 +581,8 @@ impl RetainedState {
         if pseudo_kind == Some(pseudo_kind::FIRST_LETTER) {
             return node;
         }
-        self.backed_host_pseudo_element(node).map_or(node, |(_, host)| host)
+        self.backed_host_pseudo_element(node, self.projection.host_facts(node))
+            .map_or(node, |(_, host)| host)
     }
 
     /// Where `node` stands among its element siblings, as the tree-counting functions count: an
@@ -680,10 +688,6 @@ impl RetainedState {
     /// The record the host holds for the live record `style_record`.
     pub(crate) fn host_record(&self, style_record: u64) -> Option<&std::sync::Arc<super::pipeline::Record>> {
         self.computed_group_sets.host_record(style_record)
-    }
-
-    pub(crate) fn take_released_animation_overlay_records(&mut self) -> computed::ReleasedAnimationOverlayRecords {
-        self.computed_group_sets.take_released_animation_overlay_records()
     }
 
     pub(crate) fn pin_style_record(&mut self, style_record: u64) {
@@ -943,6 +947,15 @@ pub(super) mod pseudo_kind {
             kind,
             SEARCH_TEXT | SEARCH_TEXT_CURRENT | SELECTION | SPELLING_ERROR | HIGHLIGHT
         )
+    }
+
+    /// https://drafts.csswg.org/css-view-transitions-1/#named-view-transition-pseudo
+    pub(in crate::css::style) const fn is_named_view_transition(kind: u8) -> bool {
+        use crate::css::selector::PseudoElementType;
+        kind == PseudoElementType::ViewTransitionGroup as u8
+            || kind == PseudoElementType::ViewTransitionImagePair as u8
+            || kind == PseudoElementType::ViewTransitionOld as u8
+            || kind == PseudoElementType::ViewTransitionNew as u8
     }
 }
 

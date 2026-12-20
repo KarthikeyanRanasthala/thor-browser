@@ -6,7 +6,7 @@
 
 use super::box_build::{BoxBuildEnvironment, build_box_visual_context_nodes};
 use super::delta::VisualContextTreeDelta;
-use super::dirty::{BoxDirtyBits, VisualContextBoxDirtyKind, VisualContextDirtySet, VisualContextUpdateScope};
+use super::dirty::{BoxDirtyBits, VisualContextBoxDirtyKind, VisualContextUpdateScope};
 use super::reconcile::BoxNodeWriter;
 use super::refresh::compute_sticky_data;
 use super::scroll_state::ScrollState;
@@ -75,10 +75,10 @@ impl SvgResourceUsers {
                 known_user = Some(user);
                 break;
             }
-            if matches!(
-                layout_arena.node_kind_if_live(current),
-                Some(NodeKind::SVGMaskBox | NodeKind::SVGClipBox | NodeKind::SVGPatternBox)
-            ) {
+            if layout_arena
+                .node_kind_if_live(current)
+                .is_some_and(crate::layout::node_facts::kind_is_svg_resource_box)
+            {
                 outermost_resource = Some(current);
             }
             node = layout_arena.node_parent_if_live(current);
@@ -108,7 +108,10 @@ impl SvgResourceUsers {
     }
 
     fn user_of(layout_arena: &impl PaintableRowsRead, resource: NodeSlotId) -> SvgResourceUser {
-        if layout_arena.node_kind_if_live(resource) == Some(NodeKind::SVGPatternBox) {
+        if matches!(
+            layout_arena.node_kind_if_live(resource),
+            Some(NodeKind::SVGPatternBox | NodeKind::SVGMarkerBox)
+        ) {
             return SvgResourceUser::NoNode;
         }
         let mut ancestor = layout_arena.node_parent_if_live(resource);
@@ -373,12 +376,12 @@ fn mark_enclosing_backdrop_root(
 
 fn tombstone_removed_blocks(
     tree: &mut VisualContextTree,
-    dirty: &VisualContextDirtySet,
+    removed_blocks: &[super::dirty::RemovedBoxBlocks],
     delta: &mut VisualContextTreeDelta,
     mut trace: Option<&mut super::trace::VisualContextTrace>,
 ) {
     use super::reconcile::{NodeAction, NodeEvent, clip_role, effect_role, spatial_role};
-    for removed in &dirty.removed {
+    for removed in removed_blocks {
         let mut events = Vec::new();
         let mut released = |role: &'static str| {
             events.push(NodeEvent {
@@ -386,21 +389,25 @@ fn tombstone_removed_blocks(
                 action: NodeAction::Released,
             });
         };
-        for index in &removed.node_handles.spatial {
+        let node_handles = removed
+            .node_handles
+            .as_deref()
+            .unwrap_or(&EMPTY_BOX_VISUAL_CONTEXT_NODE_HANDLES);
+        for index in &node_handles.spatial {
             let role = spatial_role(&tree.spatial_nodes[index.0 as usize].data);
             if tree.tombstone_spatial_slot(*index) {
                 delta.note_tombstoned();
                 released(role);
             }
         }
-        for index in removed.node_handles.clip_handles() {
+        for index in node_handles.clip_handles() {
             let role = clip_role(&tree.clip_nodes[index.0 as usize].data);
             if tree.tombstone_clip_slot(index) {
                 delta.note_tombstoned();
                 released(role);
             }
         }
-        for index in &removed.node_handles.effects {
+        for index in &node_handles.effects {
             let role = effect_role(&tree.effect_nodes[index.0 as usize].data);
             if tree.tombstone_effect_slot(*index) {
                 delta.note_tombstoned();
@@ -565,6 +572,7 @@ fn box_keeps_no_node_whatever_its_geometry(layout_arena: &impl PaintableRowsRead
         || effects.backdrop_filter.operations.length != 0
         || effects.clip_is_rect
         || style_queries::clip_path_has_value(style.mask())
+        || style_queries::mask_source_is_url(style.mask())
         || style_queries::has_css_mask_image(style.mask())
         || super::node_values::may_have_clip(layout_arena, slot)
         || crate::painting::paintable_geometry::has_scrollable_overflow(layout_arena, slot)
@@ -650,13 +658,17 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
         scope != VisualContextUpdateScope::FreshTree || state.dirty_boxes.removed.is_empty(),
         "removed handles name nodes of the discarded tree"
     );
+    // OPTIMIZATION: The removed blocks are consumed here, as nothing reads them past this point: an applied update
+    //               clears the dirty set, and a fallback from here on builds a fresh tree, which clears it first. So
+    //               the list does not keep the room of the largest removal for the life of the page.
+    let removed_blocks = std::mem::take(&mut state.dirty_boxes.removed);
     tombstone_removed_blocks(
         std::sync::Arc::make_mut(tree),
-        &state.dirty_boxes,
+        &removed_blocks,
         &mut delta,
         state.trace.as_mut(),
     );
-    for removed in &state.dirty_boxes.removed {
+    for removed in &removed_blocks {
         state.backgrounds_clipped_by_other_boxes.remove(&removed.slot);
         state.positioned_descendants.remove(&removed.slot);
     }

@@ -10,7 +10,7 @@
 
 use core::ptr::NonNull;
 
-use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
+use ak::{Utf16String, Utf16StringUnits};
 
 use crate::css::property_metadata::property_id;
 use crate::dom::editability::{editing_host, is_editable, is_editing_host};
@@ -1460,7 +1460,7 @@ fn remove_redundant_styles_from_inserted_content(
     main_thread: &mut MainThread<'_>,
     inserted_content: &mut InsertedContent<'_, '_>,
 ) {
-    let style = Utf16FlyString::from_utf8("style");
+    let style = ak::fly_string!("style");
     with_rooted_nodes(main_thread, |main_thread, styled_elements| {
         for current in connected(inserted_content.nodes).flat_map(NodeRef::inclusive_descendants) {
             if current.is_element() && has_attribute(main_thread, current, &style) {
@@ -1999,7 +1999,7 @@ fn replace_selection_with_inline_fragment(
         set_range_boundary(main_thread, range, insertion.boundary, StartOrEnd::Start);
         // SAFETY: The selection keeps its range alive.
         crate::dom::range::collapse(unsafe { range.as_ref() }.core(), true);
-        hooks::range_collapsed(main_thread, range);
+        crate::dom::range::boundary_points_set_in_owner_document(main_thread, range);
 
         inserted_content.insert_into_range(main_thread, range, fragment);
         remove_redundant_styles_from_inserted_content(main_thread, inserted_content);

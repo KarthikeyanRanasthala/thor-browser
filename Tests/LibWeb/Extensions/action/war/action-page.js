@@ -68,6 +68,9 @@ const commands = {
             `outside: ${await describe(browser.action.setIcon({ path: "https://example.com/icon.png", tabId }))}`,
         ];
     },
+    async "svg icon"(tabId) {
+        return [`set: ${await describe(browser.action.setIcon({ path: "icon.svg", tabId }))}`];
+    },
     // The options page opens in a tab once, however many times it is asked for.
     // A second call shows the tab of the options page that the first one opened.
     // Once that tab shows about:blank, a call loads the options page in it again.
@@ -103,10 +106,20 @@ const commands = {
         return lines;
     },
     async listen(tabId) {
-        browser.action.onClicked.addListener((tab, info) =>
-            parent.postMessage({ clicked: `tab ${tab.id === tabId}, button ${info.button}` }, "*")
-        );
-        return [];
+        const request = () => describe(browser.permissions.request({ permissions: ["cookies"] }));
+        let first = true;
+        browser.action.onClicked.addListener(async (tab, info) => {
+            const clicked = `tab ${tab.id === tabId}, button ${info.button}`;
+            if (first) {
+                first = false;
+                const results = await Promise.all([request(), request()]);
+                parent.postMessage({ clicked, permission: results.join(", ") }, "*");
+            } else {
+                await new Promise(resolve => setTimeout(resolve, 0));
+                parent.postMessage({ clicked, permission: await request() }, "*");
+            }
+        });
+        return [`without a click: ${await request()}`];
     },
     async popup(tabId) {
         const lines = [`popup: ${await describe(browser.action.getPopup({ tabId }))}`];
@@ -153,7 +166,11 @@ const commands = {
     },
 };
 
-if (location.search === "") {
+if (location.search === "?after-click") {
+    describe(browser.permissions.request({ permissions: ["cookies"] })).then(result =>
+        parent.postMessage({ otherDocument: result }, "*")
+    );
+} else if (location.search === "") {
     addEventListener("message", async event => {
         const tab = await browser.tabs.getCurrent();
         const lines = await commands[event.data](tab.id);

@@ -46,7 +46,7 @@ use crate::css::css_keyword_value::CSSKeywordValue;
 use crate::css::css_numeric_value::{AnyCSSNumericValue, CSSNumberish};
 use crate::css::css_transition::CSSTransition;
 use crate::css::typed_om::reify_a_numeric_value;
-use crate::dom::event::EventInit;
+use crate::dom::event::{AnyEvent, EventInit, EventInterface};
 
 unsafe extern "C" {
     fn web_animation_perform_host_effect(effect: *const c_void);
@@ -68,7 +68,6 @@ unsafe extern "C" {
         scheduled_event_time: OptionalNumber,
         time_stamp: f64,
     );
-    fn web_animation_event_set_time_stamp(event: *mut c_void, time_stamp: f64);
     fn web_animation_commit_styles(animation: *const c_void) -> CommitStylesResult;
 }
 
@@ -883,7 +882,7 @@ impl Animation {
             TaskSource::DOMManipulation,
             (self.object(), event),
             |_, (animation, event)| {
-                animation.event_target.dispatch_event(event.event());
+                animation.event_target.dispatch_event(event);
             },
         );
         // NB: The task that dispatches a finish event is the one the record notes as its finish notification task.
@@ -1129,9 +1128,8 @@ fn dispatch_pending_playback_event(
         event.current_time.get(),
         event.timeline_time.get(),
     );
-    // SAFETY: The event is live.
-    unsafe { web_animation_event_set_time_stamp(playback_event.event().as_ptr(), event.time_stamp) };
-    object.event_target.dispatch_event(playback_event.event());
+    playback_event.event().core().set_time_stamp(event.time_stamp);
+    object.event_target.dispatch_event(playback_event);
 }
 
 /// Creates the event of a CSS animation or transition the pending animation event queue held, and dispatches it at the
@@ -1169,7 +1167,7 @@ fn dispatch_pending_css_event(
         composed: false,
     };
     let event_animation = Some(EventAnimation::of_record(animation.clone()));
-    let css_event = if animation.kind() == AnimationInterfaceKind::CssTransition {
+    let css_event: AnyEvent = if animation.kind() == AnimationInterfaceKind::CssTransition {
         let init = TransitionEventInit {
             parent,
             animation: None,
@@ -1177,9 +1175,7 @@ fn dispatch_pending_css_event(
             property_name: animation.css_transition_property(),
             pseudo_element,
         };
-        TransitionEvent::create_for_animation(vm, realm, &event_name, init, event_animation)
-            .event()
-            .clone()
+        TransitionEvent::create_for_animation(vm, realm, &event_name, init, event_animation).into()
     } else {
         let init = AnimationEventInit {
             parent,
@@ -1188,12 +1184,9 @@ fn dispatch_pending_css_event(
             elapsed_time: event.elapsed_time,
             pseudo_element,
         };
-        AnimationEvent::create_for_animation(vm, realm, &event_name, init, event_animation)
-            .event()
-            .clone()
+        AnimationEvent::create_for_animation(vm, realm, &event_name, init, event_animation).into()
     };
-    // SAFETY: The event is live.
-    unsafe { web_animation_event_set_time_stamp(css_event.as_ptr(), event.time_stamp) };
+    css_event.core().set_time_stamp(event.time_stamp);
     // SAFETY: The owning element is live, as the animation keeps it alive, and so is the event.
     unsafe { (host.dispatch_at_element)(host.context, owning_element, css_event.as_ptr()) };
 }
@@ -1206,7 +1199,6 @@ fn dispatch_pending_time_event(
     event: &PendingAnimationEvent,
     host: &PendingAnimationEventHost,
 ) {
-    use crate::bindings::services::web_bindings_node_document;
     use crate::dom::document::CppDocument;
     use crate::svg::time_event::TimeEvent;
     use libweb_rust::web_animations::TimeEventType;
@@ -1222,9 +1214,14 @@ fn dispatch_pending_time_event(
     // NB: The view is the WindowProxy of the Window of the element's node document as the event is dispatched, if it
     //     has one, which is the element's relevant Window.
     // SAFETY: The animation keeps its animation element alive, and its node document is live.
-    let has_window = unsafe { CppDocument::from_raw(web_bindings_node_document(element.as_ptr())) }
-        .window()
-        .is_some();
+    let has_window = unsafe {
+        let cx = crate::bindings::world::on_main_thread(vm);
+        let document =
+            libweb_rust::dom::bindings::node_document(cx, element.cast::<libweb_rust::dom::node::NodeCell>().as_ref());
+        CppDocument::from_raw(core::ptr::from_ref(document).cast_mut().cast())
+    }
+    .window()
+    .is_some();
     // SAFETY: As above.
     let view = has_window
         .then(|| unsafe {
@@ -1233,7 +1230,7 @@ fn dispatch_pending_time_event(
         .flatten();
     let time_event = TimeEvent::create(vm, event.time_stamp, &r#type, view, event.detail);
     // SAFETY: The animation keeps its animation element alive, and the event is live.
-    unsafe { (host.dispatch_at_element)(host.context, element, time_event.event().as_ptr()) };
+    unsafe { (host.dispatch_at_element)(host.context, element, cell_into_abi(time_event)) };
 }
 
 /// What dispatching the events of the pending animation event queue of a document asks of the host, which hands each

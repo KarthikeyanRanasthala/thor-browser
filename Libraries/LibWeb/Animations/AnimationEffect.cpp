@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/ScopeGuard.h>
 #include <LibGC/RootVector.h>
 #include <LibWeb/Animations/AnimationEffect.h>
 #include <LibWeb/Bindings/Wrappable.h>
@@ -66,11 +65,8 @@ AnimationUpdateContext::AnimationUpdateContext() = default;
 
 extern "C" {
 
-// Declared in Bindings/Rust/src/animations/animation_effect.rs and keyframe_effect.rs, and in
-// Bindings/Rust/src/dom/document.rs.
+// Declared in Bindings/Rust/src/animations/animation_effect.rs.
 void web_animation_effect_visit_host_cells(RustFFI::AnimationEffectCell const*, void* visitor);
-void web_animation_effect_set_target(RustFFI::AnimationEffectCell const*, DOM::Element*, bool update);
-void web_animation_effect_set_keyframe_set(RustFFI::AnimationEffectCell const*, RustFFI::KeyframeSet const*);
 }
 
 void EffectRef::visit_edges(GC::Cell::Visitor& visitor) const
@@ -91,40 +87,6 @@ void web_animation_effect_visit_host_cells(RustFFI::AnimationEffectCell const* r
     cell_visitor.visit(effect.target());
 }
 
-// Sets the target element, and where `update`, notes what the keyframes read of it and invalidates the style the effect
-// produces.
-void web_animation_effect_set_target(RustFFI::AnimationEffectCell const* record, DOM::Element* target, bool update)
-{
-    EffectRef effect { *record };
-    // NB: The record associates the associated animation with the new target rather than the old.
-    RustFFI::animations_effect_set_target_element(record, target, web_animation_perform_host_effect);
-    if (!update)
-        return;
-
-    if (target)
-        CSS::record_attr_names_read_by_keyframes(*target, effect.keyframe_set());
-    effect.invalidate();
-    // FIXME: We don't remove the animated style from the old target element as part of normal animated style update and
-    //        it will remain "stuck" until its style is fully invalidated for some other reason.
-}
-
-// Sets the keyframes the effect runs, invalidating the style it produces where they change.
-void web_animation_effect_set_keyframe_set(RustFFI::AnimationEffectCell const* record, RustFFI::KeyframeSet const* keyframe_set)
-{
-    EffectRef effect { *record };
-    ScopeGuard release_keyframe_set = [&] {
-        if (keyframe_set)
-            RustFFI::animations_keyframe_set_release(keyframe_set);
-    };
-    if (effect.keyframe_set() == keyframe_set)
-        return;
-
-    RustFFI::animations_effect_set_keyframe_set(record, keyframe_set);
-    if (auto* target = effect.target())
-        CSS::record_attr_names_read_by_keyframes(*target, effect.keyframe_set());
-    effect.invalidate();
-}
-
 AnimationUpdateContext::~AnimationUpdateContext()
 {
     publish();
@@ -139,7 +101,7 @@ void AnimationUpdateContext::publish()
     // Keep the first sample, effect and publication inline for these updates.
     struct Sample {
         DOM::AbstractElement element;
-        ElementData const& data;
+        ElementData& data;
         Vector<EffectRef, 1> effects;
 
         void visit_edges(GC::Cell::Visitor& visitor)
@@ -249,7 +211,7 @@ void AnimationUpdateContext::publish()
             bool const may_record_baseline = CSS::ComputedValuesFFI::rust_animation_working_set_animates(working_set)
                 && document.is_in_style_stabilization_epoch();
             publications.append({ sample, may_record_baseline });
-            overlays.append({ sample.element, working_set });
+            overlays.append({ sample.element, move(sample.data.target_style) });
         }
         published.resize(overlays.size());
         style_computer.publish_sampled_animation_overlays(read, overlays, published);
@@ -269,7 +231,7 @@ void AnimationUpdateContext::publish()
             // An earlier entry already republished this style with the current animation values.
             bool const republished = element.installed_style() != data.style_before_update;
             if (!republished && may_record_baseline && (document.style_stabilization_has_style_reactions() || animated_property_invalidation.requires_base_style_recomputation))
-                style_computer.record_transition_stabilization_baseline(element, data.style_before_update);
+                style_computer.record_transition_stabilization_baseline(target->style_node_id(), element.pseudo_element(), data.style_before_update);
             if (republished)
                 continue;
             auto invalidation = CSS::decode_style_invalidation(animated_property_invalidation.invalidation);
@@ -287,21 +249,9 @@ void AnimationUpdateContext::publish()
             // NB: Publishing the composition had the style engine restyle the element's pseudo-elements and the
             //     children that compute from what the composition moved, in its next pass.
 
-            // NB: refresh_computed_style() already publishes the new record to the layout node, unless the node shows a
-            //     style the arena derived from the old one. Only that, inherited values and image resources require
-            //     the additional C++ style side effects.
-            auto apply_layout_node_style_side_effects = [&](Layout::NodeWithStyle& layout_node, CSS::StyleRecordID style_record) {
-                if (animated_property_invalidation.requires_layout_node_style_application || layout_node.has_layout_derived_style())
-                    layout_node.apply_style(style_record);
-                else if (animated_property_invalidation.requires_style_resource_update)
-                    layout_node.attach_style_resources();
-            };
-            if (!element.pseudo_element().has_value()) {
-                if (auto* layout_node = target->unsafe_layout_node(read))
-                    apply_layout_node_style_side_effects(*layout_node, target->style_record_identity());
-            } else if (auto pseudo_element_node = target->pseudo_element_unsafe_layout_node(read, element.pseudo_element().value())) {
-                apply_layout_node_style_side_effects(*pseudo_element_node, target->style_record_identity(element.pseudo_element()));
-            }
+            auto pseudo_element = element.pseudo_element();
+            if (auto* layout_node = pseudo_element.has_value() ? target->pseudo_element_unsafe_layout_node(read, *pseudo_element) : target->unsafe_layout_node(read))
+                layout_node->apply_animated_style(target->installed_style(pseudo_element), animated_property_invalidation);
 
             if (invalidation.needs_relayout())
                 target->set_needs_layout_update(DOM::SetNeedsLayoutReason::KeyframeEffect);

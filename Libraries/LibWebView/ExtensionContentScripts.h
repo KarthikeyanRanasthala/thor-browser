@@ -7,6 +7,8 @@
 #pragma once
 
 #include <AK/Function.h>
+#include <LibURL/Origin.h>
+#include <LibURL/URL.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebView/Forward.h>
 
@@ -30,8 +32,11 @@ struct ExtensionTabsAction;
 //        though their URL is that of the document they replace.
 namespace WebView::ExtensionContentScripts {
 
+// The URL of the document that a document with the origin in the navigable inherits its origin from, if it does.
+Optional<URL::URL> principal_url_of(CanonicalNavigable const&, URL::Origin const&);
+
 // Gives the document that the population has the page create the files of the content scripts that go into it.
-void add_to_population(WebContentPage&, CanonicalDocument* populated_document, Web::HTML::NavigationPopulation&);
+void add_to_population(WebContentPage&, NavigationLoader const& loader, CanonicalDocument* populated_document, Web::HTML::NavigationPopulation&);
 
 // Whether the content scripts of the extension run in the active document of the navigable, which the page hosts, as
 // they do if the manifest has them go into it, or the extension put a script into it.

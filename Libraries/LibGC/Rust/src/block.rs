@@ -15,7 +15,7 @@
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 use crate::evacuation::Evacuation;
@@ -23,7 +23,13 @@ use crate::os;
 
 pub const BLOCK_SIZE: usize = 16 * 1024;
 
-/// The smallest cell, which has room for the link of a free cell after the header of a cell.
+/// A write barrier sets the byte of the card containing the store. A card never spans blocks, so a heap only
+/// touches its own bytes, including when another heap collects at the same time.
+pub const CARD_SHIFT: usize = 9;
+pub const CARD_SIZE: usize = 1 << CARD_SHIFT;
+pub const CARDS_PER_BLOCK: usize = BLOCK_SIZE / CARD_SIZE;
+
+/// The smallest cell the allocated and marked bitmaps can accommodate.
 pub const MIN_CELL_SIZE: usize = 24;
 
 /// A cell's bit in the bitmaps of its block is its offset in the block divided by its size, which the smallest cells
@@ -60,7 +66,8 @@ pub struct BlockDescriptor {
     /// What a collection that evacuates the block knows about its cells, and null in every other collection. Marking
     /// reads it for every cell it visits, to pin the cells of evacuated blocks that something visits by value.
     pub evacuation: *mut Evacuation,
-    /// One bit for each cell, which marking sets atomically, see mark_word().
+    /// One bit for each live cell, which marking sets atomically, see mark_word(). Between collections the marks
+    /// identify the old generation. Only a full collection clears them before marking.
     pub marked: [UnsafeCell<u64>; CELL_BITMAP_WORDS],
     /// One bit for each cell that is allocated: set when a cell is handed out, and when an allocator takes the free
     /// cells of the block to hand out itself, until it gives back the ones it did not hand out. Only the thread that
@@ -70,17 +77,25 @@ pub struct BlockDescriptor {
     pub list_index: u32,
     /// Whether the incremental sweep has yet to sweep the block.
     pub pending_sweep: bool,
-    /// Whether a sweep is sweeping the block right now, which a destructor it calls may be in the middle of.
-    pub being_swept: bool,
+    /// Whether the block has handed out cells since the last collection and is on its allocator's young list.
+    pub has_young_cells: bool,
     /// Whether the block is on its allocator's list of blocks with free cells.
     pub usable: bool,
-    pub reserved: u8,
+    /// Whether this block stores an array of values whose owner traces them as slots.
+    pub is_value_storage: bool,
     /// For the first block of a large cell, how many blocks the cell takes. Otherwise 1.
     pub run_blocks: u32,
     /// For a later block of a large cell, how many blocks after the first one it is. Read atomically, as is the kind.
     pub head_distance: u32,
+    /// The external memory of the marked cells of this block, for types with barriers for changes to it.
+    pub cached_external_bytes: UnsafeCell<usize>,
+    /// A large cell can release its blocks before a collection. Where its first block is in either the young
+    /// or pending sweep list, if on one. A large cell can never be on both lists.
+    pub large_list_index: u32,
+    /// Whether a change to the external memory of one of this block's cells dirties its card.
+    pub cache_external_memory_size: bool,
     /// Rounds the descriptor up to 256 bytes, four whole cache lines in the table.
-    pub reserved2: [u8; 24],
+    pub reserved2: [u8; 11],
 }
 
 /// The kinds of block, see BlockDescriptor::kind. A block of cells of one size, or no block at all.
@@ -106,6 +121,20 @@ impl BlockDescriptor {
         // SAFETY: The word is in an UnsafeCell, so writing to it through a shared reference is fine, and it is only
         //         ever accessed atomically while other threads may access it.
         unsafe { AtomicU64::from_ptr(self.marked[word].get()) }
+    }
+
+    /// The markers update the total as they visit the cells of the block.
+    #[inline]
+    pub(crate) fn external_bytes(&self) -> &AtomicUsize {
+        // SAFETY: As for mark_word(), the field is only accessed atomically while shared.
+        unsafe { AtomicUsize::from_ptr(self.cached_external_bytes.get()) }
+    }
+
+    pub(crate) fn clear_marks(&self) {
+        self.external_bytes().store(0, Ordering::Relaxed);
+        for word in 0..CELL_BITMAP_WORDS {
+            self.mark_word(word).store(0, Ordering::Relaxed);
+        }
     }
 
     /// The evacuation state of the block, if a collection evacuates it.
@@ -182,6 +211,7 @@ pub const MAX_CELLS_PER_BLOCK: usize = CELL_BITMAP_WORDS * 64;
 
 struct Table {
     descriptors: NonNull<BlockDescriptor>,
+    cards: NonNull<u8>,
     count: usize,
 }
 
@@ -195,6 +225,16 @@ static TABLE: OnceLock<Table> = OnceLock::new();
 /// The table of block descriptors, see rust_gc_block_descriptor_table().
 pub fn descriptor_table() -> NonNull<BlockDescriptor> {
     TABLE.get().expect("the table of block descriptors exists").descriptors
+}
+
+/// The byte for offset N of the heap region is at index N >> CARD_SHIFT.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_gc_card_table() -> *mut u8 {
+    TABLE
+        .get()
+        .expect("the table of block descriptors exists")
+        .cards
+        .as_ptr()
 }
 
 /// The descriptor of the block that `address` is in, for an address in the heap region at `heap_region_base`.
@@ -275,8 +315,10 @@ pub extern "C" fn rust_gc_block_descriptor_table(region_size: usize) -> *mut Blo
             let count = region_size / BLOCK_SIZE;
             let descriptors = os::reserve_zeroed(count * size_of::<BlockDescriptor>())
                 .expect("reserve the table of block descriptors");
+            let cards = os::reserve_zeroed(count * CARDS_PER_BLOCK).expect("reserve the card table");
             Table {
                 descriptors: descriptors.cast(),
+                cards,
                 count,
             }
         })
@@ -297,5 +339,6 @@ pub fn commit_descriptors(first_index: usize, count: usize) {
             table.descriptors.add(first_index).cast(),
             count * size_of::<BlockDescriptor>(),
         );
+        os::commit_reserved_zeroed(table.cards.add(first_index * CARDS_PER_BLOCK), count * CARDS_PER_BLOCK);
     }
 }

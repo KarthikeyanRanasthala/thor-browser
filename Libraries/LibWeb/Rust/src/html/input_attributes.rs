@@ -14,7 +14,9 @@ use ak::Utf16StringUnits;
 
 use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::element::as_element;
+use crate::dom::element_core::ElementCore;
 use crate::dom::element_core::INPUT_TYPE_STATE_BUTTON;
+use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
 use crate::dom::element_core::INPUT_TYPE_STATE_COLOR;
 use crate::dom::element_core::INPUT_TYPE_STATE_EMAIL;
 use crate::dom::element_core::INPUT_TYPE_STATE_IMAGE_BUTTON;
@@ -107,13 +109,39 @@ fn parse_type_attribute(value: Option<Utf16StringUnits<'_>>) -> u8 {
     INPUT_TYPE_STATE_TEXT
 }
 
-fn attribute_value(main_thread: &MainThread<'_>, input: NodeRef, name: &str) -> Option<ak::Utf16String> {
+fn attribute_value(main_thread: &MainThread<'_>, input: NodeRef, name: usize) -> Option<ak::Utf16String> {
     let element = as_element(main_thread, input);
     attribute_in_no_namespace(element, name).map(StringField::to_utf16_string)
 }
 
-fn input_has_attribute(main_thread: &MainThread<'_>, input: NodeRef, name: &str) -> bool {
+fn input_has_attribute(main_thread: &MainThread<'_>, input: NodeRef, name: usize) -> bool {
     has_attribute(as_element(main_thread, input), name)
+}
+
+/// The state a repeated type attribute gives a new input in the fragment parser, where the type change
+/// only sets the state. If value or checked came first, the steps must still apply them before changing
+/// the type, which can copy a nonempty sanitized value back to the attribute.
+pub(crate) fn repeated_type_attribute(input: &ElementCore) -> Option<u8> {
+    let (last, preceding) = input.attributes().split_last()?;
+    if last.name().namespace().is_some()
+        || !matches!(last.name().local_name().units(), Utf16StringUnits::Ascii(b"type"))
+        || preceding.iter().any(|attribute| {
+            matches!(
+                attribute.name().local_name().units(),
+                Utf16StringUnits::Ascii(b"value" | b"checked")
+            )
+        })
+    {
+        return None;
+    }
+    let state = parse_type_attribute(Some(last.value().units()));
+    matches!(state, INPUT_TYPE_STATE_TEXT | INPUT_TYPE_STATE_CHECKBOX).then_some(state)
+}
+
+/// Whether the parser leaves the steps for this attribute of an input element to its reset algorithm.
+#[inline]
+pub(crate) fn waits_for_parser_reset(input: NodeRef, local_name: &[u8]) -> bool {
+    matches!(local_name, b"checked" | b"value") && text_control_core(&input).has(INPUT_PARSER_IS_APPENDING_ATTRIBUTES)
 }
 
 /// The attribute change steps of input elements.
@@ -144,7 +172,7 @@ pub(crate) fn attribute_change_steps(
     //               and value attributes are left to the reset algorithm that it runs right after, which sets the
     //               checkedness and the value from those attributes once more, see
     //               run_attribute_change_steps_left_to_reset().
-    if core.has(INPUT_PARSER_IS_APPENDING_ATTRIBUTES) && (local_name == b"checked" || local_name == b"value") {
+    if waits_for_parser_reset(input, local_name) {
         return;
     }
 
@@ -153,7 +181,7 @@ pub(crate) fn attribute_change_steps(
 
     match local_name {
         b"checked" => {
-            let has_checked_attribute = input_has_attribute(main_thread, input, "checked");
+            let has_checked_attribute = input_has_attribute(main_thread, input, ak::fly_string_raw!("checked"));
             checked_attribute_changed(main_thread, input, has_checked_attribute);
         }
         b"type" => {
@@ -162,7 +190,7 @@ pub(crate) fn attribute_change_steps(
                 input
                     .read(main_thread)
                     .as_element()
-                    .and_then(|element| attribute_in_no_namespace(element, "type"))
+                    .and_then(|element| attribute_in_no_namespace(element, ak::fly_string_raw!("type")))
                     .map(StringField::units),
             );
             // NB: The type change steps read the value and the checkedness, so the steps that were left to the reset
@@ -175,7 +203,9 @@ pub(crate) fn attribute_change_steps(
             // https://html.spec.whatwg.org/multipage/input.html#image-button-state-(type=image):the-input-element-4
             // the input element's type attribute is changed back to the Image Button state, and the src attribute is
             // present, and its value has changed since the last time the type attribute was in the Image Button state
-            if type_state(input) == INPUT_TYPE_STATE_IMAGE_BUTTON && input_has_attribute(main_thread, input, "src") {
+            if type_state(input) == INPUT_TYPE_STATE_IMAGE_BUTTON
+                && input_has_attribute(main_thread, input, ak::fly_string_raw!("src"))
+            {
                 hooks::input_step(main_thread, input, InputStep::HandleSrcAttribute, true);
             }
         }
@@ -186,6 +216,9 @@ pub(crate) fn attribute_change_steps(
             if !value_attribute_changed(main_thread, input) && type_state(input) == INPUT_TYPE_STATE_IMAGE_BUTTON {
                 input_shadow_tree::update_shadow_tree(main_thread, input);
             }
+        }
+        b"disabled" | b"readonly" | b"hidden" => {
+            hooks::input_step(main_thread, input, InputStep::CloseDataListSuggestions, false);
         }
         b"list" => {
             input_shadow_tree::suggestions_source_element_did_change(main_thread, input);
@@ -222,14 +255,17 @@ pub(crate) fn attribute_change_steps(
         }
         b"multiple" => {
             may_change_validity = true;
-            if type_state(input) == INPUT_TYPE_STATE_EMAIL
-                && old_value.is_some() != input_has_attribute(main_thread, input, "multiple")
-            {
+            let email_mode_changed = type_state(input) == INPUT_TYPE_STATE_EMAIL
+                && old_value.is_some() != input_has_attribute(main_thread, input, ak::fly_string_raw!("multiple"));
+            if email_mode_changed {
                 let value = core.replace_value(ak::Utf16String::default());
                 let value = sanitize_value(main_thread, input, value);
                 core.replace_value(value);
             }
             input_shadow_tree::update_shadow_tree(main_thread, input);
+            if email_mode_changed {
+                input_shadow_tree::suggestions_source_element_did_change(main_thread, input);
+            }
         }
         b"min" | b"max" | b"step" => {
             may_change_validity = true;
@@ -268,7 +304,7 @@ pub(crate) fn attribute_change_steps(
         }
         b"required" => {
             may_change_validity = true;
-            if old_value.is_some() != input_has_attribute(main_thread, input, "required") {
+            if old_value.is_some() != input_has_attribute(main_thread, input, ak::fly_string_raw!("required")) {
                 radio_button_group::required_attribute_changed(main_thread, input);
             }
         }
@@ -312,14 +348,14 @@ fn value_attribute_changed(main_thread: &mut MainThread<'_>, input: NodeRef) -> 
     let old_value = core.replace_value(ak::Utf16String::default());
     set_value_was_last_changed_by_user_edit(main_thread, input, false);
 
-    if let Some(value) = attribute_value(main_thread, input, "value") {
+    if let Some(value) = attribute_value(main_thread, input, ak::fly_string_raw!("value")) {
         let value = sanitize_value(main_thread, input, value);
         core.replace_value(value);
     }
 
     // NB: C++ shows the value in the text node, has the relevant value change where the value did, which reads the
     //     text node, and updates the shadow tree, in one step.
-    let changed = core.value() != old_value;
+    let changed = core.value != old_value;
     drop(old_value);
     input_shadow_tree::show_reset_value(main_thread, input, changed);
     true
@@ -338,10 +374,16 @@ fn value_attribute_changed(main_thread: &mut MainThread<'_>, input: NodeRef) -> 
 //     The reset algorithm then sets the value, the checkedness, their dirty flags and the user validity as the steps it
 //     replaces would have, which only ever leave those flags false on a new element.
 fn run_attribute_change_steps_left_to_reset(main_thread: &mut MainThread<'_>, input: NodeRef) {
-    if input_has_attribute(main_thread, input, "value") {
+    if !as_element(main_thread, input)
+        .core()
+        .may_have_value_or_checked_attribute()
+    {
+        return;
+    }
+    if input_has_attribute(main_thread, input, ak::fly_string_raw!("value")) {
         value_attribute_changed(main_thread, input);
     }
-    if input_has_attribute(main_thread, input, "checked") {
+    if input_has_attribute(main_thread, input, ak::fly_string_raw!("checked")) {
         checked_attribute_changed(main_thread, input, true);
     }
 }
@@ -369,7 +411,7 @@ fn type_attribute_changed(main_thread: &mut MainThread<'_>, input: NodeRef, old_
         && !core.value().is_empty()
         && new_facts & (INPUT_FACT_VALUE_MODE_DEFAULT | INPUT_FACT_VALUE_MODE_DEFAULT_ON) != 0
     {
-        let local_name = ak::Utf16FlyString::from_utf8("value");
+        let local_name = ak::fly_string!("value");
         set_an_attribute_value(main_thread, input, local_name.raw_identity(), core.value(), 0, 0);
     }
     // 2. Otherwise, if the previous state of the element's type attribute put the value IDL attribute in any mode other
@@ -377,7 +419,7 @@ fn type_attribute_changed(main_thread: &mut MainThread<'_>, input: NodeRef, old_
     //    mode, then set the value of the element to the value of the value content attribute, if there is one, or the
     //    empty string otherwise, and then set the control's dirty value flag to false.
     else if !was_in_value_mode && is_in_value_mode {
-        core.replace_value(attribute_value(main_thread, input, "value").unwrap_or_default());
+        core.replace_value(attribute_value(main_thread, input, ak::fly_string_raw!("value")).unwrap_or_default());
         core.set(TEXT_CONTROL_DIRTY_VALUE, false);
         set_value_was_last_changed_by_user_edit(main_thread, input, false);
     }
@@ -389,6 +431,19 @@ fn type_attribute_changed(main_thread: &mut MainThread<'_>, input: NodeRef, old_
     }
 
     // 4. Update the element's rendering and behavior to the new state's.
+    // OPTIMIZATION: The fragment parser changes a new input from Text to Checkbox before it has a
+    //               parent, form owner, style or shadow tree. Only the state itself needs updating.
+    //               A checkbox has no radio group, value sanitization or text selection. Step 1
+    //               above still copies any nonempty text value back to the value attribute.
+    if core.has(INPUT_PARSER_IS_APPENDING_ATTRIBUTES) && new_state == INPUT_TYPE_STATE_CHECKBOX {
+        debug_assert_eq!(old_state, INPUT_TYPE_STATE_TEXT);
+        input
+            .element_core()
+            .expect("an input element is an element")
+            .set_class_state(new_state);
+        return;
+    }
+
     // NB: C++ sets the state, as it reads what the element matched in the old state first.
     let should_materialize_shadow_tree = hooks::input_type_changed(main_thread, input, new_state);
     input_shadow_tree::type_changed(main_thread, input, old_state, should_materialize_shadow_tree);
@@ -397,9 +452,16 @@ fn type_attribute_changed(main_thread: &mut MainThread<'_>, input: NodeRef, old_
     radio_button_group::signal_a_type_change(main_thread, input);
 
     // 6. Invoke the value sanitization algorithm, if one is defined for the type attribute's new state.
-    let value = core.replace_value(ak::Utf16String::default());
-    let value = sanitize_value(main_thread, input, value);
-    core.replace_value(value);
+    // Only the value mode has sanitization algorithms. Leave the stored value in place for the other modes.
+    let value_changed = if facts(type_state(input)) & INPUT_FACT_VALUE_MODE_VALUE != 0 {
+        let unsanitized_value = core.replace_value(ak::Utf16String::default());
+        let value = sanitize_value(main_thread, input, unsanitized_value.clone());
+        let changed = value != unsanitized_value;
+        core.replace_value(value);
+        changed
+    } else {
+        false
+    };
     // NB: The text node of the editor, made again with the shadow tree above, holds the value from before it was
     //     sanitized. The text node of the button states holds their label instead, and is the only other one.
     if !matches!(
@@ -408,6 +470,11 @@ fn type_attribute_changed(main_thread: &mut MainThread<'_>, input: NodeRef, old_
     ) && let Some(text_node) = text_node(&input)
     {
         set_text_node_data(main_thread, text_node, &core.value());
+    }
+    // NB: A value the sanitization shortened leaves the selection past its end, which the change of the relevant value
+    //     clamps to it.
+    if value_changed {
+        relevant_value_was_changed(main_thread, input);
     }
 
     // 7. Let previouslySelectable be true if setRangeText() previously applied to the element, and false otherwise.

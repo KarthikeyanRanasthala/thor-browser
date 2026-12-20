@@ -1,24 +1,13 @@
 <!doctype html>
 <script src="../include.js"></script>
+<script src="message-queue.js"></script>
 <script>
     // The toolbar button of an extension shows what the extension sets, for each tab or for all of them, and a click
     // on it opens the popup that is in effect for the tab, or else tells the extension with onClicked.
     promiseTest(async () => {
         // NB: Other copies of this test may run at the same time, so each loads an extension of its own.
         const { id, uuid } = JSON.parse(await internals.loadTestExtension("action"));
-        const messages = [];
-        let waiter = null;
-        addEventListener("message", event => {
-            messages.push(event.data);
-            waiter?.();
-        });
-        const nextMessage = async predicate => {
-            for (;;) {
-                const index = messages.findIndex(predicate);
-                if (index !== -1) return messages.splice(index, 1)[0];
-                await new Promise(resolve => (waiter = resolve));
-            }
-        };
+        const { nextMessage } = messageQueue();
         const iframe = document.createElement("iframe");
         iframe.src = `moz-extension://${uuid}/war/action-page.html`;
         document.body.appendChild(iframe);
@@ -29,7 +18,9 @@
         };
         const click = async () => {
             println(`click: "${await internals.clickExtensionAction(id)}"`);
-            println(`onClicked: ${(await nextMessage(message => message.clicked !== undefined)).clicked}`);
+            const { clicked, permission } = await nextMessage(message => message.clicked !== undefined);
+            println(`onClicked: ${clicked}`);
+            println(`request: ${permission}`);
         };
 
         const printState = async label => {
@@ -46,11 +37,19 @@
             println(`click while disabled: "${await internals.clickExtensionAction(id)}"`);
             await run("enable");
             await run("listen");
+            await internals.answerNextExtensionPermissionPrompt(id, "allow");
             await click();
+            const other = document.createElement("iframe");
+            other.src = `moz-extension://${uuid}/war/action-page.html?after-click`;
+            document.body.appendChild(other);
+            println(`other document: ${(await nextMessage(message => message.otherDocument)).otherDocument}`);
+            other.remove();
             await run("image data icon");
             await printState("with image data");
             await run("path icon");
             await printState("with an icon file");
+            await run("svg icon");
+            await printState("with an SVG icon");
             await run("large icon");
             await printState("with a large icon");
             await run("reset icon");
@@ -77,7 +76,11 @@
                 message => message.lines !== undefined && message.command === undefined
             );
             for (const line of pageActionReport.lines) println(line);
+            await internals.answerNextExtensionPermissionPrompt(pageAction.id, "allow");
+            await internals.clickExtensionAction(pageAction.id);
+            println(`page action request: ${(await nextMessage(message => message.permission)).permission}`);
             println(`page action: ${JSON.parse(await internals.extensionActionState(pageAction.id)).enabled}`);
+            println(`page action has an options page: ${JSON.parse(await internals.extensionActionState(pageAction.id)).hasOptionsPage}`);
         } finally {
             await internals.unloadExtension(id);
             if (pageAction) await internals.unloadExtension(pageAction.id);

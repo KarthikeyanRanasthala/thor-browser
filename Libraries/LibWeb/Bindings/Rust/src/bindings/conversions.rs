@@ -1253,7 +1253,9 @@ pub(crate) fn dictionary_member(
     };
 
     // 3. Otherwise, let jsMemberValue be ? Get(V, key).
-    let value = object.get(vm, key)?;
+    // OPTIMIZATION: Dictionaries often arrive with the same shape and omit most optional
+    // members. The VM can cache missing properties as well as own and inherited lookups.
+    let value = object.get_with_keyed_cache(vm, key)?;
     Ok((!value.is_undefined()).then_some(value))
 }
 
@@ -1449,6 +1451,7 @@ impl<T: Interface> ToJs for Ref<T> {
 }
 
 /// (DOMString or sequence<DOMString>), which more than one interface's IDL names without a typedef.
+#[derive(Clone)]
 pub(crate) enum DOMStringOrDOMStringSequence {
     DOMString(Utf16String),
     Sequence(Vec<Utf16String>),

@@ -47,6 +47,7 @@ use super::node::NodeCell;
 use super::node::compress;
 use super::node::decompress;
 use super::node_class::NodeClassId;
+use super::node_core::CPP_NODE_HAS_ASSIGNED_SLOT;
 use super::node_core::CppNodeFlags;
 use super::node_core::DocumentCore;
 use super::node_core::DocumentFragmentCore;
@@ -254,6 +255,12 @@ impl NodeRef {
         self.node_type() == NodeType::ELEMENT_NODE
     }
 
+    /// https://dom.spec.whatwg.org/#concept-document
+    #[inline(always)]
+    pub fn is_document(self) -> bool {
+        self.node_type() == NodeType::DOCUMENT_NODE
+    }
+
     /// https://dom.spec.whatwg.org/#concept-shadow-root
     #[inline(always)]
     pub fn is_shadow_root(self) -> bool {
@@ -286,7 +293,7 @@ impl NodeRef {
 
     /// https://dom.spec.whatwg.org/#concept-tree-child
     #[inline(always)]
-    pub fn children(self) -> impl Iterator<Item = NodeRef> {
+    pub fn children(self) -> impl Iterator<Item = NodeRef> + Clone {
         core::iter::successors(self.first_child(), |child| child.next_sibling())
     }
 
@@ -437,7 +444,7 @@ impl NodeRef {
         // NB: A map is a cell like a node, which a compressed pointer names alike.
         let map = decompress(NodePointer::from_compressed(compressed));
         // SAFETY: An element keeps its map alive, which embeds its core NAMED_NODE_MAP_CORE_OFFSET bytes into its cell,
-        //         which NamedNodeMap.cpp asserts.
+        //         which named_node_map.rs asserts.
         Some(unsafe {
             &*map
                 .as_ptr()
@@ -502,6 +509,9 @@ impl NodeRef {
     /// https://dom.spec.whatwg.org/#slotable-assigned-slot
     #[inline(always)]
     pub fn assigned_slot(self) -> Option<NodeRef> {
+        if !self.cpp_flags().has(CPP_NODE_HAS_ASSIGNED_SLOT) {
+            return None;
+        }
         match self.node_type() {
             NodeType::ELEMENT_NODE => Self::follow(self.element_core()?.assigned_slot()),
             NodeType::TEXT_NODE | NodeType::CDATA_SECTION_NODE => {

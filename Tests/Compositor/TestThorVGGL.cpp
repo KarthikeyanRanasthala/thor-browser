@@ -29,8 +29,15 @@ TEST_CASE(thorvg_gl_paints_and_copies_a_tile_into_a_shared_page)
     tile->clip_rect({ 0, 0, 10, 8 });
     auto passes_before = Compositor::ThorVGGLTarget::painted_passes();
     auto painter = player.begin(*tile, fonts, nullptr);
-    Compositing::RustFFI::ResolvedFillRect fill { { 2, 1, 14, 12 }, Gfx::Color::Red, Gfx::CompositingAndBlendingOperator::Normal };
-    painter.fill_rect(painter.context, &fill);
+    Compositing::RustFFI::FfiShape shape {};
+    shape.kind = Compositing::RustFFI::ShapeKind::Rect;
+    shape.rect = { 2, 1, 14, 12 };
+    Compositing::RustFFI::FfiPaint paint {};
+    paint.source_kind = Compositing::RustFFI::PaintSourceKind::Color;
+    paint.color = Gfx::Color::Red;
+    paint.opacity = 1.f;
+    paint.compositing_and_blending_operator = Gfx::CompositingAndBlendingOperator::Normal;
+    painter.fill(painter.context, &shape, &paint);
     player.end();
     EXPECT_EQ(Compositor::ThorVGGLTarget::painted_passes(), passes_before + 1);
 

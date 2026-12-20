@@ -5,15 +5,15 @@
 #include <Compositor/DisplayListPlayerThorVG.h>
 #include <Compositor/PaintingSurface.h>
 #include <Compositor/ThorVGRaster.h>
-#include <LibCompositing/DisplayList/DisplayListCommand.h>
+#include <LibGfx/AffineTransform.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/CornerRadii.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibGfx/Font/Font.h>
-#include <LibGfx/Gradients.h>
 #include <LibGfx/Matrix4x4.h>
 #include <LibGfx/PathData.h>
 #include <algorithm>
+#include <cmath>
 #ifdef ENABLE_THORVG_GL
 #    include <Compositor/ThorVGGLTarget.h>
 #endif
@@ -45,16 +45,94 @@ static tvg::Matrix tvg_matrix(Gfx::FloatMatrix4x4 const& m)
     return { m[0, 0], m[0, 1], m[0, 3], m[1, 0], m[1, 1], m[1, 3], 0, 0, 1 };
 }
 
-static Gfx::FloatMatrix4x4 translate(float x, float y) { return Gfx::translation_matrix<float>({ x, y, 0 }); }
-static Gfx::FloatMatrix4x4 scale_by(float x, float y) { return Gfx::scale_matrix<float>({ x, y, 1 }); }
-static Gfx::FloatMatrix4x4 rotate_about(float degrees, float x, float y)
+static tvg::Matrix tvg_matrix(Gfx::AffineTransform const& t)
 {
-    return translate(x, y) * Gfx::rotation_matrix<float>({ 0, 0, 1 }, AK::to_radians(degrees)) * translate(-x, -y);
+    return { t.a(), t.c(), t.e(), t.b(), t.d(), t.f(), 0, 0, 1 };
 }
+
+static Gfx::FloatMatrix4x4 multiply(Gfx::FloatMatrix4x4 const& a, Gfx::FloatMatrix4x4 const& b)
+{
+    Gfx::FloatMatrix4x4 out {};
+    for (size_t row = 0; row < 4; ++row) {
+        for (size_t col = 0; col < 4; ++col) {
+            float sum = 0;
+            for (size_t k = 0; k < 4; ++k)
+                sum += a[row, k] * b[k, col];
+            out[row, col] = sum;
+        }
+    }
+    return out;
+}
+
+#ifdef ENABLE_THORVG_GL
+static bool is_identity(Gfx::FloatMatrix4x4 const& m)
+{
+    for (size_t row = 0; row < 4; ++row)
+        for (size_t col = 0; col < 4; ++col)
+            if (m[row, col] != (row == col ? 1.f : 0.f))
+                return false;
+    return true;
+}
+#endif
+
+static Gfx::FloatMatrix4x4 affine_to_matrix(Gfx::AffineTransform const& t)
+{
+    auto m = Gfx::FloatMatrix4x4::identity();
+    m[0, 0] = t.a();
+    m[0, 1] = t.c();
+    m[0, 3] = t.e();
+    m[1, 0] = t.b();
+    m[1, 1] = t.d();
+    m[1, 3] = t.f();
+    return m;
+}
+
+static Gfx::IntRect map_rect_to_int(Gfx::FloatMatrix4x4 const& m, Gfx::FloatRect r)
+{
+    Gfx::FloatPoint corners[4] = {
+        { r.left(), r.top() },
+        { r.right(), r.top() },
+        { r.right(), r.bottom() },
+        { r.left(), r.bottom() },
+    };
+    float min_x = 0, min_y = 0, max_x = 0, max_y = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        float x = m[0, 0] * corners[i].x() + m[0, 1] * corners[i].y() + m[0, 3];
+        float y = m[1, 0] * corners[i].x() + m[1, 1] * corners[i].y() + m[1, 3];
+        if (i == 0) {
+            min_x = max_x = x;
+            min_y = max_y = y;
+        } else {
+            min_x = min(min_x, x);
+            min_y = min(min_y, y);
+            max_x = max(max_x, x);
+            max_y = max(max_y, y);
+        }
+    }
+    return Gfx::FloatRect(min_x, min_y, max_x - min_x, max_y - min_y).to_rounded<int>();
+}
+
+static Gfx::FloatMatrix4x4 translate(float x, float y)
+{
+    auto m = Gfx::FloatMatrix4x4::identity();
+    m[0, 3] = x;
+    m[1, 3] = y;
+    return m;
+}
+
+static Gfx::FloatMatrix4x4 scale_by(float x, float y)
+{
+    auto m = Gfx::FloatMatrix4x4::identity();
+    m[0, 0] = x;
+    m[1, 1] = y;
+    return m;
+}
+
 static Gfx::FloatMatrix4x4 map_rect(Gfx::FloatRect src, Gfx::FloatRect dst)
 {
-    return translate(dst.x(), dst.y()) * scale_by(dst.width() / src.width(), dst.height() / src.height()) * translate(-src.x(), -src.y());
+    return multiply(multiply(translate(dst.x(), dst.y()), scale_by(dst.width() / src.width(), dst.height() / src.height())), translate(-src.x(), -src.y()));
 }
+
 static bool can_transform(Gfx::FloatMatrix4x4 const& m)
 {
     for (size_t row = 0; row < 4; ++row)
@@ -63,42 +141,62 @@ static bool can_transform(Gfx::FloatMatrix4x4 const& m)
                 return false;
     return m[3, 0] == 0 && m[3, 1] == 0 && m[3, 3] == 1;
 }
-static void append_rounded_rect(tvg::Shape& shape, Gfx::FloatRect r, Gfx::CornerRadii corners)
+
+static void append_rounded_rect_radii(tvg::Shape& shape, Gfx::FloatRect r, float tl_x, float tl_y, float tr_x, float tr_y, float br_x, float br_y, float bl_x, float bl_y)
 {
     if (r.is_empty())
         return;
-    if (!corners.has_any_radius()) {
+    if (tl_x <= 0 && tl_y <= 0 && tr_x <= 0 && tr_y <= 0 && br_x <= 0 && br_y <= 0 && bl_x <= 0 && bl_y <= 0) {
         shape.appendRect(r.x(), r.y(), r.width(), r.height(), 0, 0);
         return;
     }
-    auto tl = corners.top_left, tr = corners.top_right, br = corners.bottom_right, bl = corners.bottom_left;
     auto factor = 1.f;
-    auto fit = [&](int a, int b, float extent) {
-        if (static_cast<float>(a) + b > extent)
-            factor = min(factor, extent / (static_cast<float>(a) + b));
+    auto fit = [&](float a, float b, float extent) {
+        if (a + b > extent && a + b > 0)
+            factor = min(factor, extent / (a + b));
     };
-    fit(tl.horizontal_radius, tr.horizontal_radius, r.width());
-    fit(bl.horizontal_radius, br.horizontal_radius, r.width());
-    fit(tl.vertical_radius, bl.vertical_radius, r.height());
-    fit(tr.vertical_radius, br.vertical_radius, r.height());
+    fit(tl_x, tr_x, r.width());
+    fit(bl_x, br_x, r.width());
+    fit(tl_y, bl_y, r.height());
+    fit(tr_y, br_y, r.height());
     constexpr float k = .55228475f;
     auto corner = [&](float x, float y, float ax, float ay, float bx, float by) {
         shape.lineTo(x + ax, y + ay);
         shape.cubicTo(x + ax * (1 - k), y + ay * (1 - k), x + bx * (1 - k), y + by * (1 - k), x + bx, y + by);
     };
-    shape.moveTo(r.left() + factor * tl.horizontal_radius, r.top());
-    corner(r.right(), r.top(), -factor * tr.horizontal_radius, 0, 0, factor * tr.vertical_radius);
-    corner(r.right(), r.bottom(), 0, -factor * br.vertical_radius, -factor * br.horizontal_radius, 0);
-    corner(r.left(), r.bottom(), factor * bl.horizontal_radius, 0, 0, -factor * bl.vertical_radius);
-    corner(r.left(), r.top(), 0, factor * tl.vertical_radius, factor * tl.horizontal_radius, 0);
+    shape.moveTo(r.left() + factor * tl_x, r.top());
+    corner(r.right(), r.top(), -factor * tr_x, 0, 0, factor * tr_y);
+    corner(r.right(), r.bottom(), 0, -factor * br_y, -factor * br_x, 0);
+    corner(r.left(), r.bottom(), factor * bl_x, 0, 0, -factor * bl_y);
+    corner(r.left(), r.top(), 0, factor * tl_y, factor * tl_x, 0);
     shape.close();
 }
+
+static void append_rounded_rect(tvg::Shape& shape, Gfx::FloatRect r, Gfx::CornerRadii corners)
+{
+    append_rounded_rect_radii(shape, r,
+        corners.top_left.horizontal_radius, corners.top_left.vertical_radius,
+        corners.top_right.horizontal_radius, corners.top_right.vertical_radius,
+        corners.bottom_right.horizontal_radius, corners.bottom_right.vertical_radius,
+        corners.bottom_left.horizontal_radius, corners.bottom_left.vertical_radius);
+}
+
+static void append_rounded_rect(tvg::Shape& shape, Replay::RoundedRect const& rr)
+{
+    append_rounded_rect_radii(shape, rr.rect,
+        rr.corner_radii[0].width(), rr.corner_radii[0].height(),
+        rr.corner_radii[1].width(), rr.corner_radii[1].height(),
+        rr.corner_radii[2].width(), rr.corner_radii[2].height(),
+        rr.corner_radii[3].width(), rr.corner_radii[3].height());
+}
+
 static tvg::Shape* rounded_rect(Gfx::FloatRect rect, Gfx::CornerRadii corners = {})
 {
     auto* shape = tvg::Shape::gen();
     append_rounded_rect(*shape, rect, corners);
     return shape;
 }
+
 static tvg::Shape* decoded_shape(ReadonlyBytes bytes, Gfx::WindingRule rule)
 {
     tvg::Shape* shape = nullptr;
@@ -149,6 +247,43 @@ static tvg::BlendMethod blend_method(Gfx::CompositingAndBlendingOperator op)
     }
 }
 
+static tvg::FillSpread spread_method(DisplayListGradientSpreadMethod spread)
+{
+    switch (spread) {
+    case DisplayListGradientSpreadMethod::Repeat:
+        return tvg::FillSpread::Repeat;
+    case DisplayListGradientSpreadMethod::Reflect:
+        return tvg::FillSpread::Reflect;
+    default:
+        return tvg::FillSpread::Pad;
+    }
+}
+
+static tvg::FilterMethod filter_method(Gfx::ScalingMode mode)
+{
+    return mode == Gfx::ScalingMode::NearestNeighbor ? tvg::FilterMethod::Nearest : tvg::FilterMethod::Bilinear;
+}
+
+static Replay::CanvasAtStart canvas_at_start_from_surface(Gfx::PaintingSurface const& surface)
+{
+    return {
+        .matrix = surface.paint_matrix(),
+        .clip_bounds = surface.device_clip(),
+        .allows_lcd_text = false,
+    };
+}
+
+#ifdef ENABLE_THORVG_GL
+// Reuse GlCanvas instances on the compositor thread so OpenGL shaders are not recompiled per tile.
+// Initialized after thorvg_runtime_ready(), so C++ thread_local reverse destruction destroys these
+// canvases before tvg::Initializer::term().
+static Vector<std::unique_ptr<tvg::GlCanvas>>& gl_canvas_pool()
+{
+    static thread_local Vector<std::unique_ptr<tvg::GlCanvas>> pool;
+    return pool;
+}
+#endif
+
 struct DisplayListPlayerThorVG::Impl {
     AK_ALLOC_WITH_KMALLOC;
     struct State {
@@ -156,8 +291,23 @@ struct DisplayListPlayerThorVG::Impl {
         Gfx::FloatMatrix4x4 matrix;
         bool hidden {};
     };
+    struct FoundImage {
+        Replay::FfiImageSource source {};
+        u32 const* data { nullptr };
+        size_t pitch { 0 };
+        int width { 0 };
+        int height { 0 };
+        tvg::ColorSpace format { tvg::ColorSpace::ARGB8888 };
+        tvg::Picture* cached_video_picture { nullptr };
+        Gfx::IntSize visible_size {};
+        Gfx::PaintingSurface const* locked_surface { nullptr };
+    };
+
+    DisplayListPlayerThorVG* owner { nullptr };
     Vector<State> stack;
     State state;
+    Replay::CanvasAtStart start {};
+    Gfx::IntSize surface_size {};
     std::unique_ptr<tvg::SwCanvas> software_canvas;
     tvg::Canvas* canvas { nullptr };
 #ifdef ENABLE_THORVG_GL
@@ -166,28 +316,28 @@ struct DisplayListPlayerThorVG::Impl {
 #endif
     DrawnFonts const* fonts {};
     DrawnImageFrames const* images {};
-    HashMap<unsigned, unsigned> skipped;
     CurrentVideoFrame current_video_frame;
-    // Replays for several damaged tiles can request the same frame. Cache its converted pixels
-    // by frame identity, releasing the decoder storage as soon as conversion is complete.
     std::unique_ptr<tvg::Picture, decltype(&tvg::Paint::rel)> video_picture { nullptr, &tvg::Paint::rel };
+    u64 video_frame_sender_id {};
     u64 video_frame_id {};
-    Gfx::FloatRect video_source_rect {};
+    Gfx::IntSize video_visible_size {};
     unsigned glyphs_painted {};
-    HashTable<unsigned> reported_skips;
-    bool reported_text {};
     bool has_draws {};
-    Gfx::IntRect start_clip;
 
-    void open(Gfx::PaintingSurface& surface)
+    void open(Gfx::PaintingSurface& surface, Replay::CanvasAtStart const& canvas_at_start)
     {
         auto* bitmap = surface.backing_bitmap();
         VERIFY(bitmap && thorvg_runtime_ready());
         surface.notify_content_will_change();
+        start = canvas_at_start;
+        surface_size = bitmap->size();
 #ifdef ENABLE_THORVG_GL
         gl_target = surface.gl_target();
         if (gl_target) {
-            if (!gl_canvas)
+            auto& pool = gl_canvas_pool();
+            if (!pool.is_empty())
+                gl_canvas = pool.take_last();
+            else
                 gl_canvas.reset(tvg::GlCanvas::gen());
             VERIFY(gl_canvas && gl_target->bind(*gl_canvas));
             canvas = gl_canvas.get();
@@ -198,9 +348,8 @@ struct DisplayListPlayerThorVG::Impl {
             VERIFY(software_canvas && software_canvas->target(bitmap->begin(), bitmap->pitch() / 4, bitmap->width(), bitmap->height(), pixel_format(bitmap->format(), bitmap->alpha_type())) == tvg::Result::Success);
             canvas = software_canvas.get();
         }
-        state = { tvg::Scene::gen(), surface.paint_matrix(), false };
-        auto clip = surface.device_clip();
-        start_clip = clip;
+        state = { tvg::Scene::gen(), canvas_at_start.matrix, false };
+        auto clip = canvas_at_start.clip_bounds.intersected(bitmap->rect());
 #ifdef ENABLE_THORVG_GL
         if (gl_target) {
             // GL row zero is the bottom of its viewport and the first row of the shared bitmap.
@@ -217,6 +366,8 @@ struct DisplayListPlayerThorVG::Impl {
 
     void finish()
     {
+        if (!canvas)
+            return;
         VERIFY(stack.is_empty());
         if (has_draws) {
             auto status = canvas->draw(false);
@@ -233,6 +384,7 @@ struct DisplayListPlayerThorVG::Impl {
 #ifdef ENABLE_THORVG_GL
         if (gl_target) {
             gl_canvas->remove();
+            gl_canvas_pool().append(move(gl_canvas));
             gl_target = nullptr;
         }
 #endif
@@ -248,6 +400,7 @@ struct DisplayListPlayerThorVG::Impl {
         state.hidden |= hide;
     }
     void pop() { state = stack.take_last(); }
+
     void group(float opacity = 1, tvg::BlendMethod blend = tvg::BlendMethod::Normal)
     {
         scope();
@@ -259,8 +412,7 @@ struct DisplayListPlayerThorVG::Impl {
         VERIFY(state.scene->add(scene) == tvg::Result::Success);
         state.scene = scene;
     }
-    // Replay emits the content first, then the paints that determine its coverage.
-    // Keep those paints in a detached scene owned by the content's mask.
+
     void begin_mask_content(Gfx::MaskKind kind)
     {
         scope();
@@ -270,7 +422,22 @@ struct DisplayListPlayerThorVG::Impl {
         VERIFY(state.scene->mask(mask, kind == Gfx::MaskKind::Luminance ? tvg::MaskMethod::Luma : tvg::MaskMethod::Alpha) == tvg::Result::Success);
         state.scene = mask;
     }
-    void clip(tvg::Shape* shape)
+
+    void clip(tvg::Shape* shape, bool apply_matrix = true)
+    {
+        if (!shape || state.hidden || (apply_matrix && !can_transform(state.matrix))) {
+            if (shape)
+                tvg::Paint::rel(shape);
+            state.hidden = true;
+            return;
+        }
+        if (apply_matrix)
+            shape->transform(tvg_matrix(state.matrix));
+        VERIFY(state.scene->clip(shape) == tvg::Result::Success);
+    }
+
+    // Unlike push_clip, clip_path_bytes modifies the current saved state without pushing a new stack frame.
+    void inline_clip(tvg::Shape* shape)
     {
         if (!shape || state.hidden || !can_transform(state.matrix)) {
             if (shape)
@@ -278,8 +445,11 @@ struct DisplayListPlayerThorVG::Impl {
             state.hidden = true;
             return;
         }
+        auto* scene = tvg::Scene::gen();
         shape->transform(tvg_matrix(state.matrix));
-        VERIFY(state.scene->clip(shape) == tvg::Result::Success);
+        VERIFY(scene->clip(shape) == tvg::Result::Success);
+        VERIFY(state.scene->add(scene) == tvg::Result::Success);
+        state.scene = scene;
     }
 
     bool add(tvg::Paint* paint, Gfx::FloatMatrix4x4 const& m)
@@ -292,29 +462,223 @@ struct DisplayListPlayerThorVG::Impl {
         return true;
     }
 
-    bool path(tvg::Shape* shape, Gfx::Color color, Gfx::FloatMatrix4x4 const& matrix, float stroke = 0, tvg::StrokeCap cap = tvg::StrokeCap::Butt, tvg::StrokeJoin join = tvg::StrokeJoin::Miter, float miter = 4, tvg::BlendMethod blend = tvg::BlendMethod::Normal)
+    static tvg::Fill* make_gradient(Replay::Gradient const& g, float opacity)
     {
-        if (!shape)
-            return false;
-        shape->blend(blend);
-        if (stroke > 0) {
-            shape->fill(0, 0, 0, 0);
-            shape->strokeWidth(stroke);
-            shape->strokeFill(color.red(), color.green(), color.blue(), color.alpha());
-            shape->strokeCap(cap);
-            shape->strokeJoin(join);
-            shape->strokeMiterlimit(miter);
-        } else {
-            shape->fill(color.red(), color.green(), color.blue(), color.alpha());
+        auto count = min(g.colors.size(), g.positions.size());
+        if (count == 0)
+            return nullptr;
+        std::unique_ptr<tvg::Fill> fill;
+        switch (g.kind) {
+        case Replay::GradientKind::Linear: {
+            auto linear = std::unique_ptr<tvg::LinearGradient>(tvg::LinearGradient::gen());
+            linear->linear(g.start_point.x(), g.start_point.y(), g.end_point.x(), g.end_point.y());
+            fill = move(linear);
+            break;
         }
-        if (!add(shape, matrix))
-            return false;
-        return true;
+        case Replay::GradientKind::TwoCircleRadial: {
+            auto radial = std::unique_ptr<tvg::RadialGradient>(tvg::RadialGradient::gen());
+            radial->radial(g.end_point.x(), g.end_point.y(), g.end_radius, g.start_point.x(), g.start_point.y(), g.start_radius);
+            fill = move(radial);
+            break;
+        }
+        case Replay::GradientKind::Sweep:
+            return nullptr;
+        }
+        if (!fill)
+            return nullptr;
+        Vector<tvg::Fill::ColorStop, 8> stops;
+        stops.ensure_capacity(count);
+        for (size_t i = 0; i < count; ++i) {
+            auto color = g.colors[i];
+            auto alpha = static_cast<u8>(clamp(color.alpha() * opacity, 0.f, 255.f) + .5f);
+            stops.unchecked_append({ g.positions[i], color.red(), color.green(), color.blue(), alpha });
+        }
+        if (fill->colorStops(stops.data(), stops.size()) != tvg::Result::Success)
+            return nullptr;
+        fill->spread(spread_method(g.spread_method));
+        if (g.transform.has_value())
+            fill->transform(tvg_matrix(g.transform.value()));
+        return fill.release();
     }
 
-    void rect(auto const& r, Gfx::Color color, tvg::BlendMethod blend = tvg::BlendMethod::Normal)
+    static bool apply_paint_to_shape(tvg::Shape& shape, Replay::FfiPaint const& paint, Replay::Stroke const* stroke)
     {
-        path(rounded_rect(Gfx::FloatRect(r)), color, state.matrix, 0, tvg::StrokeCap::Butt, tvg::StrokeJoin::Miter, 4, blend);
+        float opacity = clamp(paint.opacity, 0.f, 1.f);
+        shape.blend(blend_method(paint.compositing_and_blending_operator));
+
+        if (stroke) {
+            if (stroke->thickness <= 0)
+                return false;
+            shape.fill(0, 0, 0, 0);
+            shape.strokeWidth(stroke->thickness);
+            constexpr tvg::StrokeCap caps[] = { tvg::StrokeCap::Butt, tvg::StrokeCap::Round, tvg::StrokeCap::Square };
+            constexpr tvg::StrokeJoin joins[] = { tvg::StrokeJoin::Miter, tvg::StrokeJoin::Round, tvg::StrokeJoin::Bevel };
+            shape.strokeCap(caps[to_underlying(stroke->cap_style)]);
+            shape.strokeJoin(joins[to_underlying(stroke->join_style)]);
+            shape.strokeMiterlimit(stroke->miter_limit);
+            if (!stroke->dash_array.is_empty())
+                shape.strokeDash(stroke->dash_array.data(), stroke->dash_array.size(), stroke->dash_offset);
+        }
+
+        switch (paint.source_kind) {
+        case Replay::PaintSourceKind::Color: {
+            auto color = paint.color;
+            auto alpha = static_cast<u8>(clamp(color.alpha() * opacity, 0.f, 255.f) + .5f);
+            if (stroke)
+                shape.strokeFill(color.red(), color.green(), color.blue(), alpha);
+            else
+                shape.fill(color.red(), color.green(), color.blue(), alpha);
+            return true;
+        }
+        case Replay::PaintSourceKind::Gradient: {
+            auto* fill = make_gradient(paint.gradient, opacity);
+            if (!fill)
+                return false;
+            if (stroke)
+                shape.strokeFill(fill);
+            else
+                shape.fill(fill);
+            return true;
+        }
+        case Replay::PaintSourceKind::ImageFramePattern:
+        case Replay::PaintSourceKind::RasterPattern:
+            return false;
+        }
+        return false;
+    }
+
+    tvg::Shape* make_shape(Replay::FfiShape const& shape, bool& uses_device_matrix)
+    {
+        uses_device_matrix = false;
+        switch (shape.kind) {
+        case Replay::ShapeKind::EverythingInsideClip: {
+            uses_device_matrix = true;
+            auto* s = tvg::Shape::gen();
+            s->appendRect(0, 0, surface_size.width(), surface_size.height(), 0, 0);
+            return s;
+        }
+        case Replay::ShapeKind::Rect:
+            return rounded_rect(shape.rect);
+        case Replay::ShapeKind::Path:
+            return decoded_shape(shape.path_bytes, shape.winding_rule);
+        case Replay::ShapeKind::Line: {
+            auto* s = tvg::Shape::gen();
+            s->moveTo(shape.from.x(), shape.from.y());
+            s->lineTo(shape.to.x(), shape.to.y());
+            return s;
+        }
+        case Replay::ShapeKind::Ellipse: {
+            auto* s = tvg::Shape::gen();
+            s->appendCircle(shape.rect.center().x(), shape.rect.center().y(), shape.rect.width() / 2, shape.rect.height() / 2);
+            return s;
+        }
+        case Replay::ShapeKind::RoundedRect: {
+            auto* s = tvg::Shape::gen();
+            append_rounded_rect(*s, shape.rounded_rect);
+            return s;
+        }
+        case Replay::ShapeKind::RoundedRectRing: {
+            auto* s = tvg::Shape::gen();
+            append_rounded_rect(*s, shape.rounded_rect);
+            append_rounded_rect(*s, shape.inner_rounded_rect);
+            s->fillRule(tvg::FillRule::EvenOdd);
+            return s;
+        }
+        case Replay::ShapeKind::SpreadPath:
+            if (shape.cut_out_of.has_value())
+                return nullptr;
+            return decoded_shape(shape.path_bytes, shape.winding_rule);
+        }
+        return nullptr;
+    }
+
+    void draw_shape(Replay::FfiShape const& shape, Replay::FfiPaint const& paint, Replay::Stroke const* stroke)
+    {
+        if (state.hidden)
+            return;
+        bool uses_device_matrix = false;
+        auto* tvg_shape = make_shape(shape, uses_device_matrix);
+        if (!tvg_shape)
+            return;
+        if (!apply_paint_to_shape(*tvg_shape, paint, stroke)) {
+            tvg::Paint::rel(tvg_shape);
+            return;
+        }
+        add(tvg_shape, uses_device_matrix ? Gfx::FloatMatrix4x4::identity() : state.matrix);
+    }
+
+    void draw_glyph_run(Replay::GlyphRunDraw const& draw, Replay::FfiPaint const& paint)
+    {
+        if (state.hidden || !fonts || !fonts->contains(draw.font_id) || draw.glyphs.is_empty() || !(draw.scale > 0))
+            return;
+        auto const& font = fonts->font(draw.font_id);
+        if (font.is_invisible())
+            return;
+        Vector<u32, 32> glyph_ids;
+        glyph_ids.ensure_capacity(draw.glyphs.size());
+        for (auto const& glyph : draw.glyphs)
+            glyph_ids.unchecked_append(glyph.glyph_id);
+        auto ascent = font.pixel_metrics().ascent;
+        auto hscale = draw.horizontal_scale > 0 ? draw.horizontal_scale : 1.f;
+        auto base = multiply(state.matrix, translate(draw.baseline_start.x(), draw.baseline_start.y()));
+        Replay::Stroke stroke {};
+        Replay::Stroke const* stroke_ptr = nullptr;
+        if (draw.stroke_width > 0) {
+            stroke.thickness = draw.stroke_width / draw.scale;
+            stroke.miter_limit = 4;
+            stroke_ptr = &stroke;
+        }
+        Gfx::with_glyph_outlines(font, glyph_ids.span(), [&](size_t i, Gfx::PathData const& outline) {
+            if (outline.verbs.is_empty())
+                return;
+            auto* glyph_shape = thorvg_shape(outline, outline.winding_rule);
+            if (!glyph_shape)
+                return;
+            if (!apply_paint_to_shape(*glyph_shape, paint, stroke_ptr)) {
+                tvg::Paint::rel(glyph_shape);
+                return;
+            }
+            auto position = multiply(multiply(base, scale_by(draw.scale * hscale, draw.scale)), translate(draw.glyphs[i].position.x(), draw.glyphs[i].position.y() + ascent));
+            if (add(glyph_shape, position))
+                ++glyphs_painted;
+        });
+    }
+
+    void bounds_of_glyph_run(Replay::GlyphRunDraw const& draw, Gfx::FloatRect& out_bounds)
+    {
+        if (!fonts || !fonts->contains(draw.font_id) || draw.glyphs.is_empty() || !(draw.scale > 0))
+            return;
+        auto const& font = fonts->font(draw.font_id);
+        if (font.is_invisible())
+            return;
+        Vector<u32, 32> glyph_ids;
+        glyph_ids.ensure_capacity(draw.glyphs.size());
+        for (auto const& glyph : draw.glyphs)
+            glyph_ids.unchecked_append(glyph.glyph_id);
+        auto ascent = font.pixel_metrics().ascent;
+        auto hscale = draw.horizontal_scale > 0 ? draw.horizontal_scale : 1.f;
+        bool has_point = false;
+        float min_x = 0, min_y = 0, max_x = 0, max_y = 0;
+        Gfx::with_glyph_outlines(font, glyph_ids.span(), [&](size_t i, Gfx::PathData const& outline) {
+            auto ox = draw.baseline_start.x() + draw.glyphs[i].position.x() * hscale * draw.scale;
+            auto oy = draw.baseline_start.y() + (draw.glyphs[i].position.y() + ascent) * draw.scale;
+            for (auto const& pt : outline.points) {
+                float x = ox + pt.x() * hscale * draw.scale;
+                float y = oy + pt.y() * draw.scale;
+                if (!has_point) {
+                    min_x = max_x = x;
+                    min_y = max_y = y;
+                    has_point = true;
+                } else {
+                    min_x = min(min_x, x);
+                    min_y = min(min_y, y);
+                    max_x = max(max_x, x);
+                    max_y = max(max_y, y);
+                }
+            }
+        });
+        if (has_point)
+            out_bounds = { min_x, min_y, max_x - min_x, max_y - min_y };
     }
 
     static tvg::Picture* copy_picture(u32 const* data, size_t pitch, Gfx::IntRect area, tvg::ColorSpace format)
@@ -333,367 +697,299 @@ struct DisplayListPlayerThorVG::Impl {
         return image;
     }
 
-    void draw_picture(tvg::Paint* image, Gfx::FloatRect src, Gfx::FloatRect dst)
+    void draw_picture(tvg::Paint* image, Gfx::FloatRect src, Gfx::FloatRect dst, float opacity = 1.f, tvg::BlendMethod blend = tvg::BlendMethod::Normal, Gfx::FloatMatrix4x4 const* custom_matrix = nullptr)
     {
-        group();
+        group(opacity, blend);
+        if (custom_matrix)
+            state.matrix = *custom_matrix;
         clip(rounded_rect(dst));
-        auto m = state.matrix;
-        m = m * map_rect(src, dst);
+        auto m = multiply(state.matrix, map_rect(src, dst));
         add(image, m);
         pop();
     }
 
-    void pixels(u32 const* data, size_t pitch, int w, int h, tvg::ColorSpace format, Gfx::FloatRect src, Gfx::FloatRect dst)
+    void pixels(u32 const* data, size_t pitch, int w, int h, tvg::ColorSpace format, Gfx::FloatRect src, Gfx::FloatRect dst, tvg::FilterMethod filter = tvg::FilterMethod::Bilinear, float opacity = 1.f, tvg::BlendMethod blend = tvg::BlendMethod::Normal, Gfx::FloatMatrix4x4 const* custom_matrix = nullptr)
     {
-        if (state.hidden || src.is_empty() || dst.is_empty() || !data || !Gfx::FloatRect(0, 0, w, h).contains(src))
+        if (state.hidden || src.is_empty() || dst.is_empty() || !data)
             return;
-        auto area = Gfx::enclosing_int_rect(src);
+        auto bounds = Gfx::FloatRect(0, 0, w, h);
+        auto clipped_src = src.intersected(bounds);
+        if (clipped_src.is_empty())
+            return;
+        if (clipped_src != src) {
+            auto sx = dst.width() / src.width();
+            auto sy = dst.height() / src.height();
+            dst = {
+                dst.x() + (clipped_src.x() - src.x()) * sx,
+                dst.y() + (clipped_src.y() - src.y()) * sy,
+                clipped_src.width() * sx,
+                clipped_src.height() * sy,
+            };
+            src = clipped_src;
+        }
+        auto area = Gfx::enclosing_int_rect(src).intersected({ 0, 0, w, h });
+        if (area.is_empty())
+            return;
         if (auto* image = copy_picture(data, pitch, area, format)) {
+            image->filter(filter);
             src.translate_by(-area.x(), -area.y());
-            draw_picture(image, src, dst);
+            draw_picture(image, src, dst, opacity, blend, custom_matrix);
         }
     }
 
-    void draw_video(DrawVideoFrame const& command)
+    void with_image(Replay::FfiImageSource const& source, void (*use_image)(void*, void const*), void* use_context)
     {
-        if (!current_video_frame || command.dst_rect.is_empty())
+        FoundImage found { .source = source };
+        switch (source.kind) {
+        case Replay::ImageSourceKind::ImageFrame: {
+            if (!images || !images->contains(source.image_frame.id))
+                return;
+            auto const& frame = images->image_frame(source.image_frame.id).frame();
+            found.data = reinterpret_cast<u32 const*>(frame.pixels().data());
+            found.pitch = frame.pitch() / 4;
+            found.width = frame.width();
+            found.height = frame.height();
+            found.format = pixel_format(frame.format(), frame.alpha_type());
+            found.visible_size = { found.width, found.height };
+            use_image(use_context, &found);
             return;
-        auto frame = current_video_frame(command.video_sink_handle);
-        if (!frame)
-            return;
-        if (!video_picture || frame->id() != video_frame_id) {
-            auto pixels = frame->to_bitmap();
-            if (pixels.is_error())
-                return;
-            auto const& bitmap = *pixels.value();
-            auto area = Gfx::IntRect(0, 0, min(frame->width(), static_cast<u32>(bitmap.width())), min(frame->height(), static_cast<u32>(bitmap.height())));
-            if (area.is_empty())
-                return;
-            video_picture.reset(copy_picture(bitmap.begin(), bitmap.pitch() / 4, area, pixel_format(bitmap.format(), bitmap.alpha_type())));
-            if (!video_picture)
-                return;
-            video_source_rect = Gfx::FloatRect(area);
-            video_frame_id = frame->id();
         }
-        video_picture->filter(command.scaling_mode == Gfx::ScalingMode::NearestNeighbor ? tvg::FilterMethod::Nearest : tvg::FilterMethod::Bilinear);
-        draw_picture(video_picture->duplicate(), video_source_rect, Gfx::FloatRect(command.dst_rect));
+        case Replay::ImageSourceKind::VideoSink: {
+            if (!current_video_frame)
+                return;
+            auto frame = current_video_frame(source.video_sink_handle);
+            if (!frame.has_value())
+                return;
+            auto const& view = frame->view();
+            if (!video_picture || view.sender_id != video_frame_sender_id || view.id != video_frame_id) {
+                auto bitmap_or_error = bitmap_of(view);
+                if (bitmap_or_error.is_error())
+                    return;
+                auto const& bitmap = *bitmap_or_error.value();
+                auto visible = size_of(view);
+                auto area = Gfx::IntRect(0, 0, min(visible.width(), bitmap.width()), min(visible.height(), bitmap.height()));
+                if (area.is_empty())
+                    return;
+                video_picture.reset(copy_picture(bitmap.begin(), bitmap.pitch() / 4, area, pixel_format(bitmap.format(), bitmap.alpha_type())));
+                if (!video_picture)
+                    return;
+                video_frame_sender_id = view.sender_id;
+                video_frame_id = view.id;
+                video_visible_size = area.size();
+            }
+            found.cached_video_picture = video_picture.get();
+            found.width = video_visible_size.width();
+            found.height = video_visible_size.height();
+            found.visible_size = video_visible_size;
+            use_image(use_context, &found);
+            return;
+        }
+        case Replay::ImageSourceKind::Surface: {
+            if (!source.surface)
+                return;
+            auto const& surface = *static_cast<Gfx::PaintingSurface const*>(source.surface);
+#ifdef ENABLE_THORVG_GL
+            ScopedThorVGPixelAccess access(surface.gl_target(), true);
+#endif
+            auto* bmp = surface.backing_bitmap();
+            if (!bmp)
+                return;
+            found.data = bmp->begin();
+            found.pitch = bmp->pitch() / 4;
+            found.width = bmp->width();
+            found.height = bmp->height();
+            found.format = pixel_format(bmp->format(), bmp->alpha_type());
+            found.visible_size = bmp->size();
+            use_image(use_context, &found);
+            return;
+        }
+        case Replay::ImageSourceKind::Canvas:
+        case Replay::ImageSourceKind::HeldVideoFrame:
+            return;
+        }
     }
 
-    void surface(Gfx::PaintingSurface const& surface, Gfx::FloatRect src, Gfx::FloatRect dst)
+    void draw_image(FoundImage const& found, Replay::ImageDraw const& draw)
+    {
+        if (state.hidden || draw.dst_rect.is_empty())
+            return;
+        auto src = draw.src_rect.value_or(Gfx::FloatRect(0, 0, found.visible_size.width(), found.visible_size.height()));
+        if (src.is_empty())
+            return;
+        auto filter = filter_method(draw.scaling_mode);
+        auto blend = blend_method(draw.compositing_and_blending_operator);
+        if (found.cached_video_picture) {
+            auto* copy = static_cast<tvg::Picture*>(found.cached_video_picture->duplicate());
+            copy->filter(filter);
+            draw_picture(copy, src, draw.dst_rect, draw.opacity, blend);
+            return;
+        }
+        pixels(found.data, found.pitch, found.width, found.height, found.format, src, draw.dst_rect, filter, draw.opacity, blend);
+    }
+
+    void surface(Gfx::PaintingSurface const& surface, Gfx::FloatRect src, Gfx::FloatRect dst, bool filtered = false)
     {
 #ifdef ENABLE_THORVG_GL
         ScopedThorVGPixelAccess access(surface.gl_target(), true);
 #endif
         if (auto* bmp = surface.backing_bitmap())
-            pixels(bmp->begin(), bmp->pitch() / 4, bmp->width(), bmp->height(), pixel_format(bmp->format(), bmp->alpha_type()), src, dst);
+            pixels(bmp->begin(), bmp->pitch() / 4, bmp->width(), bmp->height(), pixel_format(bmp->format(), bmp->alpha_type()), src, dst, filtered ? tvg::FilterMethod::Bilinear : tvg::FilterMethod::Nearest);
     }
 
-    void command(DisplayListCommandType type, u8 const* bytes, ReadonlyBytes payload);
+    void* make_raster(Gfx::IntSize size, Replay::CanvasAtStart const& canvas_at_start, void (*paint)(void*, Replay::FfiRasterPainter*), void* paint_context)
+    {
+        if (size.is_empty())
+            return nullptr;
+        auto bitmap_or_error = Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, size);
+        if (bitmap_or_error.is_error())
+            return nullptr;
+        auto bitmap = bitmap_or_error.release_value();
+        __builtin_memset(bitmap->scanline_u8(0), 0, bitmap->size_in_bytes());
+        auto raster_surface = Gfx::PaintingSurface::wrap_bitmap(*bitmap);
+        DisplayListPlayerThorVG sub_player;
+        auto sub_painter = sub_player.begin(*raster_surface, canvas_at_start, *fonts, images);
+        paint(paint_context, &sub_painter);
+        sub_player.end();
+        return &bitmap.leak_ref();
+    }
+
+    void draw_raster(Gfx::Bitmap const& raster, Replay::RasterDraw const& draw)
+    {
+        if (state.hidden || draw.source_rect.is_empty() || draw.destination_rect.is_empty())
+            return;
+        auto identity = Gfx::FloatMatrix4x4::identity();
+        pixels(raster.begin(), raster.pitch() / 4, raster.width(), raster.height(),
+            pixel_format(raster.format(), raster.alpha_type()),
+            Gfx::FloatRect(draw.source_rect), draw.destination_rect,
+            draw.filtered ? tvg::FilterMethod::Bilinear : tvg::FilterMethod::Nearest,
+            1.f, tvg::BlendMethod::Normal, &identity);
+    }
+
     Replay::FfiRasterPainter callbacks();
 };
 
-void DisplayListPlayerThorVG::Impl::command(DisplayListCommandType type, u8 const* bytes, ReadonlyBytes payload)
-{
-    if (state.hidden)
-        return;
-    auto read = [&]<typename T>() { return read_display_list_object<T>({ bytes, sizeof(T) }); };
-    auto data = [&](DisplayListDataSpan span) { return payload.slice(span.offset, span.size); };
-    auto m = state.matrix;
-    auto gradient = [&](std::unique_ptr<tvg::Fill> fill, DisplayListGradientColorStops const& stops, Gfx::IntRect rect, Gfx::CompositingAndBlendingOperator op) {
-        auto colors = data(stops.colors);
-        auto positions = data(stops.positions);
-        auto count = colors.size() / sizeof(Gfx::Color);
-        if (!count || positions.size() != count * sizeof(float))
-            return;
-        Vector<tvg::Fill::ColorStop, 8> values;
-        for (size_t i = 0; i < count; ++i) {
-            auto color = read_display_list_object<Gfx::Color>(colors.slice(i * sizeof(Gfx::Color)));
-            auto offset = read_display_list_object<float>(positions.slice(i * sizeof(float)));
-            values.append({ offset, color.red(), color.green(), color.blue(), color.alpha() });
-        }
-        if (fill->colorStops(values.data(), values.size()) != tvg::Result::Success)
-            return;
-        fill->spread(stops.repeating ? tvg::FillSpread::Repeat : tvg::FillSpread::Pad);
-        auto* shape = tvg::Shape::gen();
-        shape->appendRect(rect.x(), rect.y(), rect.width(), rect.height(), 0, 0);
-        shape->fill(fill.release());
-        shape->blend(blend_method(op));
-        add(shape, m);
-    };
-    switch (type) {
-    case DisplayListCommandType::PaintLinearGradient: {
-        auto c = read.operator()<PaintLinearGradient>();
-        auto rect = Gfx::FloatRect(c.gradient_rect);
-        auto length = Gfx::calculate_gradient_length(rect.size(), c.gradient_angle);
-        auto center = rect.center();
-        auto y = center.y() + (.5f - c.first_stop_position) * length;
-        auto fill = std::unique_ptr<tvg::LinearGradient>(tvg::LinearGradient::gen());
-        fill->linear(center.x(), y, center.x(), y - length * c.repeat_length);
-        auto rotation = rotate_about(c.gradient_angle, center.x(), center.y());
-        fill->transform(tvg_matrix(rotation));
-        gradient(std::move(fill), c.color_stops, c.gradient_rect, c.compositing_and_blending_operator);
-        return;
-    }
-    case DisplayListCommandType::PaintRadialGradient: {
-        auto c = read.operator()<PaintRadialGradient>();
-        if (c.size.is_empty())
-            break;
-        auto center = c.center.translated(c.rect.location());
-        auto fill = std::unique_ptr<tvg::RadialGradient>(tvg::RadialGradient::gen());
-        fill->radial(center.x(), center.y(), c.size.height(), center.x(), center.y(), 0);
-        auto scale = translate(center.x(), center.y()) * scale_by(static_cast<float>(c.size.width()) / c.size.height(), 1.f) * translate(-center.x(), -center.y());
-        fill->transform(tvg_matrix(scale));
-        gradient(std::move(fill), c.color_stops, c.rect, c.compositing_and_blending_operator);
-        return;
-    }
-    case DisplayListCommandType::DrawGlyphRun: {
-        auto run = read.operator()<DrawGlyphRun>();
-        auto const& font = fonts->font(run.font_id);
-        if (font.is_invisible() || !(run.scale > 0))
-            return;
-        if (run.orientation != Gfx::GlyphRunOrientation::Horizontal) {
-            bool ccw = run.orientation == Gfx::GlyphRunOrientation::VerticalCounterclockwise;
-            m = m * translate(ccw ? 0 : run.rect.width(), ccw ? run.rect.height() : 0);
-            m = m * rotate_about(ccw ? -90 : 90, run.rect.x(), run.rect.y());
-        }
-        m = m * translate(run.translation.x(), run.translation.y());
-        auto bytes = data(run.glyphs);
-        ReadonlySpan<DisplayListGlyph> glyphs { reinterpret_cast<DisplayListGlyph const*>(bytes.data()), bytes.size() / sizeof(DisplayListGlyph) };
-        Vector<u32, 32> glyph_ids;
-        for (auto const& glyph : glyphs)
-            glyph_ids.append(glyph.glyph_id);
-        auto ascent = font.pixel_metrics().ascent;
-        Gfx::with_glyph_outlines(font, glyph_ids.span(), [&](size_t i, Gfx::PathData const& outline) {
-            if (outline.verbs.is_empty())
-                return;
-            auto position = m;
-            position = position * scale_by(run.scale, run.scale);
-            position = position * translate(glyphs[i].position.x(), glyphs[i].position.y() + ascent);
-            if (path(thorvg_shape(outline, outline.winding_rule), run.color, position, run.stroke_width / run.scale))
-                ++glyphs_painted;
-        });
-        return;
-    }
-    case DisplayListCommandType::FillPath: {
-        auto fill = read.operator()<FillPath>();
-        if (fill.paint_kind != PathPaintKind::Color)
-            break;
-        auto* outline = decoded_shape(data(fill.path_data), fill.winding_rule);
-        path(outline, fill.color, m);
-        return;
-    }
-    case DisplayListCommandType::StrokePath: {
-        auto stroke = read.operator()<StrokePath>();
-        if (stroke.paint_kind != PathPaintKind::Color || stroke.dash_array.size || stroke.thickness <= 0)
-            break;
-        auto* outline = decoded_shape(data(stroke.path_data), Gfx::WindingRule::Nonzero);
-        constexpr tvg::StrokeCap caps[] = { tvg::StrokeCap::Butt, tvg::StrokeCap::Round, tvg::StrokeCap::Square };
-        constexpr tvg::StrokeJoin joins[] = { tvg::StrokeJoin::Miter, tvg::StrokeJoin::Round, tvg::StrokeJoin::Bevel };
-        path(outline, stroke.color, m, stroke.thickness, caps[to_underlying(stroke.cap_style)], joins[to_underlying(stroke.join_style)], stroke.miter_limit);
-        return;
-    }
-    case DisplayListCommandType::PaintCaret: {
-        auto c = read.operator()<PaintCaret>();
-        rect(c.rect, c.color);
-        return;
-    }
-    case DisplayListCommandType::DrawRect: {
-        auto c = read.operator()<DrawRect>();
-        path(rounded_rect(Gfx::FloatRect(c.rect)), c.color, m, 1);
-        return;
-    }
-    case DisplayListCommandType::DrawEllipse: {
-        auto c = read.operator()<DrawEllipse>();
-        auto* ellipse = tvg::Shape::gen();
-        auto rect = Gfx::FloatRect(c.rect);
-        ellipse->appendCircle(rect.center().x(), rect.center().y(), rect.width() / 2, rect.height() / 2);
-        path(ellipse, c.color, m, c.thickness);
-        return;
-    }
-    case DisplayListCommandType::DrawLine: {
-        auto c = read.operator()<DrawLine>();
-        if (c.style != Gfx::LineStyle::Solid)
-            break;
-        auto* line = tvg::Shape::gen();
-        line->moveTo(c.from.x(), c.from.y());
-        line->lineTo(c.to.x(), c.to.y());
-        path(line, c.color, m, c.thickness);
-        return;
-    }
-    case DisplayListCommandType::FillRoundedRectRing: {
-        auto c = read.operator()<FillRoundedRectRing>();
-        auto outer = Gfx::FloatRect(c.rect);
-        auto inner = Gfx::FloatRect(outer.x() + c.left_width, outer.y() + c.top_width, outer.width() - c.left_width - c.right_width, outer.height() - c.top_width - c.bottom_width);
-        auto corners = c.corner_radii;
-        auto inset = [](auto& r, int x, int y) {
-            r.horizontal_radius = max(0, r.horizontal_radius - x);
-            r.vertical_radius = max(0, r.vertical_radius - y);
-        };
-        inset(corners.top_left, c.left_width, c.top_width);
-        inset(corners.top_right, c.right_width, c.top_width);
-        inset(corners.bottom_left, c.left_width, c.bottom_width);
-        inset(corners.bottom_right, c.right_width, c.bottom_width);
-        auto* ring = rounded_rect(outer, c.corner_radii);
-        append_rounded_rect(*ring, inner, corners);
-        ring->fillRule(tvg::FillRule::EvenOdd);
-        path(ring, c.color, m);
-        return;
-    }
-    case DisplayListCommandType::DrawVideoFrame:
-        draw_video(read.operator()<DrawVideoFrame>());
-        return;
-    case DisplayListCommandType::DrawScaledDecodedImageFrame: {
-        if (!images)
-            break;
-        auto c = read.operator()<DrawScaledDecodedImageFrame>();
-        auto const& frame = images->image_frame(c.frame_id).frame();
-        pixels(reinterpret_cast<u32 const*>(frame.pixels().data()), frame.pitch() / 4, frame.width(), frame.height(),
-            pixel_format(frame.format(), frame.alpha_type()), c.src_rect.has_value() ? Gfx::FloatRect(c.src_rect.value()) : Gfx::FloatRect(0, 0, frame.width(), frame.height()), Gfx::FloatRect(c.dst_rect));
-        return;
-    }
-    default:
-        break;
-    }
-    ++skipped.ensure(static_cast<unsigned>(type));
-}
-
 Replay::FfiRasterPainter DisplayListPlayerThorVG::Impl::callbacks()
 {
+    auto impl_of = [](void* context) -> Impl& {
+        return *static_cast<DisplayListPlayerThorVG*>(context)->m_impl;
+    };
+    (void)impl_of;
     return {
-        .context = this,
-        .start = {
-            .matrix = state.matrix,
-            .clip_bounds = start_clip,
-        },
-        .set_matrix = [](void* c, Gfx::FloatMatrix4x4 const* m) { static_cast<Impl*>(c)->state.matrix = *m; },
+        .context = owner,
+        .start = start,
+#ifdef ENABLE_THORVG_GL
+        .paints_on_gpu = gl_target != nullptr,
+#else
+        .paints_on_gpu = false,
+#endif
+        .set_matrix = [](void* c, Gfx::FloatMatrix4x4 const* m) { static_cast<DisplayListPlayerThorVG*>(c)->m_impl->state.matrix = *m; },
         .push_clip = [](void* c, ReplayClip const* clip) {
-            auto& p = *static_cast<Impl*>(c);
+            auto& p = *static_cast<DisplayListPlayerThorVG*>(c)->m_impl;
             p.group();
             if (clip->mode == ClipMode::Intersect)
                 p.clip(rounded_rect(Gfx::FloatRect(clip->rect), clip->corner_radii));
             else
                 p.state.hidden = true; },
         .push_clip_path = [](void* c, Gfx::FFI::PathGeometryData const* geometry, u64, Gfx::WindingRule rule) {
-            auto& p = *static_cast<Impl*>(c);
+            auto& p = *static_cast<DisplayListPlayerThorVG*>(c)->m_impl;
             p.group();
             p.clip(thorvg_shape(Gfx::PathData::from_ffi(*geometry), rule)); },
-        .push_layer = [](void* c, ReplayLayer const* layer) { static_cast<Impl*>(c)->group(layer->opacity, blend_method(layer->blend_mode)); },
-        .push_mask = [](void* c, ReplayMask const* mask, ReplayLayer const* backdrop) {
-            auto& p = *static_cast<Impl*>(c);
-            if (backdrop && backdrop->backdrop_filter_bytes_size)
-                p.group(backdrop->opacity, blend_method(backdrop->blend_mode));
-            else
-                p.group();
-            p.clip(rounded_rect(Gfx::FloatRect(mask->rect))); },
-        .begin_mask_content = [](void* c, ReplayMask const* mask) { static_cast<Impl*>(c)->begin_mask_content(mask->kind); },
-        .pop_mask = [](void* c) {
-            auto& p = *static_cast<Impl*>(c);
-            p.pop();
-            p.pop(); },
-        .pop = [](void* c) { static_cast<Impl*>(c)->pop(); },
-        .push_device_space_plane_clip = [](void* c, Gfx::FloatVector3 const*, size_t) { static_cast<Impl*>(c)->scope(true); },
+        .push_layer = [](void* c, ReplayLayer const* layer) {
+            auto& p = *static_cast<DisplayListPlayerThorVG*>(c)->m_impl;
+            if (layer->blend_mode == Gfx::CompositingAndBlendingOperator::DestinationIn) {
+                p.begin_mask_content(layer->color_filter == LayerColorFilter::LuminanceToAlpha ? Gfx::MaskKind::Luminance : Gfx::MaskKind::Alpha);
+                return;
+            }
+            p.group(layer->opacity, blend_method(layer->blend_mode)); },
+        .pop = [](void* c) { static_cast<DisplayListPlayerThorVG*>(c)->m_impl->pop(); },
+        .push_device_space_plane_clip = [](void* c, Gfx::FloatVector3 const* vertices, size_t count) {
+            auto& p = *static_cast<DisplayListPlayerThorVG*>(c)->m_impl;
+            if (count < 3) {
+                p.scope(true);
+                return;
+            }
+            p.group();
+            auto* poly = tvg::Shape::gen();
+            poly->moveTo(vertices[0].x, vertices[0].y);
+            for (size_t i = 1; i < count; ++i)
+                poly->lineTo(vertices[i].x, vertices[i].y);
+            poly->close();
+            p.clip(poly, false); },
         .push_transform = [](void* c, Gfx::AffineTransform const* t) {
-            auto& p = *static_cast<Impl*>(c);
+            auto& p = *static_cast<DisplayListPlayerThorVG*>(c)->m_impl;
             p.scope();
-            p.state.matrix = p.state.matrix * t->to_matrix(); },
-        .push_clip_path_bytes = [](void* c, u8 const* bytes, size_t n, Gfx::WindingRule rule, ClipMode mode) {
-            auto& p = *static_cast<Impl*>(c);
-            p.group();
-            if (mode == ClipMode::Intersect) {
-                p.clip(decoded_shape({ bytes, n }, rule));
-            } else
+            p.state.matrix = multiply(p.state.matrix, affine_to_matrix(*t)); },
+        .push = [](void* c) { static_cast<DisplayListPlayerThorVG*>(c)->m_impl->scope(); },
+        .clip_path_bytes = [](void* c, u8 const* bytes, size_t n, Gfx::WindingRule rule, ClipMode mode) {
+            auto& p = *static_cast<DisplayListPlayerThorVG*>(c)->m_impl;
+            if (mode == ClipMode::Intersect)
+                p.inline_clip(decoded_shape({ bytes, n }, rule));
+            else
                 p.state.hidden = true; },
-        .play_command = [](void* c, DisplayListCommandType type, u8 const* bytes, u8 const* payload, size_t n) { static_cast<Impl*>(c)->command(type, bytes, { payload, n }); },
-        .fill_rect = [](void* c, Replay::ResolvedFillRect const* fill) { static_cast<Impl*>(c)->rect(fill->rect, fill->color, blend_method(fill->compositing_and_blending_operator)); },
-        .fill_rect_with_rounded_corners = [](void* c, Replay::ResolvedFillRectWithRoundedCorners const* fill) {
-            auto& p = *static_cast<Impl*>(c);
-            p.path(rounded_rect(Gfx::FloatRect(fill->rect), fill->corner_radii), fill->color, p.state.matrix); },
-        .paint_scrollbar = [](void* c, Replay::PresentedScrollbar const* bar) {
-            auto& p = *static_cast<Impl*>(c);
-            p.group(bar->opacity);
-            p.rect(bar->gutter_rect, bar->track_color);
-            auto r = Gfx::FloatRect(bar->thumb_rect);
-            auto* thumb = tvg::Shape::gen();
-            thumb->appendRect(r.x(), r.y(), r.width(), r.height(), r.width() / 2, r.width() / 2);
-            p.path(thumb, bar->thumb_color, p.state.matrix);
-            p.pop(); },
-        .draw_composited_context = [](void* c, Replay::CompositedContextDraw const* d) { static_cast<Impl*>(c)->surface(*static_cast<Gfx::PaintingSurface*>(d->surface), Gfx::FloatRect(d->src_rect), Gfx::FloatRect(d->dst_rect)); },
-        .begin_isolated_group = [](void* c, Replay::IsolatedGroup const* g) {
-            auto& p = *static_cast<Impl*>(c);
-            p.group(g->opacity, blend_method(g->compositing_and_blending_operator));
-            p.clip(rounded_rect(Gfx::FloatRect(g->clip_rect))); },
-        .begin_isolated_group_mask = [](void* c, Gfx::MaskKind kind) { static_cast<Impl*>(c)->begin_mask_content(kind); },
-        .end_isolated_group_mask = [](void* c) { static_cast<Impl*>(c)->pop(); },
-        .end_isolated_group = [](void* c) { static_cast<Impl*>(c)->pop(); },
-        .begin_tile_raster = [](void*, Replay::TileRaster const*) { return false; },
-        .end_tile_raster = [](void*) { },
-        .begin_vector_image = [](void* c, Replay::VectorImagePlacement const* v, bool) {
-            auto& p = *static_cast<Impl*>(c);
-            if (p.state.hidden || v->rect.is_empty() || v->recorded_size.is_empty())
-                return Replay::VectorImageReplay::Skipped;
-            p.group();
-            p.clip(rounded_rect(Gfx::FloatRect(v->rect)));
-            p.state.matrix = p.state.matrix * map_rect(Gfx::FloatRect(0, 0, v->recorded_size.width(), v->recorded_size.height()), Gfx::FloatRect(v->rect));
-            return Replay::VectorImageReplay::Directly; },
-        .end_vector_image = [](void* c) { static_cast<Impl*>(c)->pop(); },
-        .draw_surface = [](void* c, Replay::SurfaceDraw const* d) { static_cast<Impl*>(c)->surface(*static_cast<Gfx::PaintingSurface*>(d->surface), Gfx::FloatRect(d->source_rect), Gfx::FloatRect(d->target_rect)); },
+        .draw_glyph_run = [](void* c, Replay::GlyphRunDraw const* draw, Replay::FfiPaint const* paint) { static_cast<DisplayListPlayerThorVG*>(c)->m_impl->draw_glyph_run(*draw, *paint); },
+        .bounds_of_glyph_run = [](void* c, Replay::GlyphRunDraw const* draw, Gfx::FloatRect* bounds) { static_cast<DisplayListPlayerThorVG*>(c)->m_impl->bounds_of_glyph_run(*draw, *bounds); },
+        .with_image = [](void* c, Replay::FfiImageSource const* source, void (*use_image)(void*, void const*), void* use_context) { static_cast<DisplayListPlayerThorVG*>(c)->m_impl->with_image(*source, use_image, use_context); },
+        .draw_image = [](void* c, void const* image, Replay::ImageDraw const* draw) { static_cast<DisplayListPlayerThorVG*>(c)->m_impl->draw_image(*static_cast<FoundImage const*>(image), *draw); },
+        .make_raster = [](void* c, Gfx::IntSize size, Replay::CanvasAtStart const* canvas_at_start, void (*paint)(void*, Replay::FfiRasterPainter*), void* paint_context) -> void* { return static_cast<DisplayListPlayerThorVG*>(c)->m_impl->make_raster(size, *canvas_at_start, paint, paint_context); },
+        .draw_raster = [](void* c, void* raster, Replay::RasterDraw const* draw) { static_cast<DisplayListPlayerThorVG*>(c)->m_impl->draw_raster(*static_cast<Gfx::Bitmap const*>(raster), *draw); },
+        .fill = [](void* c, Replay::FfiShape const* shape, Replay::FfiPaint const* paint) { static_cast<DisplayListPlayerThorVG*>(c)->m_impl->draw_shape(*shape, *paint, nullptr); },
+        .stroke = [](void* c, Replay::FfiShape const* shape, Replay::Stroke const* stroke, Replay::FfiPaint const* paint) { static_cast<DisplayListPlayerThorVG*>(c)->m_impl->draw_shape(*shape, *paint, stroke); },
+        .release_raster = [](void* raster) { static_cast<Gfx::Bitmap*>(raster)->unref(); },
+        .draw_surface = [](void* c, Replay::SurfaceDraw const* d) { static_cast<DisplayListPlayerThorVG*>(c)->m_impl->surface(*static_cast<Gfx::PaintingSurface const*>(d->surface), Gfx::FloatRect(d->source_rect), Gfx::FloatRect(d->target_rect), d->filtered); },
     };
 }
 
 DisplayListPlayerThorVG::DisplayListPlayerThorVG()
     : m_impl(make<Impl>())
 {
+    m_impl->owner = this;
 }
-DisplayListPlayerThorVG::~DisplayListPlayerThorVG() = default;
 
-Replay::FfiRasterPainter DisplayListPlayerThorVG::begin(Gfx::PaintingSurface& surface, DrawnFonts const& fonts, DrawnImageFrames const* images, CurrentVideoFrame current_video_frame)
+DisplayListPlayerThorVG::~DisplayListPlayerThorVG()
 {
-    m_impl->open(surface);
+    end();
+}
+
+Replay::FfiRasterPainter DisplayListPlayerThorVG::begin(Gfx::PaintingSurface& surface, Replay::CanvasAtStart const& canvas_at_start, DrawnFonts const& fonts, DrawnImageFrames const* images, CurrentVideoFrame current_video_frame)
+{
+    m_impl->open(surface, canvas_at_start);
     m_impl->fonts = &fonts;
     m_impl->images = images;
     m_impl->current_video_frame = move(current_video_frame);
     return m_impl->callbacks();
 }
 
+Replay::FfiRasterPainter DisplayListPlayerThorVG::begin(Gfx::PaintingSurface& surface, DrawnFonts const& fonts, DrawnImageFrames const* images, CurrentVideoFrame current_video_frame)
+{
+    return begin(surface, canvas_at_start_from_surface(surface), fonts, images, move(current_video_frame));
+}
+
 void DisplayListPlayerThorVG::end()
 {
+    if (!m_impl->canvas)
+        return;
     m_impl->finish();
     m_impl->current_video_frame = nullptr;
-    if (m_impl->glyphs_painted && !m_impl->reported_text) {
+    static bool s_reported_text = false;
+    if (m_impl->glyphs_painted && !s_reported_text) {
         dbgln("ThorVG painted {} positioned glyphs into the page bitmap", m_impl->glyphs_painted);
-        m_impl->reported_text = true;
+        s_reported_text = true;
     }
-    for (auto const& [type, count] : m_impl->skipped) {
-        if (m_impl->reported_skips.set(type) != AK::HashSetResult::InsertedNewEntry)
-            continue;
-        switch (static_cast<DisplayListCommandType>(type)) {
-#define REPORT_SKIP(name)                           \
-    case DisplayListCommandType::name:              \
-        dbgln("ThorVG skipped {} x " #name, count); \
-        break;
-            ENUMERATE_DISPLAY_LIST_COMMANDS_PLAYED_AS_RECORDED(REPORT_SKIP)
-#undef REPORT_SKIP
-        default:
-            break;
-        }
-    }
-    m_impl->skipped.clear();
     m_impl->glyphs_painted = 0;
 }
 
-void DisplayListPlayerThorVG::clear(Gfx::PaintingSurface& surface, Gfx::Color color)
+void DisplayListPlayerThorVG::clear(Gfx::PaintingSurface& surface, Replay::CanvasAtStart const& canvas_at_start, Gfx::Color color)
 {
+    auto area = canvas_at_start.clip_bounds.intersected(surface.rect());
+    if (area.is_empty())
+        return;
 #ifdef ENABLE_THORVG_GL
     if (auto* target = surface.gl_target()) {
-        target->clear(surface.device_clip(), color);
+        target->clear(area, color);
         return;
     }
 #endif
     auto& bitmap = *surface.backing_bitmap();
-    auto area = surface.device_clip();
-    area.intersect(bitmap.rect());
-    if (area.is_empty())
-        return;
     surface.notify_content_will_change();
     color.set_alpha(color.alpha(), bitmap.alpha_type());
     bitmap.set_pixel(area.left(), area.top(), color);
@@ -702,25 +998,39 @@ void DisplayListPlayerThorVG::clear(Gfx::PaintingSurface& surface, Gfx::Color co
         std::fill_n(bitmap.scanline(y) + area.left(), area.width(), value);
 }
 
-void DisplayListPlayerThorVG::blit(Gfx::PaintingSurface& target, Gfx::PaintingSurface const& source, Gfx::IntRect src, Gfx::IntRect dst, bool replace)
+void DisplayListPlayerThorVG::clear(Gfx::PaintingSurface& surface, Gfx::Color color)
+{
+    clear(surface, canvas_at_start_from_surface(surface), color);
+}
+
+bool DisplayListPlayerThorVG::blit(Gfx::PaintingSurface& target, Replay::CanvasAtStart const& target_start, Gfx::PaintingSurface const& source, Gfx::IntRect src, Gfx::IntRect dst, bool replace, bool filtered)
 {
 #ifdef ENABLE_THORVG_GL
     // The tile compositor's Source copies have integer device coordinates. Keep the whole copy on the GPU.
-    if (replace && &target != &source && target.gl_target() && source.gl_target() && target.paint_matrix().is_identity() && source.rect().contains(src) && src.size() == dst.size()) {
-        target.gl_target()->copy_from(*source.gl_target(), src, dst, target.device_clip());
-        return;
+    if (replace && !filtered && &target != &source && target.gl_target() && source.gl_target() && is_identity(target_start.matrix) && source.rect().contains(src) && src.size() == dst.size()) {
+        target.gl_target()->copy_from(*source.gl_target(), src, dst, target_start.clip_bounds);
+        return true;
     }
 #endif
     Impl painter;
-    painter.open(target);
-    painter.surface(source, Gfx::FloatRect(src), Gfx::FloatRect(dst));
+    painter.open(target, target_start);
+    painter.surface(source, Gfx::FloatRect(src), Gfx::FloatRect(dst), filtered);
     if (replace) {
-        auto count = target.save_state();
-        target.clip_rect(dst);
-        clear(target, Gfx::Color::Transparent);
-        target.restore_state(count);
+        auto transformed_dst = map_rect_to_int(target_start.matrix, Gfx::FloatRect(dst));
+        Replay::CanvasAtStart clear_start {
+            .matrix = Gfx::FloatMatrix4x4::identity(),
+            .clip_bounds = target_start.clip_bounds.intersected(transformed_dst),
+            .allows_lcd_text = false,
+        };
+        clear(target, clear_start, Gfx::Color::Transparent);
     }
     painter.finish();
+    return true;
+}
+
+bool DisplayListPlayerThorVG::blit(Gfx::PaintingSurface& target, Gfx::PaintingSurface const& source, Gfx::IntRect src, Gfx::IntRect dst, bool replace, bool filtered)
+{
+    return blit(target, canvas_at_start_from_surface(target), source, src, dst, replace, filtered);
 }
 
 }

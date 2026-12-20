@@ -71,16 +71,9 @@ public:
     // Non-standard: which visual line the focus renders on when it sits at a soft wrap boundary. Reset to
     // Downstream by every selection mutation; internal caret navigation assigns it after moving.
     TextAffinity focus_affinity() const;
-    void set_focus_affinity(TextAffinity);
 
     // Non-standard
     void scroll_focus_into_view();
-    void move_offset_to_next_character(bool collapse_selection);
-    void move_offset_to_previous_character(bool collapse_selection);
-    void move_offset_to_next_word(bool collapse_selection);
-    void move_offset_to_previous_word(bool collapse_selection);
-    void move_offset_to_next_line(bool collapse_selection);
-    void move_offset_to_previous_line(bool collapse_selection);
 };
 
 }

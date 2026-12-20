@@ -27,7 +27,7 @@
 #include <LibHTTP/Header.h>
 #include <LibIPC/ConnectionToServer.h>
 #include <LibIPC/Transport.h>
-#include <LibMediaClient/Client.h>
+#include <LibMediaClient/MediaServerControllerClient.h>
 #include <LibRequests/CacheState.h>
 #include <LibRequests/NetworkError.h>
 #include <LibRequests/RequestTimingInfo.h>
@@ -175,6 +175,12 @@ public:
     // The extension whose pages the process has hosted, while it is loaded. The process acts for the extension as it
     // was when the process got its first page, so it acts for none once the extension unloads, even if it loads again.
     RefPtr<Extension> hosted_extension() const;
+    // The extension whose pages' sandboxed documents the process has hosted, while it is loaded. Site isolation gives
+    // such documents a process of their own, which may load every file of the extension as it was then.
+    RefPtr<Extension> extension_of_hosted_sandboxed_documents() const;
+    void set_extension_of_hosted_sandboxed_documents(Extension&);
+    // Whether the process has hosted such documents, of an extension that may have unloaded since.
+    bool has_hosted_sandboxed_documents_of_an_extension() const { return m_extension_of_hosted_sandboxed_documents; }
     // The process of the browsing session that hosts the pages of the extension with the UUID, if there is one.
     static RefPtr<WebContentClient> process_hosting_extension(StringView extension_uuid, IsPrivate);
     // A process can take in a tab of an origin only if all it has ever hosted, and so may still hold, is tabs of that
@@ -299,6 +305,7 @@ private:
     virtual void storage_area_changed(Web::StorageAPI::StorageAreaId, Optional<Utf16String> const& key, Optional<Utf16String> const& old_value, Optional<Utf16String> const& new_value, String const& url) override;
     virtual void storage_area_write_acknowledged(Web::StorageAPI::StorageAreaId) override;
     virtual void storage_area_write_refused(Web::StorageAPI::StorageAreaId, Vector<StorageItem>) override;
+    virtual void storage_area_write_failed(Web::StorageAPI::StorageAreaId) override;
     virtual void storage_area_reset(Web::StorageAPI::StorageAreaId, Vector<StorageItem>) override;
     virtual Messages::WebContentClient::DidRequestNewWebViewResponse did_request_new_web_view(Web::PageId page_id, Web::HTML::ActivateTab, Web::HTML::WebViewHints, Web::HTML::CrossProcessId current_navigable_id, Utf16String name, bool no_opener, Optional<URL::URL> current_document_base_url) override;
     virtual Messages::WebContentClient::StartWorkerAgentResponse start_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request) override;
@@ -339,6 +346,7 @@ private:
     Optional<String> m_hosted_web_ui;
     Optional<String> m_hosted_extension_uuid;
     RefPtr<Extension> m_hosted_extension;
+    RefPtr<Extension> m_extension_of_hosted_sandboxed_documents;
     Optional<URL::Origin> m_origin_of_hosted_tabs;
     bool m_hosted_tabs_are_origin_keyed { false };
     bool m_has_hosted_more_than_tabs_of_one_origin { false };
@@ -409,7 +417,7 @@ private:
 
     // The controller connections to the MediaServer and AudioServer spawned for this process, from its first media use
     // until it exits. The AudioServer mixes for this process alone, so a compromised one hears only its own site.
-    RefPtr<MediaClient::Client> m_media_server_client;
+    RefPtr<MediaClient::MediaServerControllerClient> m_media_server_client;
     Optional<int> m_media_server_client_id;
     RefPtr<AudioServerControlClient> m_audio_server_client;
     u64 m_audio_tab_id { 0 };

@@ -7,8 +7,10 @@
 #pragma once
 
 #include <AK/Error.h>
+#include <AK/Optional.h>
 #include <AK/String.h>
 #include <AK/StringView.h>
+#include <LibWebCommon/Forward.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
@@ -21,13 +23,24 @@
 // until the tab navigates to another document, or closes.
 namespace WebView::ExtensionActions {
 
+ErrorOr<Optional<String>, String> handle_sidebar_request(Extension&, Optional<u64> current_window, bool user_activation, StringView namespace_name, StringView function_name, StringView arguments_json);
+
 // Runs the function of the action API that the document of the extension called, with its arguments as a JSON array,
 // and answers the page.
 void handle_request(WebContentPage&, Extension&, Web::HTML::CrossProcessId document_id, u64 request_id, StringView namespace_name, StringView function_name, StringView arguments_json);
 
+WEBVIEW_API String command_shortcut(Web::KeyEvent const&);
+WEBVIEW_API bool dispatch_command(ViewImplementation&, StringView shortcut, bool repeat = false);
+
+WEBVIEW_API ErrorOr<void, String> toggle_sidebar(ViewImplementation&, StringView extension_id);
+
 // The user clicked the toolbar button of the extension in the tab: it opens the popup, or fires onClicked in the pages
 // of the extension, unless the extension disabled the button for the tab.
 WEBVIEW_API ErrorOr<void, String> click(ViewImplementation& tab, StringView extension_id);
+
+// The user chose the browser's own entry for the options page in the menu of the toolbar button of the extension in the
+// tab: it opens the page as runtime.openOptionsPage() does.
+WEBVIEW_API ErrorOr<void, String> open_options_page(ViewImplementation& tab, StringView extension_id);
 
 // What the test of the tab asked for: a click on the toolbar button of the extension, which answers with the empty string
 // or why it did nothing, and what the button shows for the tab, as JSON.

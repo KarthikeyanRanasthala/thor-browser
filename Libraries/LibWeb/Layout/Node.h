@@ -29,6 +29,12 @@ namespace Web::CSS {
 
 class InstalledStyle;
 
+namespace StyleEngineFFI {
+
+struct FfiAnimationInvalidation;
+
+}
+
 }
 
 namespace Web::Layout {
@@ -306,7 +312,8 @@ public:
     bool is_fixed_position() const;
     bool is_sticky_position() const;
 
-    void apply_style(CSS::StyleRecordID);
+    void apply_style(CSS::InstalledStyle const&);
+    void apply_animated_style(CSS::InstalledStyle const&, CSS::StyleEngineFFI::FfiAnimationInvalidation const&);
     void attach_style_resources();
     // Like attach_style_resources(), where the style engine answered whether `style_record` holds image values.
     void attach_style_resources(CSS::StyleRecordID style_record, Painting::StyleHoldsImageValues);
@@ -330,12 +337,17 @@ public:
     void release_pinned_style_record();
 
 private:
-    // NB: These take the style of the record where the caller holds it, which spares asking the engine for it.
-    bool keeps_style_until_rebuilt(CSS::StyleRecordID, CSS::InstalledStyle const* = nullptr);
+    enum class StyleImages {
+        Update,
+        Unchanged,
+    };
+    void apply_style(CSS::InstalledStyle, StyleImages);
+
+    bool keeps_style_until_rebuilt(CSS::InstalledStyle const&);
     virtual bool is_node_with_style() const final { return true; }
 
-    void publish_style_record_to_node_data(CSS::InstalledStyle const* = nullptr);
-    void adopt_style_record_installed_by_render_state(CSS::InstalledStyle const* = nullptr);
+    void publish_style_record_to_node_data(CSS::InstalledStyle const&);
+    void adopt_style_record_installed_by_render_state(CSS::InstalledStyle const&);
     void did_update_style_record();
 
     void clear_style_value_caches();

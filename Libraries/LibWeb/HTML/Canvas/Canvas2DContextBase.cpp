@@ -160,7 +160,6 @@ bool web_canvas_2d_create_transport(EnvironmentSettingsObject&, Compositor::Comp
 EnvironmentSettingsObject* web_canvas_2d_canvas_relevant_settings_object(void* canvas_host);
 u64 web_canvas_2d_canvas_font_environment_generation(void* canvas_host, EnvironmentSettingsObject* offscreen_settings_object);
 void web_canvas_2d_canvas_update_style_for_font(void* canvas);
-bool web_canvas_2d_canvas_directionality_is_rtl(void* canvas);
 void web_canvas_2d_canvas_with_font_environment(void* canvas, EnvironmentSettingsObject* offscreen_settings_object, CanvasFontSteps, void* steps_context);
 void web_canvas_2d_canvas_environment(void* canvas_host, bool with_color_style, double* out_viewport_width, double* out_viewport_height, CSS::StyleValueFFI::FfiColorResolutionStyle* out_color_style);
 void web_canvas_2d_default_font_metrics(float* out_metrics);
@@ -313,12 +312,6 @@ void web_canvas_2d_canvas_update_style_for_font(void* canvas)
     document.update_style_for_element(DOM::AbstractElement { canvas_element }, DOM::Document::StyleUpdateMode::OnlyIfNeeded);
 }
 
-bool web_canvas_2d_canvas_directionality_is_rtl(void* canvas)
-{
-    auto& canvas_element = *static_cast<HTMLCanvasElement*>(static_cast<GC::Cell*>(canvas));
-    return canvas_element.directionality() == DOM::Element::Directionality::Rtl;
-}
-
 // Runs the steps with what the font of a context resolves against: the font source of its canvas, what the font
 // inherits, and for a canvas element, what its lengths resolve against.
 // NB: The canvas is null for an OffscreenCanvas, which passes its relevant settings object instead.
@@ -440,9 +433,9 @@ bool web_canvas_2d_canvas_resolve_filter_reference(void* canvas_host, FlatPtr ur
         return false;
 
     for (auto const* child = filter->first_child(); child; child = child->next_sibling()) {
-        if (auto const* image = as_if<SVG::SVGFEImageElement>(*child)) {
+        if (is<SVG::SVGFEImageElement>(*child)) {
             // NB: An image that hasn't loaded yet draws nothing, since only the frames available now go to the compositor.
-            auto data = image->image_data();
+            auto const* data = static_cast<DecodedImageData const*>(DOM::RustFFI::rust_svg_fe_image_element_image_data(child));
             if (data && data->is_cors_cross_origin())
                 *origin_clean = false;
         }
@@ -490,7 +483,7 @@ void web_canvas_2d_image_source_facts(void* source, CanvasImageSourceKind kind, 
         // NB: The natural size of an SVG image can take a style update of its document to find.
         if (wanted == ImageSourceFactsWanted::OriginCleanliness)
             return;
-        auto natural_size = shown_image_of(image)->natural_size;
+        auto natural_size = image_data ? image_data->natural_size() : CSS::SizeWithAspectRatio {};
         if (auto width = natural_size.width; width.has_value()) {
             facts.has_natural_width = true;
             facts.natural_width = width->raw_value();
@@ -565,8 +558,7 @@ Gfx::DecodedImageFrame* web_canvas_2d_image_source_frame(void* source, CanvasIma
             canvas.prepare_for_compositing();
             return canvas.get_frame_from_surface();
         }
-        auto shown_image = shown_image_of(image_element_from(source, kind));
-        auto image_data = shown_image->data;
+        auto image_data = shown_image_data_of(image_element_from(source, kind));
         if (!image_data)
             return {};
 
@@ -579,7 +571,7 @@ Gfx::DecodedImageFrame* web_canvas_2d_image_source_frame(void* source, CanvasIma
         }
 
         Gfx::IntSize size;
-        auto const& natural_size = shown_image->natural_size;
+        auto natural_size = image_data->natural_size();
         if (natural_size.width.has_value() && natural_size.height.has_value())
             size = { natural_size.width->to_int(), natural_size.height->to_int() };
 

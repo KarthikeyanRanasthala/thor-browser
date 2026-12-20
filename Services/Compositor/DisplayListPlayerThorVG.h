@@ -6,11 +6,12 @@
 
 #include <AK/Function.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/Optional.h>
 #include <Compositor/DrawnResources.h>
 #include <Compositor/Forward.h>
+#include <Compositor/VideoFrameView.h>
 #include <LibCompositing/RustFFI.h>
 #include <LibMedia/VideoSinkHandle.h>
-#include <LibMediaCodecs/VideoFrame.h>
 
 namespace Compositor {
 
@@ -21,12 +22,15 @@ public:
     ~DisplayListPlayerThorVG();
     static void set_enabled(bool);
     static bool enabled();
-    using CurrentVideoFrame = Function<RefPtr<Media::VideoFrame>(Media::VideoSinkHandle)>;
+    using CurrentVideoFrame = Function<Optional<RetainedVideoFrame>(Media::VideoSinkHandle)>;
+    Compositing::RustFFI::FfiRasterPainter begin(Gfx::PaintingSurface&, Compositing::RustFFI::CanvasAtStart const&, DrawnFonts const&, DrawnImageFrames const*, CurrentVideoFrame = {});
     Compositing::RustFFI::FfiRasterPainter begin(Gfx::PaintingSurface&, DrawnFonts const&, DrawnImageFrames const*, CurrentVideoFrame = {});
     void end();
 
+    static void clear(Gfx::PaintingSurface&, Compositing::RustFFI::CanvasAtStart const&, Gfx::Color);
     static void clear(Gfx::PaintingSurface&, Gfx::Color);
-    static void blit(Gfx::PaintingSurface&, Gfx::PaintingSurface const&, Gfx::IntRect src, Gfx::IntRect dst, bool replace);
+    static bool blit(Gfx::PaintingSurface&, Compositing::RustFFI::CanvasAtStart const&, Gfx::PaintingSurface const&, Gfx::IntRect src, Gfx::IntRect dst, bool replace, bool filtered = false);
+    static bool blit(Gfx::PaintingSurface&, Gfx::PaintingSurface const&, Gfx::IntRect src, Gfx::IntRect dst, bool replace, bool filtered = false);
 
 private:
     struct Impl;

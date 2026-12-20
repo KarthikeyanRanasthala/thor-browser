@@ -27,13 +27,17 @@ use crate::bindings::wrapper::WorldWrappers;
 use crate::event_timing::event_timing::WindowEventTimingStateRef;
 use crate::file_system::file_system_handle::HeldPaths;
 use crate::gamepad::navigator_gamepad::NavigatorGamepadRef;
+use crate::html::animation_frame_callbacks::AnimationFrameCallbacksRef;
 use crate::html::environments::SpecifierResolution;
 use crate::html::import_map::ImportMap;
 use crate::html::mime_type::MimeType;
 use crate::html::module_map::ModuleMap;
 use crate::html::plugin::Plugin;
+use crate::html::timers::GlobalTimersRef;
+use crate::html::window_or_worker_global_scope::GlobalScopeObjects;
 use crate::paint_timing::paint_timing::DocumentPaintTimingStateRef;
 use crate::performance_timeline::performance_timeline::PerformanceTimelineRef;
+use crate::request_idle_callback::idle_callbacks::WindowIdleCallbacksRef;
 use crate::service_worker::service_worker::ServiceWorker;
 use crate::service_worker::service_worker_container::{ClientMessageQueue, PendingRequestRef, ServiceWorkerContainer};
 use crate::service_worker::service_worker_registration::ServiceWorkerRegistration;
@@ -86,6 +90,12 @@ impl EmbedderValue for WorldData {
     const CLASS: &'static EmbedderClass<Self> = &WORLD_DATA_CLASS;
 }
 
+#[derive(Clone, Trace)]
+pub(crate) struct PendingRejection {
+    pub(crate) promise: Gc<Promise>,
+    pub(crate) location: Option<Box<(ak::Utf16String, u32, u32)>>,
+}
+
 #[derive(Default, Trace)]
 pub(crate) struct RealmData {
     #[gc(untraced)]
@@ -115,6 +125,18 @@ pub(crate) struct RealmData {
     pub(crate) performance_observer_supported_entry_types: Cell<Option<Gc<Object>>>,
     /// https://w3c.github.io/event-timing/#sec-modifications-HTML
     pub(crate) event_timing_state: Cell<Option<WindowEventTimingStateRef>>,
+    /// What the Window of the realm keeps of requestIdleCallback(), if this is its principal realm and it was asked
+    /// for an idle callback.
+    pub(crate) idle_callbacks: Cell<Option<WindowIdleCallbacksRef>>,
+    /// The animation frame callbacks of the Window or the DedicatedWorkerGlobalScope of the realm, if this is its
+    /// relevant realm and it was asked for one.
+    pub(crate) animation_frame_callbacks: Cell<Option<AnimationFrameCallbacksRef>>,
+    /// The timers of the Window, the WorkerGlobalScope or the WorkletGlobalScope of the realm, if this is its relevant
+    /// realm and it armed one.
+    pub(crate) timers: Cell<Option<GlobalTimersRef>>,
+    /// The objects that the Window or the WorkerGlobalScope of the realm created on first use, if this is its relevant
+    /// realm and it created one.
+    pub(crate) global_scope_objects: Cell<Option<Gc<EmbedderCell<GlobalScopeObjects>>>>,
     /// https://w3c.github.io/paint-timing/#sec-reporting-paint-timing
     pub(crate) paint_timing_state: Cell<Option<DocumentPaintTimingStateRef>>,
     /// https://w3c.github.io/gamepad/#internal-slots
@@ -126,7 +148,7 @@ pub(crate) struct RealmData {
     /// The about-to-be-notified rejected promises list of the global object of the realm's settings object, if this
     /// is the realm of that settings object,
     /// https://html.spec.whatwg.org/multipage/webappapis.html#about-to-be-notified-rejected-promises-list
-    pub(crate) about_to_be_notified_rejected_promises: GcRefCell<Vec<Gc<Promise>>>,
+    pub(crate) about_to_be_notified_rejected_promises: GcRefCell<Vec<PendingRejection>>,
     /// https://html.spec.whatwg.org/multipage/webappapis.html#outstanding-rejected-promises-weak-set
     #[gc(untraced)]
     pub(crate) outstanding_rejected_promises_weak_set: RefCell<Vec<GcWeak<Promise>>>,
@@ -137,6 +159,7 @@ pub(crate) struct RealmData {
     /// The clones in the realm of the values that objects store once for every wrapper world, keyed by the value, if
     /// the realm is of a world that read such a value of another world, see crate::bindings::world_value.
     pub(crate) world_value_clones: Cell<Option<Gc<WeakMap>>>,
+    pub(crate) extension_request_sites: Cell<Option<Gc<WeakMap>>>,
     /// The arrays of the realm that view the adoptedStyleSheets of the main world, keyed by its array, if the realm is
     /// of a world that read such an array, see crate::dom::adopted_style_sheets.
     pub(crate) adopted_style_sheets_views: Cell<Option<Gc<WeakMap>>>,
@@ -280,6 +303,18 @@ pub(crate) fn wrapper_world_if_set_up(vm: &Vm, realm: Gc<Realm>) -> Option<Wrapp
     let wrapper_world = wrapper_world_of_host_defined(realm)?;
     data.wrapper_world.set(Some(wrapper_world));
     Some(wrapper_world)
+}
+
+/// Whether the running script is of a wrapper world other than the main one.
+pub(crate) fn running_script_is_of_other_world(vm: &Vm) -> bool {
+    vm.current_realm()
+        .and_then(|realm| wrapper_world_if_set_up(vm, realm))
+        .is_some_and(|world| !world.is_main_world())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_bindings_running_script_is_of_other_world() -> bool {
+    running_script_is_of_other_world(Vm::of_this_thread())
 }
 
 /// wrapper_world_if_set_up(), without allocating the data of the realm.

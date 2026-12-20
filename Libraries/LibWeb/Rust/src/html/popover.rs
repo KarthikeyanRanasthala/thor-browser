@@ -19,6 +19,8 @@ use libgc_api::Trace;
 
 use std::collections::{HashMap, HashSet};
 
+use crate::css::style::bridge::FfiStateFact;
+use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::dom::attributes::remove_an_attribute_by_name;
 use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::hooks;
@@ -52,8 +54,8 @@ use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-/// The popover attribute, a short string, which is its own interned string.
-const POPOVER: usize = ak::utf16_short_string_raw("popover").expect("popover is a short string");
+/// The raw word of the interned string of the popover attribute.
+const POPOVER: usize = ak::fly_string_raw!("popover");
 
 /// A state of the popover attribute other than the No Popover state.
 /// https://html.spec.whatwg.org/multipage/popover.html#attr-popover
@@ -91,7 +93,7 @@ fn popover_value_to_state(value: Option<Utf16StringUnits<'_>>) -> Option<Popover
 /// The state of the popover attribute of `element`, or none for the No Popover state.
 pub fn popover_attribute_state(main_thread: &MainThread<'_>, element: NodeRef) -> Option<PopoverAttributeState> {
     let element = element.read(main_thread).as_element()?;
-    popover_value_to_state(attribute(element, "popover").map(|value| value.units()))
+    popover_value_to_state(attribute(element, ak::fly_string_raw!("popover")).map(|value| value.units()))
 }
 
 /// What a popover was opened as.
@@ -311,19 +313,14 @@ pub(crate) fn trigger_of_showing_popover(element: NodeRef) -> Option<NodeRef> {
 }
 
 /// Sets the popover visibility state of `element` to showing, where `showing` says so, and to hidden otherwise.
-fn set_popover_visibility_state(main_thread: &mut MainThread<'_>, element: NodeRef, showing: bool) {
+fn set_popover_visibility_state(element: NodeRef, showing: bool) {
     let prefix = element.html_element_prefix().expect("a popover is an HTML element");
     if prefix.popover_is_showing() == showing {
         return;
     }
     prefix.set_popover_is_showing(showing);
     // NB: :popover-open is a fact about the element, which the style engine is told.
-    let step = if showing {
-        PopoverStep::VisibilityStateChangedToShowing
-    } else {
-        PopoverStep::VisibilityStateChangedToHidden
-    };
-    hooks::popover_step(main_thread, element, step, None);
+    record_element_state_changed(element, FfiStateFact::PopoverOpen, showing);
 }
 
 /// The popover showing or hiding flag of `element`.
@@ -700,7 +697,7 @@ pub(crate) fn show_popover(
     }
 
     // 20. Set element's popover visibility state to showing.
-    set_popover_visibility_state(main_thread, element, true);
+    set_popover_visibility_state(element, true);
 
     // 21. Set element's popover trigger to source.
     extras.trigger.set(source.map(NodeRef::pointer));
@@ -962,7 +959,7 @@ pub(crate) fn hide_popover(
     extras.opened_in_popover_mode.set(None);
 
     // 16. Set element's popover visibility state to hidden.
-    set_popover_visibility_state(main_thread, element, false);
+    set_popover_visibility_state(element, false);
 
     // 17. If element is document's hint stack parent, or document's showing hint popover list is empty, then set
     //     document's hint stack parent to null.

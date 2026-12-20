@@ -398,7 +398,7 @@ bool web_html_decoded_image_data_have_clients_that_may_render(void* const* slots
         // NB: An object or embed element whose box is not an image box shows its document or its fallback content
         //     instead of its image.
         auto const& element = *static_cast<DOM::Element const*>(slot);
-        if (element.has_layout_box() && (!(is<HTML::HTMLObjectElement>(element) || is<HTML::HTMLEmbedElement>(element)) || CSS::box_kind_for_layout(element) == CSS::ElementBoxKind::Image))
+        if (element.has_layout_box() && (!(is<HTML::HTMLObjectElement>(element) || is<HTML::HTMLEmbedElement>(element)) || static_cast<CSS::ElementBoxKind>(CSS::StyleEngineFFI::style_engine_element_box_kind(&element)) == CSS::ElementBoxKind::Image))
             return true;
     }
     return false;
@@ -483,6 +483,19 @@ void web_html_bitmap_images_start_timer(i64 delay_in_milliseconds)
     // NB: Rust only asks for a deadline that is earlier than the one the timer has, and start() leaves an active
     //     timer alone.
     timer->restart(AK::Duration::from_milliseconds(delay_in_milliseconds));
+}
+
+}
+
+namespace Web::Layout::RustFFI {
+
+// NB: The filter graph that Rust builds draws the image of an feImage with this, see Rust/src/svg/filter.rs.
+void* web_html_decoded_image_data_frame(void* image_data, i32 width, i32 height)
+{
+    auto frame = static_cast<HTML::DecodedImageData const*>(image_data)->default_frame({ width, height });
+    if (!frame.has_value())
+        return nullptr;
+    return new Gfx::DecodedImageFrame { frame.release_value() };
 }
 
 }

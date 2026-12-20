@@ -11,6 +11,8 @@ set(SOURCES
     PresentableSurface.cpp
     RenderClockConnection.cpp
     VideoFrameHolds.cpp
+    VideoFrameView.cpp
+    VideoPresentationClient.cpp
     VSyncScheduler.cpp
 )
 
@@ -26,7 +28,7 @@ set(GENERATED_SOURCES
 )
 
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME compositor_core FEATURES allocator FFI_HEADER CompositorCoreRustFFI.h)
-target_link_libraries(compositor_core INTERFACE LibGfx)
+target_link_libraries(compositor_core INTERFACE LibCore LibGfx LibMediaCodecs)
 # The copy of libgfx_rust in the archive calls HarfBuzz, which it leaves to its users to link.
 target_link_libraries(compositor_core INTERFACE $<LINK_ONLY:harfbuzz>)
 test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME compositor_core)
@@ -45,20 +47,19 @@ endif()
 if (ENABLE_SKIA)
     target_sources(compositorservice PRIVATE
         BitmapExport.cpp
-        Canvas2DCommandPlayer.cpp
         CanvasHost.cpp
         ColorSpaceSkia.cpp
-        DisplayListPlayerSkia.cpp
         DisplayListRasterCache.cpp
         FontSkia.cpp
         GainMapSkia.cpp
         OpenGLContext.cpp
         PaintingSurface.cpp
         SkiaBackendContext.cpp
+        SkiaPainter.cpp
         SkiaUtils.cpp
         VideoFrameSkia.cpp
     )
-    target_link_libraries(compositorservice PRIVATE skia)
+    target_link_libraries(compositorservice PRIVATE ${ANGLE_TARGETS} skia)
 else()
     target_sources(compositorservice PRIVATE PaintingSurfaceCPU.cpp)
     target_link_libraries(compositorservice PRIVATE harfbuzz)
@@ -91,14 +92,7 @@ target_include_directories(compositorservice PRIVATE ${LADYBIRD_SOURCE_DIR}/Serv
 target_link_libraries(Compositor PRIVATE compositorservice LibCore LibGfx LibMain LibPlatformFeatures LibSandbox)
 # ANGLE must precede Skia so macOS GLES symbols bind to ANGLE rather than the
 # OpenGL framework pulled in by Skia.
-target_link_libraries(compositorservice PRIVATE LibCore LibGfx LibImageDecoderClient LibIPC LibMedia LibCompositing compositor_core)
-if (ENABLE_SKIA)
-    target_link_libraries(compositorservice PRIVATE ${ANGLE_TARGETS})
-endif()
-
-if ((LINUX OR BSD) AND NOT BUILD_SHARED_LIBS)
-    target_link_options(compositorservice INTERFACE LINKER:--allow-multiple-definition)
-endif()
+target_link_libraries(compositorservice PRIVATE LibCore LibGfx LibImageDecoderClient LibIPC LibMediaCodecs LibCompositing compositor_core)
 
 if (HAS_FONTCONFIG)
     target_link_libraries(compositorservice PRIVATE Fontconfig::Fontconfig)
@@ -106,7 +100,7 @@ if (HAS_FONTCONFIG)
 endif()
 
 if (HAS_DIRECTX)
-    target_sources(compositorservice PRIVATE Direct3DCompletionFence.cpp)
+    target_sources(compositorservice PRIVATE Direct3DCompletionFence.cpp SkiaDirect3DMemoryAllocator.cpp)
 endif()
 
 if (HAS_VULKAN)
@@ -132,7 +126,7 @@ endif()
 
 if (WIN32)
     target_link_libraries(compositorservice PRIVATE LibThreading dxgi)
-    ladybird_windows_bin(Compositor CONSOLE)
+    ladybird_windows_bin(Compositor CONSOLE MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/ladybird-gpu.manifest")
 endif()
 
 set_target_properties(Compositor PROPERTIES OUTPUT_NAME ladybird-gpu)

@@ -30,7 +30,7 @@ use tokio::task::JoinHandle;
 
 use crate::curl::{self, Easy, Multi, StringList};
 use crate::curl_sys::*;
-use crate::server::Server;
+use crate::server::{Server, SystemResolution};
 use crate::socket::{self, Socket, WatchedSocket};
 use crate::tls;
 
@@ -272,11 +272,27 @@ mod system_resolver {
     pub const AF_INET: i32 = libc::AF_INET;
     pub const AF_INET6: i32 = libc::AF_INET6;
     pub const SOCK_STREAM: i32 = libc::SOCK_STREAM;
+    pub const AI_CANONNAME: i32 = libc::AI_CANONNAME;
 
     pub fn error_string(status: i32) -> String {
         // SAFETY: The system returns a string that lives as long as the process for any status.
         let message = unsafe { std::ffi::CStr::from_ptr(libc::gai_strerror(status)) };
         message.to_string_lossy().into_owned()
+    }
+
+    /// Some systems return EAI_NONAME for both missing names and missing address families.
+    /// Others use EAI_NODATA for the latter.
+    pub fn means_no_addresses(status: i32) -> bool {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple",
+            target_os = "openbsd"
+        ))]
+        if status == libc::EAI_NODATA {
+            return true;
+        }
+        status == libc::EAI_NONAME
     }
 
     /// # Safety
@@ -310,9 +326,15 @@ mod system_resolver {
     pub const AF_INET: i32 = WinSock::AF_INET as i32;
     pub const AF_INET6: i32 = WinSock::AF_INET6 as i32;
     pub const SOCK_STREAM: i32 = WinSock::SOCK_STREAM;
+    pub const AI_CANONNAME: i32 = WinSock::AI_CANONNAME as i32;
 
     pub fn error_string(status: i32) -> String {
         std::io::Error::from_raw_os_error(status).to_string()
+    }
+
+    /// The name is missing or has no addresses in the requested family.
+    pub fn means_no_addresses(status: i32) -> bool {
+        status == WinSock::WSANO_DATA || status == WinSock::WSAHOST_NOT_FOUND
     }
 
     /// # Safety
@@ -335,9 +357,12 @@ mod system_resolver {
     }
 }
 
-/// Looks a name up with the system resolver, which blocks.
-fn resolve_with_system_resolver(name: &str, family: AddressFamily) -> Result<Vec<IpAddr>, String> {
-    use system_resolver::{AF_INET, AF_INET6, SOCK_STREAM, address_of, addrinfo, freeaddrinfo, getaddrinfo};
+/// Looks a name up with the system resolver, which blocks. Gives the addresses, and the canonical name that the aliases
+/// of the name lead to, if the system resolver told it.
+fn resolve_with_system_resolver(name: &str, family: AddressFamily) -> Result<(Vec<IpAddr>, Option<String>), String> {
+    use system_resolver::{
+        AF_INET, AF_INET6, AI_CANONNAME, SOCK_STREAM, address_of, addrinfo, freeaddrinfo, getaddrinfo,
+    };
 
     let name = CString::new(name).map_err(|_| "The name has a NUL byte".to_owned())?;
 
@@ -348,6 +373,7 @@ fn resolve_with_system_resolver(name: &str, family: AddressFamily) -> Result<Vec
         AddressFamily::V6 => AF_INET6,
     };
     hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_CANONNAME;
 
     let mut results: *mut addrinfo = std::ptr::null_mut();
     // SAFETY: The name and the hints are valid for the call, which writes a list to `results` if it succeeds.
@@ -360,9 +386,26 @@ fn resolve_with_system_resolver(name: &str, family: AddressFamily) -> Result<Vec
         )
     };
     if status != 0 {
+        // Cache empty answers but let callers retry failed lookups.
+        if system_resolver::means_no_addresses(status) {
+            return Ok((Vec::new(), None));
+        }
         return Err(system_resolver::error_string(status));
     }
 
+    // NB: The first entry of the list has the canonical name.
+    // SAFETY: The list is alive until it is freed below, and its canonical name, if any, is a NUL-terminated string.
+    let canonical_name = unsafe {
+        let canonical_name = (*results).ai_canonname;
+        (!canonical_name.is_null())
+            .then(|| {
+                std::ffi::CStr::from_ptr(canonical_name.cast())
+                    .to_str()
+                    .ok()
+                    .map(str::to_owned)
+            })
+            .flatten()
+    };
     let mut addresses = Vec::new();
     let mut result = results;
     while !result.is_null() {
@@ -375,7 +418,7 @@ fn resolve_with_system_resolver(name: &str, family: AddressFamily) -> Result<Vec
     // SAFETY: The system allocated the list, and nothing uses it after this.
     unsafe { freeaddrinfo(results) };
 
-    Ok(addresses)
+    Ok((addresses, canonical_name))
 }
 
 /// An IPv6 address goes in brackets, in a URL and in a CURLOPT_RESOLVE entry alike.
@@ -483,6 +526,38 @@ pub async fn detect_server(server: &Rc<Server>, host: &str, port: u16, loopback_
 }
 
 impl Resolver {
+    pub async fn probe_host(
+        server: &Rc<Server>,
+        settings: &DnsSettings,
+        host: &str,
+        options: LookupOptions,
+    ) -> Option<Vec<IpAddr>> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).ok()?;
+        let name: String = bytes.iter().map(|byte| char::from(b'a' + byte % 26)).collect();
+        let resolver = Self::new(server, settings);
+        let link_local = libdns_rust::resolver::is_link_local_name(host);
+        {
+            let mut dns = resolver.resolver.borrow_mut();
+            if link_local || dns.matches_system_resolver_domain(host) {
+                let mut domains = settings.system_resolver_domains.clone();
+                domains.push(name.clone());
+                dns.set_system_resolver_domains(domains, Instant::now());
+            } else if dns.matches_system_resolver_domain(&name) {
+                return None;
+            }
+        }
+        let probe_options = LookupOptions {
+            query_aaaa_without_global_ipv6: link_local || options.query_aaaa_without_global_ipv6,
+            ..options
+        };
+        let (host, probe) = tokio::join!(resolver.lookup(host, options), resolver.lookup(&name, probe_options));
+        if !probe.ok()?.addresses().is_empty() {
+            return None;
+        }
+        Some(host.ok()?.addresses())
+    }
+
     /// Makes a resolver, which must be made and used inside a `tokio::task::LocalSet`.
     pub fn new(server: &Rc<Server>, settings: &DnsSettings) -> Rc<Self> {
         let mut resolver = libdns_rust::resolver::Resolver::new(
@@ -1156,7 +1231,7 @@ impl Resolver {
     fn resolve_with_system_resolver(&self, request: SystemRequestId, name: String, family: AddressFamily) {
         let is_abandoned = Arc::new(AtomicBool::new(false));
         let this = self.this.clone();
-        let answer = move |result: Result<Vec<IpAddr>, String>| {
+        let answer = move |result: Result<SystemResolution, String>| {
             let Some(this) = this.upgrade() else {
                 return;
             };
@@ -1164,7 +1239,15 @@ impl Resolver {
             if this.system_requests.borrow_mut().remove(&request).is_none() {
                 return;
             }
-            this.notify(|resolver, now| resolver.on_system_resolved(request, result, now));
+            this.notify(|resolver, now| match result {
+                Ok((addresses, canonical_name)) => resolver.on_system_resolved_with_canonical_name(
+                    request,
+                    Ok(addresses),
+                    canonical_name.as_deref(),
+                    now,
+                ),
+                Err(error) => resolver.on_system_resolved(request, Err(error), now),
+            });
         };
 
         // The Linux sandbox denies the service the files that the system resolver reads, like /etc/resolv.conf, so the
@@ -1182,7 +1265,7 @@ impl Resolver {
             tokio::task::spawn_local(async move {
                 let result = match receiver {
                     Some(receiver) => match receiver.await {
-                        Ok(Some(addresses)) => Ok(addresses),
+                        Ok(Some(resolution)) => Ok(resolution),
                         Ok(None) => Err("The system resolver could not resolve the name".to_owned()),
                         Err(_) => Err("The system resolver's process is gone".to_owned()),
                     },

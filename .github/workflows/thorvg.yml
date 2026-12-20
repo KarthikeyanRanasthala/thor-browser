@@ -145,7 +145,7 @@ jobs:
             test "$(plutil -extract CFBundleDisplayName raw "$contents/Info.plist")" = "$app"
             test "$(readlink "$mount/Applications")" = /Applications
             codesign --verify --deep --strict "$mount/$app.app"
-            "$mount/$app.app/Contents/MacOS/Ladybird" --headless=text --temporary-profile --renderer=thorvg \
+            "$mount/$app.app/Contents/MacOS/ladybird" --headless=text --temporary-profile --renderer=thorvg \
               'data:text/html,<p>thorvg-release-smoke</p>' > "$RUNNER_TEMP/page.txt"
             grep -F 'thorvg-release-smoke' "$RUNNER_TEMP/page.txt"
             hdiutil detach "$mount"

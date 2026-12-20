@@ -2,9 +2,11 @@ ladybird_test_suite(Compositor)
 
 if (ENABLE_SKIA)
     set(TEST_SOURCES
+        TestAnimatedImage.cpp
         TestBitmapExport.cpp
-        TestCanvas2DCommandPlayer.cpp
+        TestCanvas2DDrawImage.cpp
         TestCanvasSurfaceRegistry.cpp
+        TestOpenGLContext.cpp
         TestVideoFrameHolds.cpp
         TestVSyncScheduler.cpp
     )
@@ -21,9 +23,9 @@ if (ENABLE_SKIA)
         target_link_libraries(TestCompositor PRIVATE "-framework CoreVideo")
     endif()
 
-    target_link_libraries(TestCompositor PRIVATE skia)
+    target_link_libraries(TestCompositor PRIVATE ${ANGLE_TARGETS} skia)
 else()
-    set(TEST_SOURCES TestCanvasSurfaceRegistry.cpp TestVideoFrameHolds.cpp TestVSyncScheduler.cpp)
+    set(TEST_SOURCES TestAnimatedImage.cpp TestCanvasSurfaceRegistry.cpp TestVideoFrameHolds.cpp TestVSyncScheduler.cpp)
 endif()
 if (ENABLE_THORVG_RASTERIZER)
     ladybird_test("" "Compositor" NAME "TestThorVGPainter")
@@ -46,5 +48,5 @@ endif()
 target_sources(TestCompositor PRIVATE ${TEST_SOURCES})
 target_link_libraries(TestCompositor PRIVATE compositorservice LibCompositing LibGfx)
 if ("TestVulkanVideoFrameAlpha.cpp" IN_LIST TEST_SOURCES)
-    target_link_libraries(TestCompositor PRIVATE LibMedia LibMediaCodecs LibPlatformFeatures Vulkan::Vulkan)
+    target_link_libraries(TestCompositor PRIVATE LibMedia LibMediaCodecs LibPlatformFeatures Vulkan::Vulkan libmedia_test_demuxer)
 endif()

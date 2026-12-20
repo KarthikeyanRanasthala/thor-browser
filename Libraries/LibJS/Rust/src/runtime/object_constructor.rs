@@ -17,6 +17,7 @@ use crate::runtime::abstract_operations::{
     PropertyKeyGroups, group_by, ordinary_create_from_constructor, require_object_coercible,
 };
 use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -58,13 +59,13 @@ impl ObjectConstructor {
                 Self::CLASS,
                 realm,
                 realm.function_prototype(),
-                Some(vm.names.Object.as_string().clone()),
+                Some(NAMES.Object.as_string().clone()),
             ),
         })
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 20.1.2.21 Object.prototype, https://tc39.es/ecma262/#sec-object.prototype
         object.define_direct_property(
@@ -446,7 +447,7 @@ impl ObjectConstructor {
             let array = Array::create(vm, realm, 0, None).must();
             object
                 .shape()
-                .with_own_string_keys(vm, |keys, _| array.set_indexed_property_elements(keys));
+                .with_own_string_keys(vm, |keys, _| array.set_packed_indexed_property_elements(keys));
             return Ok(Value::from_object(array));
         }
         let keys = get_own_property_keys(vm, vm.argument(0), GetOwnPropertyKeysType::String)?;
@@ -720,7 +721,7 @@ pub(crate) fn try_keys_from_shape(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>)
     }
     let array = Array::create(vm, realm, 0, None).must();
     object.shape().with_own_string_keys(vm, |_, enumerable_keys| {
-        array.set_indexed_property_elements(enumerable_keys);
+        array.set_packed_indexed_property_elements(enumerable_keys);
     });
     Some(Value::from_object(array))
 }

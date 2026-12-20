@@ -76,15 +76,20 @@ pub(crate) fn background_layers_have_image(style: ComputedValuesView<'_>) -> boo
     for_each_comma_item(value, is_abstract_image)
 }
 
+// A single stacking context or containing block decision asks about many properties.
+// Fetch the two sources of hints once. Most styles have neither.
 #[inline(always)]
-fn will_change_has_any_property(style: ComputedValuesView<'_>, names: &[&[u8]]) -> bool {
+fn will_change_query(style: ComputedValuesView<'_>) -> impl Fn(&[&[u8]]) -> bool + '_ {
     let misc = style.misc_interaction();
     let hints = misc.implicit_will_change.as_slice();
     let will_change = handle_value(&misc.will_change);
-    if hints.is_empty() && !matches!(will_change, Some(StyleValueData::ValueList { .. })) {
-        return false;
-    }
-    will_change_has_any_property_slow(hints, will_change, names)
+    let has_properties = !hints.is_empty() || matches!(will_change, Some(StyleValueData::ValueList { .. }));
+    move |names| has_properties && will_change_has_any_property_slow(hints, will_change, names)
+}
+
+#[inline(always)]
+fn will_change_has_any_property(style: ComputedValuesView<'_>, names: &[&[u8]]) -> bool {
+    will_change_query(style)(names)
 }
 
 #[cold]
@@ -115,8 +120,9 @@ fn will_change_has_any_property_slow(hints: &[u16], will_change: Option<&StyleVa
     })
 }
 
-fn will_change_has_property(style: ComputedValuesView<'_>, name: &[u8]) -> bool {
-    will_change_has_any_property(style, &[name])
+fn will_change_predicate(style: ComputedValuesView<'_>) -> impl Fn(&[u8]) -> bool + '_ {
+    let query = will_change_query(style);
+    move |name| query(&[name])
 }
 
 // A box whose will-change names a transform or effect property receives the matching visual
@@ -171,7 +177,7 @@ fn filter_has_filters(filter: &ComputedFilter) -> bool {
     filter.operations.length != 0
 }
 
-fn mask_layers_reference_url(mask: &MaskValues) -> bool {
+pub(crate) fn mask_layers_reference_url(mask: &MaskValues) -> bool {
     let Some(value) = handle_value(&mask.mask_image) else {
         return false;
     };
@@ -190,9 +196,15 @@ pub(crate) fn mask_border_has_image(mask: &MaskValues) -> bool {
     handle_value(&mask.mask_border_source).is_some_and(StyleValueData::is_image)
 }
 
+/// Whether the box has more than one mask layer, and one of them names a mask by URL. Such layers paint with the rest,
+/// rather than as the lone SVG mask that [`mask_source_is_url`] tells of.
+pub(crate) fn is_multi_layer_mask_with_url(mask: &MaskValues) -> bool {
+    handle_value(&mask.mask_image).is_some_and(|value| comma_items(value).len() > 1) && mask_layers_reference_url(mask)
+}
+
 /// Whether the box is masked by its mask layers or by its mask border.
 pub(crate) fn has_css_mask_image(mask: &MaskValues) -> bool {
-    mask_layers_have_image(mask) || mask_border_has_image(mask)
+    mask_layers_have_image(mask) || mask_border_has_image(mask) || is_multi_layer_mask_with_url(mask)
 }
 
 pub(crate) fn clip_path_has_value(mask: &MaskValues) -> bool {
@@ -204,13 +216,29 @@ pub(crate) fn clip_path_has_value(mask: &MaskValues) -> bool {
     })
 }
 
+pub(crate) fn mask_source_is_url(mask: &MaskValues) -> bool {
+    match handle_value(&mask.mask_image) {
+        Some(StyleValueData::ValueList { values, .. }) => {
+            let [item] = values.as_slice() else { return false };
+            matches!(item.data(), StyleValueData::Url { .. })
+        }
+        value => matches!(value, Some(StyleValueData::Url { .. })),
+    }
+}
+
+pub(crate) fn references_svg_resource(mask: &MaskValues) -> bool {
+    clip_path_is_url(mask) || mask_layers_reference_url(mask)
+}
+
 pub(crate) fn clip_path_is_url(mask: &MaskValues) -> bool {
     matches!(handle_value(&mask.clip_path), Some(StyleValueData::Url { .. }))
 }
 
 fn view_transition_name_has_value(style: ComputedValuesView<'_>) -> bool {
-    handle_value(&style.misc_interaction().view_transition_name)
-        .is_some_and(|value| matches!(value, StyleValueData::CustomIdent { .. }))
+    handle_value(&style.misc_interaction().view_transition_name).is_some_and(|value| match value {
+        StyleValueData::Keyword { keyword } => *keyword != crate::css::css_enums::keyword::NONE,
+        _ => true,
+    })
 }
 
 fn containment_applies_to_display(arena: &impl PaintRead, node: NodeSlotId, style: ComputedValuesView<'_>) -> bool {
@@ -265,6 +293,12 @@ pub(crate) fn kind_is_svg_element_box(kind: NodeKind) -> bool {
     node_facts::kind_is_svg_box(kind) || matches!(kind, NodeKind::SVGSVGBox | NodeKind::SVGForeignObjectBox)
 }
 
+/// Whether an svg element whose parent box is of kind `kind` is nested in SVG content, rather than the outermost svg
+/// element. Like ownerSVGElement, this takes an svg element in a foreignObject for an outermost one.
+pub(crate) fn kind_nests_svg_element(kind: NodeKind) -> bool {
+    kind_is_svg_element_box(kind) && kind != NodeKind::SVGForeignObjectBox
+}
+
 /// Whether `node` is clipped by a clip-path as a CSS box is: in its own border box space rather than an SVG user space.
 /// An outermost svg element, one that no SVG box contains, is a CSS box to its clip path.
 pub(crate) fn is_clipped_as_css_box(arena: &impl PaintRead, node: NodeSlotId) -> bool {
@@ -278,7 +312,7 @@ pub(crate) fn is_clipped_as_css_box(arena: &impl PaintRead, node: NodeSlotId) ->
         && arena
             .node_parent_if_live(node)
             .and_then(|parent| arena.node_kind_if_live(parent))
-            .is_none_or(|parent_kind| !kind_is_svg_element_box(parent_kind))
+            .is_none_or(|parent_kind| !kind_nests_svg_element(parent_kind))
 }
 
 /// The document element's box among `parent`'s children, looking through anonymous wrappers.
@@ -304,13 +338,19 @@ pub(crate) fn node_is_root_element(arena: &impl PaintRead, node: NodeSlotId) -> 
         && flags & NodeFlag::IsDocumentElement as u32 != 0
 }
 
+/// Whether `node` is the box of an svg element that is the document element, as of a standalone SVG document.
+pub(crate) fn is_svg_document_element(arena: &impl PaintRead, node: NodeSlotId) -> bool {
+    arena.node_kind_if_live(node) == Some(NodeKind::SVGSVGBox)
+        && arena.node_flags_if_live(node) & NodeFlag::IsDocumentElement as u32 != 0
+}
+
 fn style_establishes_fixed_positioning_containing_block(
     arena: &impl PaintRead,
     node: NodeSlotId,
     style: ComputedValuesView<'_>,
 ) -> bool {
     use crate::css::css_enums::{backface_visibility, content_visibility};
-    let will_change = |name: &[u8]| will_change_has_property(style, name);
+    let will_change = will_change_predicate(style);
     let transformable = || is_transformable(arena, node);
     let transform = style.transform();
 
@@ -385,17 +425,16 @@ fn inline_establishes_absolute_position_containing_block(style: ComputedValuesVi
         || will_change_has_any_property(style, &[b"position", b"filter", b"backdrop-filter"])
 }
 
-/// Whether a box with `style` may establish a containing block for absolutely or fixed positioned boxes, which
-/// [`establishes_positioning_containing_blocks`] answers for the box. A box this answers no for establishes neither,
-/// unless it is the viewport or a `<foreignObject>`'s box, which establish them whatever their style.
-pub(crate) fn style_may_establish_positioning_containing_blocks(style: ComputedValuesView<'_>) -> bool {
+/// Whether anything besides `position` in this style might establish a positioning
+/// containing block. The viewport and a foreignObject establish one regardless of style.
+/// See [`establishes_positioning_containing_blocks`] for the test on the attached box.
+pub(crate) fn style_may_establish_containing_block_apart_from_position(style: ComputedValuesView<'_>) -> bool {
     use crate::css::css_enums::{backface_visibility, content_visibility};
     let transform = style.transform();
     let effects = style.effects();
     let box_values = style.box_values();
     let misc = style.misc_interaction();
-    style.position() != positioning::STATIC
-        || !misc.implicit_will_change.as_slice().is_empty()
+    !misc.implicit_will_change.as_slice().is_empty()
         || matches!(handle_value(&misc.will_change), Some(StyleValueData::ValueList { .. }))
         || !transform.transformations.pointer.is_null()
         || !transform.translate.pointer.is_null()
@@ -439,7 +478,7 @@ pub(crate) fn establishes_positioning_containing_blocks(arena: &impl PaintRead, 
         return (true, true);
     }
 
-    if style.position() != positioning::STATIC || will_change_has_property(style, b"position") {
+    if style.position() != positioning::STATIC || will_change_has_any_property(style, &[b"position"]) {
         return (true, false);
     }
 
@@ -708,26 +747,27 @@ pub(crate) fn is_text_decoration_propagation_boundary(arena: &impl PaintRead, no
 pub(crate) const TOP_LAYER_STACK_LEVEL: i32 = i32::MAX;
 
 pub(crate) fn z_index(arena: &impl PaintRead, node: NodeSlotId) -> Option<i32> {
+    z_index_for_row(arena, node, arena.node(node)?)
+}
+
+pub(crate) fn z_index_for_row<'a>(arena: &impl PaintRead, node: NodeSlotId, row: impl PaintRow<'a>) -> Option<i32> {
     // https://drafts.csswg.org/css-position-4/#top-layer
     // The top layer is painted in its own order, above everything else in the root stacking context, so z-index has
     // no effect on an element or ::backdrop in it.
     // NB: Every top-layer box takes the highest stack level. Boxes of one stack level paint in tree order, and the top
     //     layer's boxes follow the root element's box among the viewport's children, in the order they were shown.
-    if is_rendered_in_top_layer(arena, node) {
+    if is_rendered_in_top_layer(arena, node, row.parent()) {
         return Some(TOP_LAYER_STACK_LEVEL);
     }
-    let style = arena.node_style_if_live(node)?;
+    let style = row.style()?;
     let box_values = style.box_values();
     box_values.has_z_index.then_some(box_values.z_index)
 }
 
 // NB: The boxes of the top layer, and their ::backdrop boxes, are the children of the viewport after the root element's
 //     box.
-fn is_rendered_in_top_layer(arena: &impl PaintRead, node: NodeSlotId) -> bool {
-    let Some(parent) = arena.node_parent_if_live(node) else {
-        return false;
-    };
-    if arena.node_kind_if_live(parent) != Some(NodeKind::Viewport) {
+fn is_rendered_in_top_layer(arena: &impl PaintRead, node: NodeSlotId, parent: NodeSlotId) -> bool {
+    if parent.is_invalid() || arena.node_kind_if_live(parent) != Some(NodeKind::Viewport) {
         return false;
     }
     let Some(document_element_box) = document_element_box_under(arena, parent) else {
@@ -753,7 +793,7 @@ fn is_rendered_in_top_layer(arena: &impl PaintRead, node: NodeSlotId) -> bool {
         return false;
     };
     if row.generated_for() == crate::layout::node_data::GENERATED_FOR_BACKDROP
-        && row.style_node() == arena.node(document_element_box).and_then(|root| root.style_node())
+        && arena.node_style_node(generated_box) == arena.node_style_node(document_element_box)
     {
         return false;
     }
@@ -798,10 +838,6 @@ pub(crate) fn display(arena: &impl PaintRead, node: NodeSlotId) -> crate::css::d
     node_facts::node_display(arena.node_style_if_live(node))
 }
 
-pub(crate) fn is_flex_or_grid_item(arena: &impl PaintRead, node: NodeSlotId) -> bool {
-    has_flag(arena, node, NodeFlag::IsFlexItem) || has_flag(arena, node, NodeFlag::IsGridItem)
-}
-
 pub(crate) fn is_anonymous(arena: &impl PaintRead, node: NodeSlotId) -> bool {
     has_flag(arena, node, NodeFlag::Anonymous)
 }
@@ -833,7 +869,7 @@ pub(crate) fn establishes_stacking_context(arena: &impl PaintRead, node: NodeSlo
 
     // https://drafts.csswg.org/css-position-4/#top-layer
     // Each element and ::backdrop in the top layer establishes a stacking context.
-    if is_rendered_in_top_layer(arena, node) {
+    if is_rendered_in_top_layer(arena, node, row.parent()) {
         return true;
     }
 
@@ -841,7 +877,7 @@ pub(crate) fn establishes_stacking_context(arena: &impl PaintRead, node: NodeSlo
         return false;
     };
     let box_values = style.box_values();
-    let will_change = |name: &[u8]| will_change_has_property(style, name);
+    let will_change = will_change_predicate(style);
 
     let position = style.position();
     let has_z_index = box_values.has_z_index || will_change(b"z-index");

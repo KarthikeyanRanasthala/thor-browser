@@ -9,6 +9,7 @@
 //! for compile jobs, the compile threads, installing the code, and entering and leaving it.
 
 pub mod allocation;
+pub mod big_int_operations;
 pub mod calls;
 pub mod code;
 pub mod compile_queue;
@@ -244,9 +245,6 @@ impl JitState {
         let stress_exit_countdown = Box::new(Cell::new(0));
         if options.stress_exits != 0 {
             stress_exit_countdown.set(stress_random.between(1, options.stress_exits));
-        }
-        if options.uses_hints() {
-            hints::note_hints_are_used();
         }
         Self {
             options,

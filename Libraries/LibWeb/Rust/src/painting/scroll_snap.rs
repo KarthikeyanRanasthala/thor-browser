@@ -14,13 +14,11 @@ use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_enums::{
     scroll_snap_align, scroll_snap_axis, scroll_snap_stop, scroll_snap_strictness, writing_mode,
 };
-use crate::css::css_pixels::{CssPixelRect, CssPixels};
+use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels};
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::node_facts;
 use crate::painting::chrome_geometry::{maximum_scroll_offset, minimum_scroll_offset};
-use crate::painting::host::{
-    FfiSnapAreaGeometry, FfiSnapAreaIdentity, FfiSnapAxes, FfiSnapContainerGeometry, FfiSnapSelectionStrategy,
-};
+use crate::painting::host::{FfiSnapAreaGeometry, FfiSnapAreaIdentity, FfiSnapAxes, FfiSnapContainerGeometry};
 use crate::painting::paint_read::PaintRead;
 use crate::painting::paintable_geometry;
 use crate::painting::style_queries;
@@ -28,7 +26,7 @@ use crate::painting::visual_context::node_values::compute_transform;
 use libcompositing_rust::display_list::commands::UniqueNodeId;
 use libcompositing_rust::scrolling::SnapAreaIdentity;
 use libcompositing_rust::scrolling::scroll_snap_selection::{
-    SnapAlign, SnapAreaGeometry, SnapAxes, SnapContainerGeometry, SnapSelectionStrategy, SnapStrictness,
+    SnapAlign, SnapAreaGeometry, SnapAxes, SnapContainerGeometry, SnapStrictness,
 };
 use libgfx_rust::{FloatMatrix4x4, FloatPoint, FloatRect};
 
@@ -99,19 +97,6 @@ impl From<FfiSnapAreaGeometry> for SnapAreaGeometry {
             align_x: align(area.align_x),
             align_y: align(area.align_y),
             always_stop: area.always_stop,
-        }
-    }
-}
-
-impl From<&FfiSnapSelectionStrategy> for SnapSelectionStrategy {
-    fn from(strategy: &FfiSnapSelectionStrategy) -> Self {
-        Self {
-            r#type: strategy.r#type,
-            start_offset: strategy.has_start_offset.then(|| strategy.start_offset.into()),
-            displacement: strategy.displacement.into(),
-            starting_positions_boundary: strategy
-                .has_starting_positions_boundary
-                .then(|| strategy.starting_positions_boundary.into()),
         }
     }
 }
@@ -201,6 +186,23 @@ pub(crate) fn scroll_snapport_rect(
         return scrollport;
     };
     shrink_by_scroll_padding(scrollport, &style.misc_interaction().scroll_padding)
+}
+
+// https://drafts.csswg.org/css-scroll-snap-1/#scroll-padding
+pub(crate) fn page_scroll_step(
+    arena: &impl PaintRead,
+    scroller: NodeSlotId,
+    scrollport: CssPixelRect,
+) -> CssPixelPoint {
+    let region = scroll_snapport_rect(arena, scroller, scrollport);
+    CssPixelPoint::new(page_step_for_length(region.width), page_step_for_length(region.height))
+}
+
+pub(crate) fn page_step_for_length(length: CssPixels) -> CssPixels {
+    length
+        .scaled(0.875)
+        .max(length - CssPixels::from_integer(40))
+        .max(CssPixels::from_integer(1))
 }
 
 fn shrink_by_scroll_padding(scrollport: CssPixelRect, scroll_padding: &ComputedLengthBox) -> CssPixelRect {

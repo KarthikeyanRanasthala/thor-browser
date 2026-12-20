@@ -118,8 +118,8 @@ static Layout::RustFFI::FfiHoverLinkReporter ffi_hover_link_reporter(DOM::Docume
         .retain = [](void const* reporter) { static_cast<HoverLinkReporter const*>(reporter)->ref(); },
         .release = [](void const* reporter) { static_cast<HoverLinkReporter const*>(reporter)->unref(); },
         .is_link = [](void const* reporter, u32 element) { return static_cast<HoverLinkReporter const*>(reporter)->is_link(element); },
-        .report = [](void const* reporter, u32 element) { const_cast<HoverLinkReporter&>(*static_cast<HoverLinkReporter const*>(reporter)).report(element); },
-        .withdraw = [](void const* reporter) { const_cast<HoverLinkReporter&>(*static_cast<HoverLinkReporter const*>(reporter)).withdraw(); },
+        .report = [](void const* reporter, u32 element, u64 input_event_id) { const_cast<HoverLinkReporter&>(*static_cast<HoverLinkReporter const*>(reporter)).report(element, input_event_id); },
+        .withdraw = [](void const* reporter, u64 input_event_id) { const_cast<HoverLinkReporter&>(*static_cast<HoverLinkReporter const*>(reporter)).withdraw(input_event_id); },
     };
 }
 
@@ -251,7 +251,7 @@ bool seal_clock_plan(DOM::Document& document, bool may_plan, u64 update_serial)
             }
             Optional<Web::EventHandler::SelectionDragForLanes> selection_drag;
             if (auto navigable = document.navigable())
-                selection_drag = navigable->event_handler().selection_drag_for_lanes(read);
+                selection_drag = navigable->event_handler().selection_drag_for_lanes();
             auto scrollport = selection_drag.has_value() ? selection_drag->scrollport.value_or(CSSPixelRect {}) : CSSPixelRect {};
             hover = Layout::RustFFI::FfiHoverPlanInputs {
                 .device_pixels_per_css_pixel = document.page().client().device_pixels_per_css_pixel(),

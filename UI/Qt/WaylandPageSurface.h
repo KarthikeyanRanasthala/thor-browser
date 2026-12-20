@@ -7,8 +7,10 @@
 #pragma once
 
 #include <AK/Function.h>
+#include <AK/HashTable.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/OwnPtr.h>
+#include <AK/Time.h>
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
 #include <LibGfx/Forward.h>
@@ -23,6 +25,7 @@
 #include <sys/types.h>
 
 class QImage;
+class QScreen;
 class QWindow;
 
 struct wl_buffer;
@@ -31,6 +34,8 @@ struct wl_shm;
 struct wl_subcompositor;
 struct wl_subsurface;
 struct wl_surface;
+struct wp_presentation;
+struct wp_presentation_feedback;
 struct wp_viewport;
 struct wp_viewporter;
 struct zwp_linux_buffer_params_v1;
@@ -47,6 +52,8 @@ public:
     static OwnPtr<WaylandPageSurface> create();
     virtual ~WaylandPageSurface() override;
 
+    Optional<QRect> surface_rect(QWindow const&, QPoint logical_position, QRect device_pixel_target);
+
     struct Frame {
         Gfx::SharedImageBuffer const& shared_image_buffer;
         Gfx::LinuxDmaBufHandle const& dmabuf;
@@ -57,7 +64,7 @@ public:
         i32 bitmap_id { -1 };
         // The part of the dma-buf to show, in its pixels.
         QRect source;
-        // Where to show it, in the logical coordinates of the window's surface.
+        // Where to show it, in Wayland surface coordinates.
         QPoint position;
         QSize destination;
         // Whether the backing store may hold different pixels than when it was last presented.
@@ -83,7 +90,7 @@ public:
     bool is_showing() const { return m_is_attached; }
 
     // Lets go of the buffers of every backing store not listed, once the compositor no longer shows them.
-    void forget_buffers_except(ReadonlySpan<Gfx::SharedImageBuffer const*> backing_stores);
+    void forget_buffers_except(HashTable<Gfx::SharedImageBuffer const*> const& backing_stores);
 
     // A synchronized surface shows what it commits only when the parent commits next, so that both change on screen
     // together. Otherwise, it shows each commit at once.
@@ -95,9 +102,8 @@ public:
     // Whether the compositor may still read the buffer that shows this backing store.
     bool holds_backing_store(u64 page_id, i32 bitmap_id) const;
 
-    // An image over the page, such as the address of a hovered link, at a position in the logical coordinates of the
-    // window's surface. It changes on screen together with the parent's next commit. False if the window has no surface.
-    bool show_overlay(QWindow& parent, QImage const&, QPoint position);
+    // An image over the page, such as the address of a hovered link. It changes on screen with the parent's next commit.
+    bool show_overlay(QWindow& parent, QImage const&, QPoint logical_position);
     void hide_overlay();
 
     struct HeldBackingStore {
@@ -111,6 +117,8 @@ public:
 
     Function<void(u64 page_id, i32 bitmap_id)> on_backing_store_released;
     Function<void()> on_ready_to_present;
+    // The display started a refresh at this time, and starts one every interval from then on.
+    Function<void(MonotonicTime refresh_time, AK::Duration refresh_interval)> on_display_refreshed;
 
 private:
     struct Globals {
@@ -119,6 +127,8 @@ private:
         wp_viewporter* viewporter { nullptr };
         zwp_linux_dmabuf_v1* dmabuf { nullptr };
         wl_shm* shm { nullptr };
+        // Null if the compositor does not tell when it shows a frame, or tells it in the time of another clock.
+        wp_presentation* presentation { nullptr };
     };
 
     enum class BufferState {
@@ -164,12 +174,18 @@ private:
     static void buffer_released(void*, wl_buffer*);
     static void overlay_buffer_released(void*, wl_buffer*);
 
+    void ask_when_next_commit_is_shown();
+    void forget_presentation_feedback();
+
     Globals m_globals;
     wl_surface* m_surface { nullptr };
     wp_viewport* m_viewport { nullptr };
     wl_subsurface* m_subsurface { nullptr };
 
     QPointer<QWindow> m_parent;
+    QPointer<QScreen> m_screen;
+    double m_screen_device_pixel_ratio { 0 };
+    int m_output_scale { 1 };
     wl_surface* m_parent_surface { nullptr };
     u32 m_parent_surface_id { 0 };
 
@@ -181,6 +197,7 @@ private:
     bool m_is_synchronized { false };
     bool m_is_attached { false };
     u64 m_commit_count { 0 };
+    wp_presentation_feedback* m_presentation_feedback { nullptr };
 
     Vector<NonnullOwnPtr<Buffer>> m_buffers;
 

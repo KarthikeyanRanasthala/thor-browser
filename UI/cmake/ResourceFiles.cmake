@@ -43,6 +43,9 @@ list(TRANSFORM INTERNAL_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladyb
 if (THOR_BROWSER)
     list(APPEND INTERNAL_RESOURCES "${LADYBIRD_SOURCE_DIR}/UI/Icons/thor-browser/app_icon.iconset/icon_256x256.png")
 endif()
+if (NOTO_EMOJI_FONT)
+    list(APPEND INTERNAL_RESOURCES "${NOTO_EMOJI_FONT}")
+endif()
 
 set(ABOUT_PAGES
     about.html

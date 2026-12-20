@@ -13,7 +13,6 @@
 #include <AK/Utf16String.h>
 #include <LibAudio/Forward.h>
 #include <LibMedia/Forward.h>
-#include <LibMediaCodecs/Codecs/StreamFormatTracker.h>
 #include <LibWeb/Bindings/Forward.h>
 #include <LibWeb/Bindings/MediaStreamTrack.h>
 #include <LibWeb/Bindings/RTCPeerConnection.h>
@@ -22,6 +21,8 @@
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
+#include <LibWeb/MediaClient/AudioDecoder.h>
+#include <LibWeb/MediaClient/StreamFormatTracker.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWeb/WebRTC/EncodedFrame.h>
 
@@ -202,12 +203,14 @@ private:
     HashMap<u64, PendingDescription> m_pending_description_payloads;
     bool is_setting_local_description() const;
     void settle_local_description(u64 request_id, bool ok, String const& error_message);
+    void apply_held_signaling_state();
     void update_transceivers(Vector<WebRTCClient::TransceiverState> const&);
     static void apply_transceiver_state(RTCRtpTransceiver&, WebRTCClient::TransceiverState const&);
     // Where the transceivers that a remote description made stand, until their tracks make them known here.
     HashMap<u64, WebRTCClient::TransceiverState> m_states_of_unknown_transceivers;
     // ICE events the helper sent before the local description they follow was set; see on_ice_candidate_received().
     Vector<Function<void()>> m_held_ice_events;
+    Optional<Bindings::RTCSignalingState> m_held_signaling_state;
     // [[LastCreatedAnswer]]
     Utf16String m_last_created_answer;
     // [[CurrentLocalDescription]]
@@ -237,7 +240,7 @@ private:
     // WebAudio, or another peer connection.
     struct ReceiverAudioDecoder {
         Media::CodecID codec { Media::CodecID::Unknown };
-        NonnullOwnPtr<Media::AudioDecoder> decoder;
+        NonnullOwnPtr<MediaClient::AudioDecoder> decoder;
         ReceivedMediaTiming timing;
     };
     HashMap<u64, ReceiverAudioDecoder> m_receiver_audio_decoders;
@@ -314,7 +317,7 @@ private:
         bool has_warned_about_codec { false };
         u64 pipeline { 0 };
         // Follows the track's key frames for the size of their pictures, which black frames are sent at.
-        OwnPtr<Media::Codecs::StreamFormatTracker> key_frame_format_tracker;
+        OwnPtr<MediaClient::StreamFormatTracker> key_frame_format_tracker;
         // While the track's output is disabled, or the track has ended, black frames are sent instead of its own. The
         // encoder starts once there is a size to send them at.
         bool sends_black { false };

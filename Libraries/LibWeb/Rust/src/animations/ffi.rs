@@ -35,7 +35,7 @@ use super::timeline_host::{create_timeline, default_document_timeline};
 use super::timing::{AnimationPlayState, OptionalTimeValue, TimeValue};
 use super::transitions::{self, LaneAdoption, ProvisionalTransitionTiming, TransitionOrigin};
 use crate::css::animation::FfiCompositeOperation;
-use crate::css::ffi_support::{ArcRef, RcRef};
+use crate::css::ffi_support::RcRef;
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
 use crate::css::style::animations::AppliedAnimationDefinition;
 use crate::css::style::tree::StyleNodeID;
@@ -174,6 +174,12 @@ impl FfiHostEffect {
 /// The host's function that performs what a procedure asks of it.
 pub type HostEffectPerformer = extern "C" fn(effect: &FfiHostEffect);
 
+unsafe extern "C" {
+    /// Has the host perform `effect`, which it does in Animations/RecordHandles.cpp.
+    #[expect(improper_ctypes, reason = "C++ holds the cells of the records opaque, by pointer")]
+    pub(crate) safe fn web_animation_perform_host_effect(effect: &FfiHostEffect);
+}
+
 /// Runs `procedure`, which does not throw, on `animation` and then has the host perform what it asked for through
 /// `perform`, in order, holding no borrow of any record.
 pub(crate) fn run_procedure(
@@ -203,7 +209,7 @@ pub(crate) fn run_procedure_on(
 }
 
 /// Has the host perform `effects` through `perform`, in order, holding no borrow of any record.
-fn perform_host_effects(effects: HostEffects, perform: HostEffectPerformer) {
+pub(crate) fn perform_host_effects(effects: HostEffects, perform: HostEffectPerformer) {
     for (animation, kind) in effects {
         // NB: A procedure may name an animation that is no longer alive to the host, whose record the host only lets go
         //     of as it sweeps.
@@ -244,16 +250,6 @@ pub extern "C" fn animations_animation_run_finish_notification_steps(
     perform: HostEffectPerformer,
 ) {
     run_procedure(animation, perform, |procedures| procedures.finish_notification_steps());
-}
-
-/// Gives up one of the references the host holds to a keyframe set.
-///
-/// # Safety
-/// `set` must be a keyframe set the host holds a reference to, which it gives up.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_keyframe_set_release(set: *const KeyframeSet) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { Arc::decrement_strong_count(set) };
 }
 
 /// The property a host names by its id, or by the raw fly string of a custom property's name where that is not zero.
@@ -310,15 +306,6 @@ pub extern "C" fn animations_keyframe_set_facts(set: &KeyframeSet) -> FfiKeyfram
     }
 }
 
-/// Notes what the `attr()`s of the values a keyframe set declares can read, answering whether they can read a name
-/// none could before.
-#[unsafe(no_mangle)]
-pub extern "C" fn animations_note_attr_names_read_by_keyframe_set(host: &DocumentHost, set: &KeyframeSet) -> bool {
-    let before = crate::css::style::host_atoms::attr_names_read_generation(host);
-    crate::css::style::host_atoms::note_attr_names_read_by(host, set.declared_values());
-    crate::css::style::host_atoms::attr_names_read_generation(host) != before
-}
-
 /// Takes a reference of its own to `effect`, which the host gives up with `animations_effect_release`.
 ///
 /// # Safety
@@ -354,26 +341,6 @@ pub extern "C" fn animations_effect_id(effect: &AnimationEffectCell) -> Animatio
 #[unsafe(no_mangle)]
 pub extern "C" fn animations_effect_keyframe_set(effect: &AnimationEffectCell) -> *const KeyframeSet {
     effect.borrow().keyframes().map_or(std::ptr::null(), Arc::as_ptr)
-}
-
-/// Sets the keyframe set `effect` runs to `set`, which it takes a reference of its own to.
-#[unsafe(no_mangle)]
-pub extern "C" fn animations_effect_set_keyframe_set(effect: &AnimationEffectCell, set: ArcRef<'_, KeyframeSet>) {
-    effect.borrow_mut().set_keyframes(Some(set.to_arc()));
-}
-
-/// Sets the host's `DOM::Element` that `effect` targets, which the host keeps alive while the effect targets it, or
-/// none where `element` is null, and has the host associate the associated animation of `effect`, if any, with it
-/// through `perform`.
-#[unsafe(no_mangle)]
-pub extern "C" fn animations_effect_set_target_element(
-    effect: &AnimationEffectCell,
-    element: *mut c_void,
-    perform: HostEffectPerformer,
-) {
-    // SAFETY: The host holds a reference to the effect it passes.
-    let effect = unsafe { EffectHandle::retained_from_host(effect) };
-    perform_host_effects(procedures::set_effect_target(&effect, NonNull::new(element)), perform);
 }
 
 /// The animation whose associated effect `effect` is, which it borrows for as long as it is, or null where it is the
@@ -2117,6 +2084,11 @@ pub unsafe extern "C" fn animations_element_animations_adopt_lane_transitions(
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn animations_animation_is_smil(animation: &AnimationCell) -> bool {
+    matches!(animation.borrow().kind(), AnimationKind::Smil { .. })
+}
+
 /// The host's `SVGAnimationElement` whose animation the SMIL animation `animation` is.
 #[unsafe(no_mangle)]
 pub extern "C" fn animations_smil_animation_element(animation: &AnimationCell) -> *mut c_void {
@@ -2810,6 +2782,7 @@ pub(crate) unsafe fn describe_sampled_effects(effects: &[FfiSampledEffect]) -> S
         described.sampled.push(crate::css::style_compute::HostSampledEffect {
             description,
             timing: (&timing).into(),
+            is_smil: matches!(animation.kind(), AnimationKind::Smil { .. }),
         });
     }
     described
@@ -2854,51 +2827,6 @@ pub enum FfiTimelineKind {
     Scroll,
     View,
     Internal,
-}
-
-/// https://drafts.csswg.org/scroll-animations-1/#dom-scrolltimeline-source
-/// The host's `DOM::Element` that is the source of a scroll timeline, or null, or, where `is_anonymous`, the host's
-/// `CSS::Scroller` that an anonymous timeline finds from `target`, the host's `DOM::Element`, or from its
-/// pseudo-element, the host's `PseudoElement`, where `has_pseudo_element`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct FfiScrollTimelineSource {
-    pub element: *mut c_void,
-    pub is_anonymous: bool,
-    pub scroller: u8,
-    pub target: *mut c_void,
-    pub pseudo_element: u8,
-    pub has_pseudo_element: bool,
-}
-
-impl From<ScrollTimelineSource> for FfiScrollTimelineSource {
-    fn from(source: ScrollTimelineSource) -> Self {
-        let mut ffi = Self {
-            element: std::ptr::null_mut(),
-            is_anonymous: false,
-            scroller: 0,
-            target: std::ptr::null_mut(),
-            pseudo_element: 0,
-            has_pseudo_element: false,
-        };
-        match source {
-            ScrollTimelineSource::Element(element) => {
-                ffi.element = element.map_or(std::ptr::null_mut(), NonNull::as_ptr);
-            }
-            ScrollTimelineSource::Anonymous {
-                scroller,
-                target,
-                pseudo_element,
-            } => {
-                ffi.is_anonymous = true;
-                ffi.scroller = scroller;
-                ffi.target = target.as_ptr();
-                ffi.pseudo_element = pseudo_element.unwrap_or(0);
-                ffi.has_pseudo_element = pseudo_element.is_some();
-            }
-        }
-        ffi
-    }
 }
 
 /// What the host reads of a timeline: its kind and its current time, which is unresolved where the timeline is

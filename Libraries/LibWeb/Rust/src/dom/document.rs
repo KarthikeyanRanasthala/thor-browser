@@ -28,7 +28,6 @@ use super::node::NodeCell;
 use super::node_class::NodeClassId;
 use super::node_core::DOCUMENT_IS_HTML_DOCUMENT;
 use super::node_ref::NodeRef;
-use super::node_ref::NullableNodeRef;
 use super::pre_insert::PreInsertValidity;
 use super::qualified_name::ValidationContext;
 use super::qualified_name::is_valid_element_local_name;
@@ -39,11 +38,22 @@ use crate::html::custom_element_registry::CustomElementRegistry;
 use crate::namespace;
 use crate::stage::MainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
 unsafe extern "C" {
     /// Whether the content type of the document is "application/xhtml+xml".
     fn web_dom_document_content_type_is_xhtml(document: NonNull<NodeCell>) -> bool;
+    fn web_dom_document_is_temporary_for_fragment_parsing(document: NonNull<NodeCell>) -> bool;
+    fn web_dom_document_shared_element_data_cache(document: NonNull<NodeCell>) -> *mut core::ffi::c_void;
+}
+
+/// The initial attribute lists a document keeps for its elements to share.
+pub(crate) fn shared_element_data_cache(document: NodeRef) -> *mut core::ffi::c_void {
+    // SAFETY: The document is live. The caller must not keep the pointer across script or an event loop turn.
+    unsafe { web_dom_document_shared_element_data_cache(document.cell().into()) }
+}
+
+pub(crate) fn is_temporary_document_for_fragment_parsing(document: NodeRef) -> bool {
+    // SAFETY: The document is live.
+    unsafe { web_dom_document_is_temporary_for_fragment_parsing(document.cell().into()) }
 }
 
 /// https://dom.spec.whatwg.org/#dictdef-elementcreationoptions
@@ -135,7 +145,7 @@ pub(crate) fn create_element(
     // SAFETY: The document is live.
     let is_in_html_namespace =
         is_html_document || unsafe { web_dom_document_content_type_is_xhtml(NonNull::from(this.cell())) };
-    let namespace = is_in_html_namespace.then(|| &*namespace::HTML);
+    let namespace = is_in_html_namespace.then_some(&namespace::HTML);
 
     // 5. Return the result of creating an element given this, localName, namespace, null, is, true, and registry.
     Ok(with_qualified_name(
@@ -257,44 +267,4 @@ pub(crate) fn import_node(
         CloneError::Append(validity) => ImportNodeError::Append(validity),
         CloneError::Threw => ImportNodeError::Threw,
     })
-}
-
-/// Runs the internal createElementNS steps given `document`, the interned strings whose raw words are `namespace`, 0 for
-/// null, and `qualified_name`, and an empty dictionary, for DOMImplementation::create_document(). Sets `element` to the
-/// element and answers 0, or answers the VALIDATE_AND_EXTRACT_* value that names the DOMException they throw.
-/// https://dom.spec.whatwg.org/#internal-createelementns-steps
-///
-/// # Safety
-///
-/// `document` must be a live document, the strings must live for the call, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_internal_create_element_ns(
-    document: &NodeCell,
-    namespace: usize,
-    qualified_name: usize,
-    element: &mut NullableNodeRef,
-) -> u8 {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    // SAFETY: Guaranteed by the caller.
-    let (namespace, qualified_name) = unsafe {
-        (
-            (namespace != 0).then(|| ak::Utf16FlyString::from_raw_borrowed(namespace)),
-            ak::Utf16FlyString::from_raw_borrowed(qualified_name),
-        )
-    };
-    match internal_create_element_ns(
-        &mut main_thread,
-        document,
-        namespace.as_ref(),
-        &qualified_name,
-        ElementCreationOptions::default(),
-    ) {
-        Ok(new_element) => {
-            *element = Some(new_element).into();
-            0
-        }
-        Err(CreateElementError::ValidateAndExtract(error)) => error,
-        Err(_) => unreachable!("flattening an empty dictionary throws nothing"),
-    }
 }

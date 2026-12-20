@@ -27,10 +27,11 @@ use crate::dom::element_factory::{self, CreatedElementName};
 use crate::dom::hooks::{self, DIRECTIONALITY_LTR, ResolvedDisplay};
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeType;
-use crate::dom::node_ref::{NodeRef, NullableNodeRef};
+use crate::dom::node_ref::NodeRef;
 use crate::dom::range::{
-    RangeCell, RangeException, RelativeBoundaryPointPosition, StartOrEnd, position_of_boundary_point,
-    range_boundary_points, range_common_ancestor, range_contains_node, set_the_start_or_end,
+    RangeCell, RangeException, RelativeBoundaryPointPosition, StartOrEnd, boundary_points_set,
+    position_of_boundary_point, range_boundary_points, range_common_ancestor, range_contains_node,
+    set_the_start_or_end,
 };
 use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
 use crate::dom::strings::units_equal_ascii;
@@ -1388,8 +1389,7 @@ pub(crate) fn block_extend_a_range(
     ((start_node, start_offset), (end_node, end_offset))
 }
 
-/// The paragraph around (`text`, `offset`), for triple-click selection and spellchecking. A paragraph is delimited by
-/// block nodes or <br> elements.
+/// The paragraph around (`text`, `offset`), for spellchecking. A paragraph is delimited by block nodes or <br> elements.
 pub(crate) fn paragraph_bounds_containing(
     main_thread: &mut MainThread<'_>,
     text: NodeRef,
@@ -2598,7 +2598,7 @@ fn set_the_start_and_end(
     }
     // NB: C++ told the owner document, the selection and the highlights of the range after setting each of the start
     //     and the end. Telling them once after both leaves them as telling them twice did.
-    hooks::range_boundary_points_set(main_thread, range);
+    boundary_points_set(main_thread, range);
 }
 
 /// Moves the children of `node` into its parent before it, preserving ranges, then removes `node`.
@@ -2718,7 +2718,7 @@ pub(crate) fn split_the_parent_of_nodes(
             rooted.push(cloned_parent);
 
             // 2. If original parent has an id attribute, unset it.
-            history::remove_attribute(main_thread, original_parent, &ak::Utf16FlyString::from_utf8("id"));
+            history::remove_attribute(main_thread, original_parent, &ak::fly_string!("id"));
 
             // 3. Insert cloned parent into the parent of original parent immediately before original parent.
             let parent = original_parent.parent().expect("original parent has a parent");
@@ -2866,22 +2866,6 @@ pub(crate) fn normalize_sublists_in_node(
 }
 
 // The exports below answer for the editing algorithms that are still in C++.
-
-/// A boundary point as C++ receives it. It holds a GC::Ptr, so it crosses to C++ only by pointer.
-#[repr(C)]
-pub struct EditingBoundaryPoint {
-    pub node: NullableNodeRef,
-    pub offset: u32,
-}
-
-impl EditingBoundaryPoint {
-    pub(crate) fn of((node, offset): BoundaryPoint) -> Self {
-        Self {
-            node: Some(node).into(),
-            offset,
-        }
-    }
-}
 
 /// The index of the size attribute of a font element whose font size is the pixel size of `quantity`, for the medium
 /// font size at `node`, if there is one.

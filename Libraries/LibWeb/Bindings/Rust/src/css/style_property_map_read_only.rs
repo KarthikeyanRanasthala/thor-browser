@@ -45,6 +45,7 @@ unsafe extern "C" {
 
 /// The numeric value of SerializationMode::Normal of C++.
 pub(super) const SERIALIZATION_MODE_NORMAL: u8 = 0;
+pub(super) const SERIALIZATION_MODE_NORMAL_FOR_REPARSE: u8 = 3;
 /// The numeric value of SerializationMode::ResolvedValue of C++.
 const SERIALIZATION_MODE_RESOLVED_VALUE: u8 = 1;
 
@@ -166,11 +167,6 @@ impl StylePropertyMapReadOnly {
                 unreachable!("writable StylePropertyMaps are backed by a CSSStyleProperties")
             }
         }
-    }
-
-    /// The cell of the CSSStyleProperties of a map that reflects one.
-    pub(crate) fn declaration(&self) -> *mut c_void {
-        self.declared().cell()
     }
 
     /// The value of the property in the declarations of a map that reflects a CSSStyleProperties.

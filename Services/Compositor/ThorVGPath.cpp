@@ -24,7 +24,9 @@ static void conic(tvg::Shape& shape, Gfx::FloatPoint a, Gfx::FloatPoint b, Gfx::
     auto cb = c + (b - c) * t;
     auto middle = ab + (cb - ab) * .5f;
     auto polynomial_middle = (a + b * 2.f + c) * .25f;
-    if (depth == 8 || middle.distance_from(polynomial_middle) <= .05f) {
+    auto dx = middle.x() - polynomial_middle.x();
+    auto dy = middle.y() - polynomial_middle.y();
+    if (depth == 8 || dx * dx + dy * dy <= .05f * .05f) {
         quadratic(shape, a, b, c);
         return;
     }

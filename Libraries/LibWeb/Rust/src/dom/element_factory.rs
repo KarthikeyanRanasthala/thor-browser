@@ -128,6 +128,7 @@ pub(crate) fn with_qualified_name<R>(
 }
 
 /// https://dom.spec.whatwg.org/#create-an-element-internal
+#[inline]
 fn create_an_element_internal(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
@@ -162,10 +163,9 @@ fn create_an_element_internal(
     element
 }
 
-/// Creates an element in the HTML namespace as [`create_an_element`] does, where its name has no prefix and is not a
-/// valid custom element name, and there is no is value, so that no custom element definition applies to it. `interface`
-/// is the element interface for the name.
-pub(crate) fn create_an_uncustomized_html_element(
+/// Creates an element as [`create_an_element`] does when no custom element definition applies, its state is
+/// "uncustomized" and there is no is value. `interface` is the element interface for the name and namespace.
+pub(crate) fn create_an_uncustomized_element(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
     interface: NodeClassId,
@@ -340,7 +340,8 @@ pub(crate) fn create_an_element(
 /// The names of the elements that Rust creates through [`create_html_element`]: those that the methods of tables, table
 /// sections and rows create, the option elements that an HTMLOptionsCollection appends, the br elements of a rendered
 /// text fragment, the title elements, in the HTML namespace or the SVG one, that the title setter of a document creates,
-/// the br and li elements that editing algorithms create, and the elements of the internal shadow trees of form controls.
+/// the br and li elements that editing algorithms create, and the elements of the internal shadow trees of form controls,
+/// and of details, marquee, meter and progress elements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CreatedElementName {
     Caption,
@@ -364,6 +365,8 @@ pub(crate) enum CreatedElementName {
     Span,
     Button,
     Label,
+    Style,
+    Summary,
 }
 
 /// The result of creating an element given the node document `document`, and the local name and the namespace of `name`.
@@ -393,6 +396,8 @@ pub(crate) fn create_html_element(
         CreatedElementName::Span => ("span", &namespace::HTML),
         CreatedElementName::Button => ("button", &namespace::HTML),
         CreatedElementName::Label => ("label", &namespace::HTML),
+        CreatedElementName::Style => ("style", &namespace::HTML),
+        CreatedElementName::Summary => ("summary", &namespace::HTML),
     };
     with_qualified_name(
         main_thread,
